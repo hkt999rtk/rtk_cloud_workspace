@@ -72,6 +72,48 @@ If rollout or recovery fails, inspect the private journal and CI job logs.
 GitHub job timings and the rollout command's elapsed time show actual duration;
 image build and CI duration are separate from the rollout duration.
 
+## Deployment lifecycle regression
+
+The strict isolated lifecycle test driver is `scripts/test-deployment-lifecycle.sh
+--fixtures /absolute/path/to/native-fixtures`. The fixture directory contains
+`image-manifest.json`, a clean `source/` checkout matching that published Video
+Cloud source, and `oci/<digest>.json` registry responses. The current native
+fixture reads its source and images from the explicitly supplied immutable
+manifest; it never selects or updates an environment release. Fixtures must be
+inside the selected `TMPDIR`; for fixtures under `/private/tmp`, prefix the command
+with `TMPDIR=/private/tmp`. This check uses macOS network isolation and
+cached native Docker packages. Missing prerequisites fail; they do not count as
+passing or skipped complete-flow evidence.
+
+The check invokes the maintained preflight and deployment shell scripts with one
+unchanged compiled CLI, deliberately stops after OpenBao initialization, runs
+complete create preflight again, resumes the same original parent through the
+deployment script, and runs the standard full health script. It requires
+`completed=true`, the original parent journal completion, unchanged OpenBao
+initialization material and maintained configuration, and all required health
+checks passing. Synthetic stores and preserved private logs stay in isolated
+temporary directories; no real environment store or cloud identity is used.
+A NO-GO during this flow fails the test even when it was reported correctly.
+
+Qualification and execution share workload-stage readiness for both the original
+workload and digest-qualified image successors. Completed temporary enrollment
+owners require authenticated original completion and permanent outputs, rather
+than a second enrollment. Completed Kubernetes stages use their frozen input and
+recorded owner history before rendering; migrations and bootstrap resources are
+not created again. New writes require their own admitted child plan. Initial
+create also checks the final selected Management image against the configured
+public CRL export profile, using the same native capability verifier as recovery.
+Create and upgrade also validate the canonical Account Manager runtime mirror
+before scheduling its migration or API, using the same maintained configuration
+contract. Future catalog-generated secrets remain declared create outputs.
+Dev CI image rollout remains manually triggered.
+
+The current native fixture supports the foundation and migration processes;
+application rollout/tunnel and later acceptance adapters remain incomplete. Its
+strict full run currently stops at the unsupported Account Manager rollout and
+must not be presented as complete-flow PASS. See the
+[lifecycle verification status](plans/2026-11-22-deployment-lifecycle-convergence.md#verification-status-2026-11-22).
+
 ## Current script flow
 
 This is the current implementation for a complete **existing-environment

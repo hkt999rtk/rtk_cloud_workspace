@@ -541,6 +541,18 @@ CA; cluster-scoped ingress objects carry the stack label for native discovery.
 Missing recorded material, conflicting owners or changed identity stop the stage.
 
 Producer/consumer paths beneath the canonical selected environment store are:
+Initialized OpenBao-first continuation uses the same six create qualification
+requirements and the same ordinary active create artifact. Its target/provider
+evidence verifies the original allocated owners instead of requiring their
+absence. Source-only evidence at
+`deployment/create/openbao-first-checkpoint/<proof-sha256>/proof.json`, selected
+by the adjacent `active.json`, is produced by complete preflight and consumed by
+the original create executor through the ordinary artifact's bootstrap gate.
+It never authorizes execution by itself. Dev, staging and prod select the same
+modern flow from their maintained settings; legacy checkpoint profiles retain
+their explicit compatibility boundaries. All paths are relative to the selected
+canonical environment store with 0700 directories and 0600 files.
+
 `deployment/create/preflight/<plan-sha256>/qualification-*/artifact.json` for
 preflight's immutable plan, formal publication provenance and expiring gates;
 `deployment/create/executions/<plan-sha256>/execution-*/journal.json` for admitted

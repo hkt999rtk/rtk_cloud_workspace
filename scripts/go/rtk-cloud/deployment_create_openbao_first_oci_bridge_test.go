@@ -18,6 +18,9 @@ func installIsolatedOpenBaoOCIBridge(t *testing.T, bin, privateDir string) {
 	// Supply unmodified registry responses as <sha256>.json in this directory.
 	inputDir := strings.TrimSpace(os.Getenv("RTK_TEST_OPENBAO_OCI_INPUT_DIR"))
 	if inputDir == "" {
+		if os.Getenv("RTK_TEST_LIFECYCLE_COMPLETE") == "1" {
+			t.Fatal("complete script lifecycle requires native OCI fixtures")
+		}
 		t.Skip("set RTK_TEST_OPENBAO_OCI_INPUT_DIR to the directory containing digest-named public OpenBao OCI JSON fixtures")
 	}
 	digests := []string{

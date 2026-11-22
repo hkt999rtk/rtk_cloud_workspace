@@ -22,6 +22,7 @@ type isolatedPublicationInput struct {
 	Repository, Revision, Primary string
 	RunID                         int64
 	Attempt                       int
+	Manifest                      []byte
 	Images                        map[string]string
 }
 
@@ -68,6 +69,9 @@ func installIsolatedPublicationDNS(t *testing.T, fakeBin, zone string, publicati
 			images[ref] = map[string]string{"digest": ref, "source": "https://github.com/" + p.Repository, "revision": p.Revision}
 		}
 		manifest := mustProviderRecoveryJSON(map[string]any{"schema": "rtk-service-image/v1", "repository": p.Repository, "source_commit": p.Revision, "run_id": fmt.Sprint(p.RunID), "run_attempt": fmt.Sprint(p.Attempt), "image": p.Primary, "digest": p.Images[p.Primary], "images": roles})
+		if len(p.Manifest) != 0 {
+			manifest = append([]byte(nil), p.Manifest...)
+		}
 		archive := publicationZIP(t, "image-manifest.json", manifest)
 		artifactID := p.RunID + 100000
 		run := map[string]any{"id": p.RunID, "head_sha": p.Revision, "head_branch": "main", "event": "push", "status": "completed", "conclusion": "success", "run_attempt": p.Attempt}

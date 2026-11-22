@@ -72,7 +72,7 @@ func TestOpenBaoFirstRecoveryEnvironmentScope(t *testing.T) {
 	for _, tc := range []struct {
 		environment string
 		want        bool
-	}{{"dev", true}, {"staging", false}, {"prod", false}, {"production", false}, {"", false}} {
+	}{{"dev", true}, {"staging", true}, {"prod", true}, {"production", false}, {"", false}} {
 		if got := openBaoFirstRecoverySupportedEnvironment(tc.environment); got != tc.want {
 			t.Errorf("environment %q: got %v, want %v", tc.environment, got, tc.want)
 		}

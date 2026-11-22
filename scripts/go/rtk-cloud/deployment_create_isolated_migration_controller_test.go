@@ -36,6 +36,7 @@ type isolatedMigrationPending struct {
 	result   isolatedMigrationResult
 }
 type isolatedMigrationController struct {
+	diagnostic                                               string
 	listener                                                 net.Listener
 	capability, objects, root, docker, network, owner, stack string
 	selected                                                 map[string]string
@@ -187,7 +188,16 @@ func (c *isolatedMigrationController) handle(conn net.Conn) {
 	_ = json.NewEncoder(conn).Encode(result)
 }
 
-func (c *isolatedMigrationController) wait(namespace, name string) isolatedMigrationResult {
+func (c *isolatedMigrationController) wait(namespace, name string) (result isolatedMigrationResult) {
+	boundary := "scope"
+	defer func() {
+		if result.Error {
+			c.traceMu.Lock()
+			c.diagnostic = boundary
+			c.traceMu.Unlock()
+		}
+	}()
+
 	bad := isolatedMigrationResult{Code: -1, Error: true}
 	image, allowed := c.selected[name]
 	expectedNS := c.stack + "-video-cloud"
@@ -204,6 +214,7 @@ func (c *isolatedMigrationController) wait(namespace, name string) isolatedMigra
 	if !component.MatchString(name) || !component.MatchString(namespace) {
 		return bad
 	}
+	boundary = "job-object"
 	path := filepath.Join(c.objects, "Job_"+namespace+"_"+name+".json")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -218,11 +229,13 @@ func (c *isolatedMigrationController) wait(namespace, name string) isolatedMigra
 	if job["kind"] != "Job" || meta["name"] != name || meta["namespace"] != namespace || !component.MatchString(uid) {
 		return bad
 	}
+	boundary = "job-template"
 	pod := deploymentplan.Map(deploymentplan.Map(deploymentplan.Map(job["spec"])["template"])["spec"])
 	cs := certIssuerObjectList(pod["containers"])
 	if len(cs) != 1 || deploymentplan.Map(cs[0])["image"] != image {
 		return bad
 	}
+	boundary = "original-intent"
 	key := namespace + "/" + name + "/" + uid
 	body := deploymentplan.Clone(job)
 	delete(body, "status")
@@ -247,6 +260,7 @@ func (c *isolatedMigrationController) wait(namespace, name string) isolatedMigra
 	c.runs[key] = pending
 	c.mu.Unlock()
 	defer close(pending.done)
+	boundary = "referenced-secret"
 	secrets := map[string]map[string]string{}
 	for _, x := range certIssuerObjectList(deploymentplan.Map(cs[0])["envFrom"]) {
 		name := deploymentplan.String(deploymentplan.Map(deploymentplan.Map(x)["secretRef"])["name"])
@@ -271,14 +285,20 @@ func (c *isolatedMigrationController) wait(namespace, name string) isolatedMigra
 	c.traceMu.Lock()
 	c.executed++
 	c.traceMu.Unlock()
+	boundary = "native-execution"
 	var observed isolatedMigrationRuntime
 	code, err := runIsolatedMigrationJob(ctx, c.docker, c.root, c.network, c.owner, job, map[string]bool{image: true}, secrets, filepath.Join(c.root, "job-"+uid+".log"), func(runtime isolatedMigrationRuntime) error {
 		observed = runtime
 		return nil
 	})
 	if err != nil {
+		c.traceMu.Lock()
+		c.diagnostic = err.Error()
+		boundary = err.Error()
+		c.traceMu.Unlock()
 		return bad
 	}
+	boundary = "native-observation"
 	if observed.ExitCode != code {
 		return bad
 	}

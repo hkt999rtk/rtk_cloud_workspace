@@ -15,6 +15,25 @@ import (
 // permission groups. This initialization changes only the new database roles;
 // it does not insert issuer, authority, approval or consumer receipt rows.
 func initializeEnvironmentCreateDatabaseRoles(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, store secretStore, execution *environmentCreateExecution, apply environmentCreateBootstrapApply) error {
+	if err := execution.Check(ctx); err != nil {
+		return err
+	}
+	roles := createOpenBaoACKCompletionEntry(execution.Journal, "kubernetes/database-runtime-roles")
+	secrets := createOpenBaoACKCompletionEntry(execution.Journal, "kubernetes/database-runtime-secrets")
+	if roles != nil && roles.State == "completed" && secrets != nil && secrets.State == "completed" {
+		if err := apply(ctx, "database-runtime-roles", nil); err != nil {
+			return err
+		}
+		return apply(ctx, "database-runtime-secrets", nil)
+	}
+	started := roles != nil || secrets != nil
+	for _, stage := range []string{"database-runtime-roles", "database-runtime-secrets"} {
+		frozen, err := readEnvironmentCreateStageInput(store, execution, stage)
+		if err != nil {
+			return err
+		}
+		started = started || frozen != nil
+	}
 	groups := map[string]string{"controller": "rtk_pki_controller", "issuer": "rtk_pki_issuer", "verifier": "rtk_pki_verifier"}
 	passwords := map[string]string{}
 	for _, role := range sortedMapKeys(groups) {
@@ -25,6 +44,9 @@ func initializeEnvironmentCreateDatabaseRoles(ctx context.Context, cfg deploymen
 		}
 		raw, err := readStorageEvidenceFile(path)
 		if errors.Is(err, os.ErrNotExist) {
+			if started {
+				return environmentCreateBlocker("deployment.bootstrap.database", "original database login material is missing; preserve the original stage and recover its credentials")
+			}
 			raw = []byte(randomSecret())
 			if err := store.write(relative, raw, false); err != nil {
 				return err

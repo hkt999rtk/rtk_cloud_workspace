@@ -29,12 +29,23 @@ import (
 // assert GO: provider and publication endpoints are synthetic and Docker run
 // deliberately refuses to impersonate real native binaries or ceremonies.
 func TestIsolatedFreshShellPreflightReportsRealNoGo(t *testing.T) {
+	if os.Getenv("RTK_TEST_LIFECYCLE_COMPLETE") == "1" {
+		for _, key := range []string{"RTK_TEST_FRESH_SHELL", "RTK_TEST_FRESH_CREATE", "RTK_TEST_OPENBAO_FIRST", "RTK_TEST_REAL_REGISTRAR", isolatedCustodyStopEnv} {
+			if os.Getenv(key) != "1" {
+				t.Fatal("complete script lifecycle requires", key)
+			}
+		}
+		if runtime.GOOS != "darwin" {
+			t.Fatal("complete script lifecycle requires the macOS network sandbox")
+		}
+	}
+
 	if runtime.GOOS != "darwin" || os.Getenv("RTK_TEST_FRESH_SHELL") != "1" {
 		t.Skip("opt-in macOS isolated full shell preflight")
 	}
 	releaseManifest := strings.TrimSpace(os.Getenv("RTK_TEST_VIDEO_RELEASE_MANIFEST"))
 	if os.Getenv("RTK_TEST_REAL_REGISTRAR") == "1" && releaseManifest == "" {
-		t.Skip("set RTK_TEST_VIDEO_RELEASE_MANIFEST to the exact published Video Cloud image-manifest.json for the isolated registrar fixture")
+		t.Fatal("set RTK_TEST_VIDEO_RELEASE_MANIFEST to the exact published Video Cloud image-manifest.json for the isolated registrar fixture")
 	}
 	workspace := writeDeploymentFixture(t, "dev", "lke")
 	if err := os.Chmod(workspace, 0700); err != nil {
@@ -80,6 +91,7 @@ func TestIsolatedFreshShellPreflightReportsRealNoGo(t *testing.T) {
 		}
 	}
 	appendFile(t, architecturePath, architecture.String())
+	appendFile(t, filepath.Join(environmentRoot, "environment.env"), "AUTH_TOKEN_BASE_URL=https://admin.dev.example.test\nSENDMAIL_HTTP_BASE_URL=https://sm.realtekconnect.com\n")
 	writeTestFile(t, filepath.Join(environmentRoot, "storage.env"), "RUNTIME_MEDIA_STORAGE_POLICY=colocated\nRUNTIME_MEDIA_STORAGE_BUCKET=rtk-cloud-dev-runtime-us-sea\nRUNTIME_MEDIA_STORAGE_PREFIX=environments/video-cloud-dev\nRUNTIME_OTA_STORAGE_MODE=dedicated\nRUNTIME_OTA_STORAGE_POLICY=colocated\nRUNTIME_OTA_STORAGE_BUCKET=rtk-cloud-dev-ota-firmware-us-sea\nRUNTIME_OTA_STORAGE_PREFIX=environments/video-cloud-dev\n")
 	cfg, err := resolveDeploymentConfig(workspace, "dev", environmentRoot)
 	if err != nil {
@@ -112,7 +124,7 @@ func TestIsolatedFreshShellPreflightReportsRealNoGo(t *testing.T) {
 		t.Fatal(err)
 	}
 	acmeCA := filepath.Join(store.Root, "test/acme-trust/ca.pem")
-	operator := map[string]string{"LINODE_TOKEN": "isolated-provider-token", "GHCR_PULL_USERNAME": "isolated-user", "GHCR_PULL_TOKEN": "isolated-fake-gh-only", "GODADDY_KEY": "isolated-dns-key", "GODADDY_SECRET": "isolated-dns-secret", "LINODE_MEDIA_OBJ_ACCESS_KEY_ID": "isolated-media-key", "LINODE_MEDIA_OBJ_SECRET_ACCESS_KEY": "isolated-media-secret", "LINODE_OTA_OBJ_ACCESS_KEY_ID": "isolated-ota-key", "LINODE_OTA_OBJ_SECRET_ACCESS_KEY": "isolated-ota-secret", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_EMAIL": "operator@example.test", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_PASSWORD": "isolated-strong-password", "PKI_OPERATOR_SIGNER_REF": "isolated-signer"}
+	operator := map[string]string{"LINODE_TOKEN": "isolated-provider-token", "GHCR_PULL_USERNAME": "isolated-user", "GHCR_PULL_TOKEN": "isolated-fake-gh-only", "GODADDY_KEY": "isolated-dns-key", "GODADDY_SECRET": "isolated-dns-secret", "LINODE_MEDIA_OBJ_ACCESS_KEY_ID": "isolated-media-key", "LINODE_MEDIA_OBJ_SECRET_ACCESS_KEY": "isolated-media-secret", "LINODE_OTA_OBJ_ACCESS_KEY_ID": "isolated-ota-key", "LINODE_OTA_OBJ_SECRET_ACCESS_KEY": "isolated-ota-secret", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_EMAIL": "operator@example.test", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_PASSWORD": "isolated-strong-password", "PKI_OPERATOR_SIGNER_REF": "isolated-signer", "SENDMAIL_HTTP_BEARER_TOKEN": "isolated-only-sendmail-token"}
 	operator["LKE_PUBLIC_HTTPS_ACME_SERVER"] = acme.server.URL + "/directory"
 	for key, value := range operator {
 		if err := store.write(filepath.Join("operator/env", key), []byte(value), false); err != nil {
@@ -172,34 +184,29 @@ func TestIsolatedFreshShellPreflightReportsRealNoGo(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(workspace, "repos"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	const videoRevision = "a779bac7189a1563b69ddcaccf837ec389395f67"
-	const videoAPI = "ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api@sha256:12067783a9e4337f1da4ef31e7576bc71298fca8a63bb841b7f1d8bbdb669e55"
-	const videoEMQX = "ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-emqx-pki@sha256:1a31147328a3bf4a0b93d511c915e4f7f4b7ddc4cdb3f7a2a1dd6b9912a140d7"
-	const videoBao = "ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-openbao-pki@sha256:269dcd39a6200bd7c2c854e6bc75861f82bb11816251c95a71ffaedec77dbe2e"
+	videoRevision := "a779bac7189a1563b69ddcaccf837ec389395f67"
+	videoAPI := "ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api@sha256:12067783a9e4337f1da4ef31e7576bc71298fca8a63bb841b7f1d8bbdb669e55"
+	videoEMQX := "ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-emqx-pki@sha256:1a31147328a3bf4a0b93d511c915e4f7f4b7ddc4cdb3f7a2a1dd6b9912a140d7"
+	videoBao := "ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-openbao-pki@sha256:269dcd39a6200bd7c2c854e6bc75861f82bb11816251c95a71ffaedec77dbe2e"
+	var nativePublication isolatedNativePublication
+	if os.Getenv("RTK_TEST_REAL_REGISTRAR") == "1" {
+		publication, err := readIsolatedNativePublication(releaseManifest)
+		if err != nil {
+			t.Fatal("native fixture publication", err)
+		}
+		nativePublication = publication
+		videoRevision, videoAPI, videoEMQX, videoBao = publication.Revision, publication.API, publication.MQTT, publication.OpenBao
+	}
 	const accountImage = "ghcr.io/hkt999rtk/rtk_account_manager/account-manager@sha256:1d118e86ec9bbc35c213f0e162b3a974a6ab49adc535491727d12c7e1b8e58a0"
 	const accountRevision = "4341a05ec727735e8ef52ddd2394beffef81a986"
-	if os.Getenv("RTK_TEST_REAL_REGISTRAR") == "1" {
-		var manifest struct {
-			Source  string `json:"source_commit"`
-			Run     string `json:"run_id"`
-			Attempt string `json:"run_attempt"`
-			Images  map[string]struct {
-				Image  string `json:"image"`
-				Digest string `json:"digest"`
-			} `json:"images"`
-		}
-		raw, err := os.ReadFile(releaseManifest)
-		if err != nil || json.Unmarshal(raw, &manifest) != nil || manifest.Source != videoRevision || manifest.Run != "42844520933" || manifest.Attempt != "1" || manifest.Images["video_cloud_api"].Image+"@"+manifest.Images["video_cloud_api"].Digest != videoAPI || manifest.Images["emqx_pki"].Image+"@"+manifest.Images["emqx_pki"].Digest != videoEMQX || manifest.Images["openbao_pki"].Image+"@"+manifest.Images["openbao_pki"].Digest != videoBao {
-			t.Fatal("exact #777 published manifest is required")
-		}
-	}
+
 	var publications []isolatedPublicationInput
 	for i, source := range lkeServiceImageSources() {
 		actual := filepath.Join(root, source.RepoPath)
 		if os.Getenv("RTK_TEST_REAL_REGISTRAR") == "1" && source.RepoName == "rtk_video_cloud" {
 			actual = strings.TrimSpace(os.Getenv("RTK_TEST_RELEASE_SOURCE"))
 			if actual == "" {
-				t.Skip("set RTK_TEST_RELEASE_SOURCE to a clean isolated Video Cloud checkout under the selected temporary directory")
+				t.Fatal("set RTK_TEST_RELEASE_SOURCE to a clean isolated Video Cloud checkout under the selected temporary directory")
 			}
 			resolved, err := filepath.EvalSymlinks(actual)
 			if err != nil || !isolatedScriptTempPath(resolved) {
@@ -229,7 +236,7 @@ func TestIsolatedFreshShellPreflightReportsRealNoGo(t *testing.T) {
 		images := map[string]string{primary: digest(primary)}
 		if os.Getenv("RTK_TEST_REAL_REGISTRAR") == "1" && source.RepoName == "rtk_video_cloud" {
 			if revision != videoRevision {
-				t.Fatal("release source revision differs from #777 manifest")
+				t.Fatal("release source revision differs from the supplied manifest")
 			}
 			images[primary] = strings.Split(videoAPI, "@")[1]
 		}
@@ -252,11 +259,11 @@ func TestIsolatedFreshShellPreflightReportsRealNoGo(t *testing.T) {
 				}
 			}
 		}
-		runID := int64(300 + i)
+		publication := isolatedPublicationInput{Repository: repo, Revision: revision, Primary: primary, RunID: int64(300 + i), Attempt: 1, Images: images}
 		if os.Getenv("RTK_TEST_REAL_REGISTRAR") == "1" && source.RepoName == "rtk_video_cloud" {
-			runID = 42844520933
+			publication.RunID, publication.Attempt, publication.Manifest = nativePublication.RunID, nativePublication.Attempt, nativePublication.Manifest
 		}
-		publications = append(publications, isolatedPublicationInput{Repository: repo, Revision: revision, Primary: primary, RunID: runID, Attempt: 1, Images: images})
+		publications = append(publications, publication)
 	}
 	git("-c", "user.name=Isolated Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "synthetic environment inputs")
 	bin := t.TempDir()
@@ -318,23 +325,10 @@ func isolatedTestHTTPSClient() *http.Client {
 	}
 	credentialsOverlayPath := filepath.Join(store.Root, "test/overlays/deployment_credentials.go")
 	overlayFiles := map[string]string{publicTLSSource: overlaySourcePath, credentialsSource: credentialsOverlayPath}
-	if os.Getenv("RTK_TEST_OPENBAO_FIRST") == "1" {
-		createSource := filepath.Join(root, "scripts/go/rtk-cloud/deployment_create.go")
-		raw, err := os.ReadFile(createSource)
-		if err != nil {
-			t.Fatal(err)
-		}
-		original := "openBaoFirst := false"
-		if strings.Count(string(raw), original) != 1 {
-			t.Fatal("test-only builder overlay target changed")
-		}
-		modified := strings.Replace(string(raw), original, "openBaoFirst := true", 1)
-		if err := store.write("test/overlays/deployment_create.go", []byte(modified), false); err != nil {
-			t.Fatal(err)
-		}
-		overlayFiles[createSource] = filepath.Join(store.Root, "test/overlays/deployment_create.go")
-		t.Log("isolated CLI build uses test-only OpenBao-first plan builder overlay before qualification")
-	}
+	// The synthetic environment already declares PKI_STATE_BACKEND=openbao.
+	// Use the production builder unchanged; an overlay here would conceal a
+	// configuration or ordering regression in the actual create path.
+
 	if os.Getenv(isolatedCustodyStopEnv) == "1" {
 		if os.Getenv("RTK_TEST_OPENBAO_FIRST") != "1" || os.Getenv("RTK_TEST_FRESH_CREATE") != "1" {
 			t.Fatal("isolated custody interruption requires same-parent OpenBao-first create")
@@ -366,25 +360,7 @@ func isolatedTestHTTPSClient() *http.Client {
 	// Both official wrappers build separately. In this isolated test only,
 	// compile the overlay once and pass the identical private binary to both.
 	// The source tree and overlay are fingerprinted around both invocations.
-	fingerprintScript := `import hashlib, os, sys
-root, overlay = sys.argv[1:]
-h = hashlib.sha256()
-def add(path, label):
-    if os.path.islink(path) or not os.path.isfile(path): raise SystemExit(2)
-    with open(path, 'rb') as f: data = f.read()
-    h.update(label.encode()+b'\0'+str(len(data)).encode()+b'\0'+data)
-for rel in ('go.work', 'go.work.sum'):
-    add(os.path.join(root, rel), rel)
-for base, dirs, files in os.walk(os.path.join(root, 'scripts/go'), followlinks=False):
-    dirs.sort()
-    if any(os.path.islink(os.path.join(base, d)) for d in dirs): raise SystemExit(2)
-    for name in sorted(files):
-        path = os.path.join(base, name)
-        add(path, os.path.relpath(path, root))
-for name in sorted(os.listdir(overlay)):
-    add(os.path.join(overlay, name), 'overlay/'+name)
-print(h.hexdigest())
-`
+	fingerprintScript := isolatedScriptSourceFingerprint
 	if err := store.write("test/source-fingerprint.py", []byte(fingerprintScript), false); err != nil {
 		t.Fatal(err)
 	}
@@ -630,7 +606,7 @@ os.execv("/usr/bin/curl", ["curl"] + args)
 		calls, readErr := os.ReadFile(callsPath)
 		binaryHash, hashErr := os.ReadFile(binarySHA)
 		sourceHash, sourceErr := os.ReadFile(sourceSHA)
-		if readErr != nil || hashErr != nil || sourceErr != nil || strings.TrimSpace(string(calls)) != strings.TrimSpace(string(binaryHash))+"\n"+strings.TrimSpace(string(binaryHash)) || len(strings.TrimSpace(string(binaryHash))) != 64 || len(strings.TrimSpace(string(sourceHash))) != 64 {
+		if readErr != nil || hashErr != nil || sourceErr != nil || !isolatedLifecycleBuildsMatch(calls, binaryHash) || len(strings.TrimSpace(string(binaryHash))) != 64 || os.Getenv("RTK_TEST_LIFECYCLE_COMPLETE") == "1" && len(strings.Fields(string(calls))) != 5 || len(strings.TrimSpace(string(sourceHash))) != 64 {
 			t.Fatal("isolated preflight and create did not use the same verified CLI")
 		}
 		t.Logf("isolated wrapper source SHA-256 %s; shared CLI SHA-256 %s", strings.TrimSpace(string(sourceHash)), strings.TrimSpace(string(binaryHash)))

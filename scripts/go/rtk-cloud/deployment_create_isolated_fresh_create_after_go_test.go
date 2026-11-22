@@ -123,6 +123,32 @@ func runIsolatedFreshCreateAfterGO(t *testing.T, store secretStore, cfg deployme
 		env = append(env, k+"="+v)
 	}
 	env, jobPort, jobController := installIsolatedFreshFoundationMigration(t, store, cfg, selected, controller, kubeDir, kubectl, vars["RTK_FRESH_EXPECTED_KUBECONFIG"], env)
+	defer func() {
+		if t.Failed() {
+			retained := retainIsolatedFreshFailure(t, store, kubeDir)
+			t.Log("latest isolated continuation failure metadata:", retained)
+			if jobController != nil {
+				a, b, c, d, e := jobController.safeProgress()
+				t.Log("native migration counters:", a, b, c, d, e)
+				jobController.traceMu.Lock()
+				diagnostic := jobController.diagnostic
+				jobController.traceMu.Unlock()
+				t.Log("native migration diagnostic:", diagnostic)
+				paths, _ := filepath.Glob(filepath.Join(jobController.root, "job-*.log"))
+				for _, path := range paths {
+					raw, err := os.ReadFile(path)
+					if err != nil {
+						t.Fatal("cannot preserve native migration failure log", err)
+					}
+					if err := os.WriteFile(filepath.Join(retained, filepath.Base(path)), raw, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+			}
+		}
+	}()
+
 	if jobPort != 0 {
 		profile += `(allow network-outbound (remote ip "localhost:` + strconv.Itoa(jobPort) + `"))`
 	}
@@ -164,7 +190,7 @@ func runIsolatedFreshCreateAfterGO(t *testing.T, store secretStore, cfg deployme
 			t.Fatal("cannot preserve isolated provider observations", err)
 		}
 		t.Log("isolated create original journal and simulated Kubernetes evidence:", retained)
-		if os.Getenv("RTK_TEST_OPENBAO_FIRST_PROOF") == "1" {
+		if os.Getenv("RTK_TEST_OPENBAO_FIRST_PROOF") == "1" && os.Getenv("RTK_TEST_LIFECYCLE_COMPLETE") != "1" {
 			t.Run("same-parent-checkpoint-evidence", func(t *testing.T) {
 				runIsolatedOpenBaoFirstCheckpointProof(t, store, cfg, env, provider, vars, kubectl, kubeDir, controller, jobController, profile, workspace, environmentRoot, captured.String())
 			})
@@ -173,6 +199,11 @@ func runIsolatedFreshCreateAfterGO(t *testing.T, store secretStore, cfg deployme
 	if ctx.Err() != nil {
 		t.Fatal("isolated formal create timed out; inspect private log", ctx.Err())
 	}
+	if os.Getenv("RTK_TEST_LIFECYCLE_COMPLETE") == "1" {
+		verifyIsolatedCompleteScriptLifecycle(t, store, cfg, root, workspace, environmentRoot, profile, env, captured.String(), runErr)
+		return
+	}
+
 	text := captured.String()
 	if runErr != nil {
 		if !strings.Contains(text, "NO-GO environment=dev operation=create") {
@@ -184,7 +215,7 @@ func runIsolatedFreshCreateAfterGO(t *testing.T, store secretStore, cfg deployme
 				t.Log(line)
 			}
 		}
-		return
+		t.Fatal("isolated create did not complete; inspect preserved failure log")
 	}
 	if !strings.Contains(text, "GO environment=dev operation=create") {
 		t.Fatal("isolated create returned without a final deployment decision")

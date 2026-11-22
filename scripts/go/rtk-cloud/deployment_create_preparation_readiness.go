@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
@@ -58,10 +59,18 @@ func freshPreparationRuntimePlan(plan *deploymentplan.Plan, owners map[string]st
 	return &target, nil
 }
 
+// Image-only successors retain the same workload lifecycle. Only the exact
+// digest-qualified stage form produced by selectedCreateWorkloadImageForward
+// belongs to this family; arbitrary suffixes do not select special readiness.
+func environmentCreateWorkloadStage(stage string) bool {
+	return stage == "workload" || stage == createWorkloadImageForwardStage ||
+		strings.HasPrefix(stage, createWorkloadImageForwardStage+"-") && environmentPreflightDigest.MatchString(strings.TrimPrefix(stage, createWorkloadImageForwardStage+"-"))
+}
+
 // Both preflight dependency admission and deployment use this exact adapter.
 func newEnvironmentCreateStageReadinessBackend(ctx context.Context, cfg deploymentConfig, store secretStore, e *environmentCreateExecution, stage string, plan *deploymentplan.Plan, native environmentKubernetesBackend, live []deploymentplan.Object) (environmentCreateKubernetesBackend, error) {
 	b := environmentCreateKubernetesBackend{environmentKubernetesBackend: native, execution: e, cfg: cfg, store: store, stagePlanSHA256: plan.SHA256(), templateOnly: stage == createRuntimeHostStage || stage == custodyTokenAccessStage}
-	if stage == "workload" || stage == createWorkloadImageForwardStage {
+	if environmentCreateWorkloadStage(stage) {
 		runtime, ok := ctx.Value(environmentCreateBootstrapRuntimeKey{}).(environmentCreateBootstrapRuntime)
 		if ok {
 			if runtime.Execution != e || e == nil || e.Store != store {

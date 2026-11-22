@@ -12,7 +12,7 @@ import (
 )
 
 func TestBootstrapCapabilityExecutionContractChecksImmutableImagesBeforeAllocation(t *testing.T) {
-	for _, mode := range []string{"original", "kv-supported", "kv-final-controller-old", "kv-final-management-old", "kv-final-explicit-compatible", "kv-missing-inspection", "kv-missing-public-crl", "kv-missing-initial-crl", "kv-missing-app-crl", "kv-missing-openbao-crl", "kv-recovery-no-app-crl", "wrong-environment", "mutable-image", "missing-operator", "changed-operator", "changed-template", "existing-authority", "missing-binary", "wrong-service", "missing-feature", "malformed", "oversized", "command-failed"} {
+	for _, mode := range []string{"original", "kv-supported", "kv-management-export-missing", "kv-management-export-supported", "kv-management-final-export-missing", "kv-management-final-export-supported", "kv-final-controller-old", "kv-final-management-old", "kv-final-explicit-compatible", "kv-missing-inspection", "kv-missing-public-crl", "kv-missing-initial-crl", "kv-missing-app-crl", "kv-missing-openbao-crl", "kv-recovery-no-app-crl", "wrong-environment", "mutable-image", "missing-operator", "changed-operator", "changed-template", "existing-authority", "missing-binary", "wrong-service", "missing-feature", "malformed", "oversized", "command-failed"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg, store, _, operator, plan := createDependencyContractFixture(t)
 			cfg.Values["PKI_REQUIRE_USER_MFA"] = "false"
@@ -40,6 +40,22 @@ func TestBootstrapCapabilityExecutionContractChecksImmutableImagesBeforeAllocati
 				}
 
 			}
+			if strings.HasPrefix(mode, "kv-management-") {
+				plan.Images["LKE_PKI_MANAGEMENT_IMAGE"] = plan.Image
+				operator["ACCOUNT_MANAGER_SERVICE_REGISTRATION_CRL_REFRESH_PROFILE"] = "managed-public-pem-v1"
+				if err := store.write("operator/env/ACCOUNT_MANAGER_SERVICE_REGISTRATION_CRL_REFRESH_PROFILE", []byte("managed-public-pem-v1"), false); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if strings.HasPrefix(mode, "kv-management-final-") {
+				selection := environmentImageSelection{Environment: cfg.Environment, Images: map[string]environmentReleaseImage{"LKE_PKI_MANAGEMENT_IMAGE": {Reference: "ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api@sha256:" + strings.Repeat("e", 64)}}}
+				raw := mustProviderRecoveryJSON(selection)
+				operator[environmentImagesKey] = string(raw)
+				if err := store.write("operator/env/"+environmentImagesKey, raw, false); err != nil {
+					t.Fatal(err)
+				}
+			}
 			bin := t.TempDir()
 			log := filepath.Join(bin, "calls")
 			features := []string{"deployment-bootstrap-finalize-v1", "first-trust-v1", "create-service-enrollment-v1", "registry-only-issuance-v1", "fresh-bootstrap-trust-v1", "mqtt-bundle-bootstrap-v1", "owned-server-export-v1", "managed-callback-export-v1", "managed-test-lab-callback-v1", "service-registration-bootstrap-ack-v1"}
@@ -60,6 +76,9 @@ func TestBootstrapCapabilityExecutionContractChecksImmutableImagesBeforeAllocati
 			}
 			for _, service := range []string{"rtk-account-manager", "pkimanagement", "certissuer", "api", "logingester", "pkibroker", "serviceidentity-bootstrap", "emqxpkihost", "mqttfoundation", "shadowworker", "otaservice", "videostorage", "webrtcservice", "cloudlogger"} {
 				name := service
+				if (mode == "kv-management-export-supported" || mode == "kv-management-final-export-missing") && service == "pkimanagement" {
+					features = append(features, "public-registration-crl-bundle-v1")
+				}
 				if service == "rtk-account-manager" {
 					name = "account-manager"
 				}
@@ -91,6 +110,14 @@ done
 if [ "$entrypoint" = /bin/sh ]; then
   test "$RTK_BOOTSTRAP_CAPABILITY_MODE" != missing-binary
   exit
+fi
+if [ "$entrypoint" = /app/pkimanagement ] && [ "${image##*@sha256:}" = eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee ]; then
+ if [ "$RTK_BOOTSTRAP_CAPABILITY_MODE" = kv-management-final-export-supported ]; then
+  printf '%s\n' '{"schema":"rtk-cloud.deployment-capabilities/v1","service":"pkimanagement","features":["public-registration-crl-bundle-v1"]}'
+ else
+  printf '%s\n' '{"schema":"rtk-cloud.deployment-capabilities/v1","service":"pkimanagement","features":[]}'
+ fi
+ exit
 fi
 case "$image" in
   *ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff)
@@ -135,7 +162,7 @@ cat "$RTK_BOOTSTRAP_CAPABILITY_DIRECTORY/${entrypoint##*/}.json"
 			} else {
 				err = qualifyEnvironmentCreateBootstrapCapabilities(context.Background(), cfg, plan, store, operator)
 			}
-			if (err == nil) != (mode == "original" || mode == "kv-supported" || mode == "kv-recovery-no-app-crl" || mode == "kv-final-explicit-compatible") {
+			if (err == nil) != (mode == "original" || mode == "kv-supported" || mode == "kv-recovery-no-app-crl" || mode == "kv-final-explicit-compatible" || mode == "kv-management-export-supported" || mode == "kv-management-final-export-supported") {
 				t.Fatal("unexpected immutable bootstrap capability qualification", err)
 			}
 			if !reflect.DeepEqual(before, createBootstrapStateSnapshot(t, store.Root)) {

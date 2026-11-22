@@ -22,10 +22,10 @@ type createRecoveryCheckpoint struct {
 	IssuerLease   issuerLeaseEnrollmentRecovery
 }
 
-// The existing recovery entry point supports dev only. New profiles must not
-// silently claim staging or production support through checkpoint selection.
+// Modern OpenBao-first checkpoints use the selected environment and original
+// generation. Historical legacy recovery retains its separately scoped guards.
 func openBaoFirstRecoverySupportedEnvironment(environment string) bool {
-	return environment == "dev"
+	return environment == "dev" || environment == "staging" || environment == "prod"
 }
 
 // This selects an early new-generation route only. It grants no admission:

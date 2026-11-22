@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -204,10 +205,9 @@ func TestCreateStageNativeWrapperAcceptsAndRevalidatesKnownOwner(t *testing.T) {
 			}
 		})
 	}
-	for _, mode := range []string{"configuration", "operator", "definitions", "native-uid", "native-body"} {
+	for _, mode := range []string{"configuration", "operator", "native-uid", "native-body"} {
 		t.Run(mode, func(t *testing.T) {
 			before := f.read(t)
-			oldDefs := f.definitions
 			switch mode {
 			case "configuration":
 				original := readTestFile(t, f.architecture)
@@ -227,10 +227,7 @@ func TestCreateStageNativeWrapperAcceptsAndRevalidatesKnownOwner(t *testing.T) {
 						t.Fatal(err)
 					}
 				})
-			case "definitions":
-				f.definitions = []deploymentplan.Definition{{Phase: oldDefs[0].Phase, Object: deploymentplan.Clone(oldDefs[0].Object)}}
-				deploymentplan.Map(f.definitions[0].Object["data"])["selected"] = "changed"
-				t.Cleanup(func() { f.definitions = oldDefs })
+
 			default:
 				changed := f.read(t)
 				object := changed.Objects[p.Resources[0].ID]
@@ -393,5 +390,51 @@ func TestCreateStageNativeWrapperObservesAcceptedSuccessorWithoutReplay(t *testi
 				t.Fatal("refused observation wrote native state")
 			}
 		})
+	}
+}
+
+func TestCreateCompletedStageUsesFrozenInputBeforeRendering(t *testing.T) {
+	f := newNativeCreateStageContract(t, "normal")
+	if err := f.apply(t); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := f.accepted(t)
+	before := f.read(t)
+	// A later session changes derived definitions. It cannot redefine or replay
+	// an already accepted stage; a new write requires its own admitted child.
+	deploymentplan.Map(f.definitions[0].Object["data"])["selected"] = "later-session"
+	if err := f.apply(t); err != nil {
+		t.Fatal("completed original stage was rendered again", err)
+	}
+	after := f.read(t)
+	if after.Writes != before.Writes || after.Leases != before.Leases || after.VolumeReads != before.VolumeReads || deploymentplan.Digest(after.Objects) != deploymentplan.Digest(before.Objects) {
+		t.Fatal("completed observation changed resources")
+	}
+	accepted, _ := f.accepted(t)
+	if accepted.SHA256() != p.SHA256() {
+		t.Fatal("frozen accepted stage changed")
+	}
+}
+
+func TestCreateCompletedStageSkipsRendererAndKeepsPendingFailures(t *testing.T) {
+	f := newNativeCreateStageContract(t, "normal")
+	apply := func(ctx context.Context, stage string, defs []deploymentplan.Definition) error {
+		return applyEnvironmentCreateStage(ctx, f.cfg, f.store, &f.parent, f.e, stage, defs, io.Discard)
+	}
+	renders := 0
+	render := func() ([]deploymentplan.Definition, error) { renders++; return f.definitions, nil }
+	if err := applyEnvironmentCreateRenderedStage(t.Context(), f.e, "native-contract", render, apply); err != nil {
+		t.Fatal(err)
+	}
+	before := f.read(t)
+	if err := applyEnvironmentCreateRenderedStage(t.Context(), f.e, "native-contract", func() ([]deploymentplan.Definition, error) { t.Fatal("completed renderer invoked"); return nil, nil }, apply); err != nil {
+		t.Fatal(err)
+	}
+	if renders != 1 || f.read(t).Writes != before.Writes {
+		t.Fatal("completed stage replayed")
+	}
+	failed := func() ([]deploymentplan.Definition, error) { return nil, fmt.Errorf("pending render refused") }
+	if err := applyEnvironmentCreateRenderedStage(t.Context(), f.e, "new-stage", failed, apply); err == nil || !strings.Contains(err.Error(), "pending render refused") {
+		t.Fatal("pending renderer failure hidden", err)
 	}
 }

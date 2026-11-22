@@ -51,6 +51,10 @@ type unifiedDeploymentDependencies struct {
 func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 	return unifiedDeploymentDependencies{
 		ContinueCreate: func(ctx context.Context, cfg deploymentConfig, o unifiedDeploymentOptions, report *unifiedDeploymentReport, out, diagnostics io.Writer) (bool, error) {
+			if handled, err := tryUnifiedOpenBaoFirstCreate(ctx, cfg, o, report, out, diagnostics); handled {
+				return true, err
+			}
+
 			if handled, err := tryUnifiedIssuerEnrollment(ctx, cfg, o, report, out, diagnostics); handled {
 				return true, err
 			}

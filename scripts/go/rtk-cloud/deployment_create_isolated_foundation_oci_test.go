@@ -18,6 +18,9 @@ func installIsolatedFoundationOCIBridge(t *testing.T, bin, privateDir string) {
 	// Supply unmodified registry responses as <sha256>.json in this directory.
 	inputDir := strings.TrimSpace(os.Getenv("RTK_TEST_FOUNDATION_OCI_INPUT_DIR"))
 	if inputDir == "" {
+		if os.Getenv("RTK_TEST_LIFECYCLE_COMPLETE") == "1" {
+			t.Fatal("complete script lifecycle requires native OCI fixtures")
+		}
 		t.Skip("set RTK_TEST_FOUNDATION_OCI_INPUT_DIR to the directory containing digest-named public foundation OCI JSON fixtures")
 	}
 	if !isolatedScriptTempPath(bin) || !isolatedScriptTempPath(privateDir) {
@@ -27,9 +30,60 @@ func installIsolatedFoundationOCIBridge(t *testing.T, bin, privateDir string) {
 	images := []image{
 		{"docker.io/library/postgres:16-alpine", "cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685", "075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571", "75f5a96988cdf694a215073c3e9c001b706b371e2f94df3967f2efdec2787f6b"},
 		{"docker.io/valkey/valkey:8-alpine", "081c2f5cb575efc901aa80ff9cdbd1ec6a301682fd35e1ebb4b0990a4a4a8507", "32627109abf6f741121096b45c732f758876803efd7b2e1018ebc0350d117119", "09f1cebdbddf5d5c6e7521bd66e488a55bc11c47736572c101d9d0cf628121d0"},
-		{"ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api", "12067783a9e4337f1da4ef31e7576bc71298fca8a63bb841b7f1d8bbdb669e55", "ee4e72cc978df2013c9ae783a441bbc2d9cb4ef3b0444a74e6ec9ccad80ff22a", "823a0857eda7cd4f319fcdc7b322674e9748cd158604d25f3f8a8a8edccb4361"},
+
 		{"ghcr.io/hkt999rtk/rtk_account_manager/account-manager", "1d118e86ec9bbc35c213f0e162b3a974a6ab49adc535491727d12c7e1b8e58a0", "ca46a85f8f98be99bc8ca2e532389f769318ecc4c11e2b022c9a6e57d0bb1f7f", "10441aae65ee84b882e5f3c7f199bc1ee00eeac8d8916ceaf59f7ccb0588e80d"},
 	}
+	publication, err := readIsolatedNativePublication(os.Getenv("RTK_TEST_VIDEO_RELEASE_MANIFEST"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := image{ref: strings.Split(publication.API, "@")[0], index: strings.TrimPrefix(strings.Split(publication.API, "@")[1], "sha256:")}
+	indexRaw, err := os.ReadFile(filepath.Join(inputDir, api.index+".json"))
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(indexRaw)) != api.index {
+		t.Fatal("selected API OCI index unavailable", err)
+	}
+	var index struct {
+		Manifests []struct {
+			Digest   string `json:"digest"`
+			Platform struct {
+				OS           string `json:"os"`
+				Architecture string `json:"architecture"`
+			} `json:"platform"`
+		} `json:"manifests"`
+	}
+	if json.Unmarshal(indexRaw, &index) != nil {
+		t.Fatal("invalid selected API OCI index")
+	}
+	for _, m := range index.Manifests {
+		if m.Platform.OS == "linux" && m.Platform.Architecture == "amd64" {
+			if api.child != "" {
+				t.Fatal("ambiguous API platform")
+			}
+			api.child = strings.TrimPrefix(m.Digest, "sha256:")
+		}
+	}
+	if !environmentPreflightDigest.MatchString(api.child) {
+		t.Fatal("selected API platform absent")
+	}
+	childRaw, err := os.ReadFile(filepath.Join(inputDir, api.child+".json"))
+	var child struct {
+		Config struct {
+			Digest string `json:"digest"`
+		} `json:"config"`
+	}
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(childRaw)) != api.child || json.Unmarshal(childRaw, &child) != nil {
+		t.Fatal("selected API child unavailable", err)
+	}
+	api.config = strings.TrimPrefix(child.Config.Digest, "sha256:")
+	if !environmentPreflightDigest.MatchString(api.config) {
+		t.Fatal("selected API configuration unavailable")
+	}
+	images = append(images, api)
+	allowed := map[string]map[string]bool{}
+	for _, item := range images {
+		allowed[item.ref+"@sha256:"] = map[string]bool{item.index: true, item.child: true}
+	}
+	allowedJSON, _ := json.Marshal(allowed)
 	docker, err := exec.LookPath("docker")
 	if err != nil {
 		t.Fatal("real Docker client unavailable")
@@ -86,16 +140,12 @@ func installIsolatedFoundationOCIBridge(t *testing.T, bin, privateDir string) {
 		t.Fatal(err)
 	}
 	shim := `#!/usr/bin/python3
-import hashlib,os,sys
+import hashlib,json,os,sys
 args=sys.argv[1:]
 if len(args)==7 and args[0]=='--config' and args[2:6]==['buildx','imagetools','inspect','--raw']:
  root=os.path.realpath(os.environ['RTK_CLOUD_CONFIG_ROOT']); config=os.path.realpath(args[1])
  if os.path.commonpath([root,config])!=root or not os.path.isfile(os.path.join(config,'config.json')):sys.exit(71)
- refs={
- 'docker.io/library/postgres:16-alpine@sha256:':{'cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685','075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571'},
- 'docker.io/valkey/valkey:8-alpine@sha256:':{'081c2f5cb575efc901aa80ff9cdbd1ec6a301682fd35e1ebb4b0990a4a4a8507','32627109abf6f741121096b45c732f758876803efd7b2e1018ebc0350d117119'},
- 'ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api@sha256:':{'12067783a9e4337f1da4ef31e7576bc71298fca8a63bb841b7f1d8bbdb669e55','ee4e72cc978df2013c9ae783a441bbc2d9cb4ef3b0444a74e6ec9ccad80ff22a'},
- 'ghcr.io/hkt999rtk/rtk_account_manager/account-manager@sha256:':{'1d118e86ec9bbc35c213f0e162b3a974a6ab49adc535491727d12c7e1b8e58a0','ca46a85f8f98be99bc8ca2e532389f769318ecc4c11e2b022c9a6e57d0bb1f7f'}}
+ refs=json.loads('` + string(allowedJSON) + `')
  for base,allowed in refs.items():
   if args[6].startswith(base):
    digest=args[6][len(base):]

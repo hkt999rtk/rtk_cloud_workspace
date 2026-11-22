@@ -357,6 +357,30 @@ func qualifyEnvironmentCreateBootstrapCapabilitiesWithMode(ctx context.Context, 
 			capabilities = append(capabilities, environmentProductCapability{image, "/app/serviceidentity-bootstrap", "serviceidentity-bootstrap", serviceIdentityBootstrapCapabilities("openbao")})
 		}
 	}
+	// The final Management role may differ from the ceremony image. Qualify
+	// its declared export profile before allocation, using recovery's native
+	// capability verifier and the exact selected environment image.
+	if operator["ACCOUNT_MANAGER_SERVICE_REGISTRATION_CRL_REFRESH_PROFILE"] == "managed-public-pem-v1" {
+		selected, err := parseEnvironmentImageSelection(cfg.Environment, operator[environmentImagesKey])
+		if err != nil {
+			return err
+		}
+		image := p.Images["LKE_PKI_MANAGEMENT_IMAGE"]
+		if explicit, ok := selected.Images["LKE_PKI_MANAGEMENT_IMAGE"]; ok {
+			image = explicit.Reference
+		}
+		if replacement := createRuntimeImageCapabilityRepair(ctx)["LKE_PKI_MANAGEMENT_IMAGE"]; replacement.Reference != "" {
+			image = replacement.Reference
+		}
+		if !immutableEnvironmentImage.MatchString(image) {
+			return environmentCreateBootstrapBlocker("selected Management export profile requires its exact immutable runtime image")
+		}
+		if err := verifyCreateRuntimeManagementCRLCapabilities(ctx, image, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, name, args...).Output()
+		}); err != nil {
+			return err
+		}
+	}
 	for _, capability := range capabilities {
 		if !immutableEnvironmentImage.MatchString(capability.Image) {
 			return environmentCreateBootstrapBlocker("the initial authentication capability has no exact formal immutable image")

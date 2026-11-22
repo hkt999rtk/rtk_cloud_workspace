@@ -54,7 +54,7 @@ func validateOpenBaoFirstCheckpointProof(p openBaoFirstCheckpointProof, q openBa
 	if err != nil {
 		return err
 	}
-	if cfg.Environment != "dev" || p.Schema != openBaoFirstCheckpointProofSchema || p.Environment != cfg.Environment || p.Stack != cfg.Values["CLOUD_STACK_NAME"] || p.ConfigurationSHA256 != deploymentplan.Digest(cfg) || !environmentPreflightDigest.MatchString(checker) || p.CheckerSHA256 != checker || deploymentplan.Digest(p.Qualification) != deploymentplan.Digest(q) {
+	if !openBaoFirstRecoverySupportedEnvironment(cfg.Environment) || p.Schema != openBaoFirstCheckpointProofSchema || p.Environment != cfg.Environment || p.Stack != cfg.Values["CLOUD_STACK_NAME"] || p.ConfigurationSHA256 != deploymentplan.Digest(cfg) || !environmentPreflightDigest.MatchString(checker) || p.CheckerSHA256 != checker || deploymentplan.Digest(p.Qualification) != deploymentplan.Digest(q) {
 		return bad()
 	}
 	if q.Schema != "rtk-cloud.openbao-first-source/v1" || q.Environment != cfg.Environment || !environmentPreflightDigest.MatchString(q.ParentSHA256) || !environmentPreflightDigest.MatchString(q.ParentOwnerSHA256) || !environmentPreflightDigest.MatchString(q.ParentJournalSHA256) || !environmentPreflightDigest.MatchString(q.OperatorSHA256) || q.Foundation.ParentState != "completed" || !q.Foundation.Accepted || !environmentPreflightDigest.MatchString(q.Foundation.PlanSHA256) || !environmentPreflightDigest.MatchString(q.Foundation.JournalSHA256) || q.OpenBao != "initialized" || q.Transport != "completed" || q.Management != "completed" || q.Signer != "completed" {
@@ -73,7 +73,7 @@ func publishOpenBaoFirstCheckpointProof(ctx context.Context, cfg deploymentConfi
 	bad := func() (openBaoFirstCheckpointProof, string, error) {
 		return openBaoFirstCheckpointProof{}, "", createProviderRecoveryBlock("original OpenBao-first evidence cannot be published")
 	}
-	if e == nil || e.Store != store || cfg.Environment != "dev" || e.Check(ctx) != nil {
+	if e == nil || e.Store != store || !openBaoFirstRecoverySupportedEnvironment(cfg.Environment) || e.Check(ctx) != nil {
 		return bad()
 	}
 	base, err := prepareEnvironmentCreateDirectories(store, openBaoFirstCheckpointProofBase)

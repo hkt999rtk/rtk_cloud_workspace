@@ -2,8 +2,12 @@ package main
 
 import (
 	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
@@ -37,7 +41,7 @@ func renderEnvironmentRuntimeDependencyDefinitionsWithFuture(env, secrets, opera
 			return nil, bad(key, "runtime feature intent must be an explicit boolean")
 		}
 	}
-	required := []string{"postgres", "billing-service-token", "billing-internal-token", "billing-debit-token", "billing-cloud-creation", "billing-handoff", "mqtt-usage-settlement", "payment-reference-encryption", "fleet-read-token", "ota-bff-token", "job-authorization-token", "cloud-logger-ingest-token", "cloud-logger-billing-usage-token", "grafana-admin-password"}
+	required := []string{"email-outbox-encryption", "postgres", "billing-service-token", "billing-internal-token", "billing-debit-token", "billing-cloud-creation", "billing-handoff", "mqtt-usage-settlement", "payment-reference-encryption", "fleet-read-token", "ota-bff-token", "job-authorization-token", "cloud-logger-ingest-token", "cloud-logger-billing-usage-token", "grafana-admin-password"}
 	if env["SUPPORT_TICKETS_ENABLED"] == "true" {
 		required = append(required, "zammad-postgres-password", "zammad-redis-password", "zammad-integration-token")
 	}
@@ -95,6 +99,24 @@ func renderEnvironmentRuntimeDependencyDefinitionsWithFuture(env, secrets, opera
 	if len(missing) != 0 {
 		sort.Strings(missing)
 		return nil, bad(strings.Join(missing, ","), "canonical inputs for the complete runtime dependency set are unavailable")
+	}
+	// Validate the same canonical mirror consumed by the migration and API.
+	// Fresh generated secrets remain declared outputs; public settings and
+	// operator-held credentials must already satisfy the native contract.
+	account, err := decodeEnvironmentCreateManifests(lkeAccountManagerSecretManifest(env))
+	if err != nil || len(account) != 1 {
+		return nil, bad("account-manager-runtime", "canonical Account Manager runtime could not be rendered")
+	}
+	accountValues := map[string]string{}
+	for key, value := range deploymentplan.Map(account[0].Object["stringData"]) {
+		text, ok := value.(string)
+		if !ok {
+			return nil, bad("account-manager-runtime", "canonical Account Manager runtime has invalid values")
+		}
+		accountValues[key] = text
+	}
+	if err := validateEnvironmentAccountEmailSettings(accountValues); err != nil {
+		return nil, bad("Secret/"+lkeNamespaceName(env, "account-manager")+"/account-manager-runtime", err.Error())
 	}
 	if err := lkeValidatePayPalRuntime(env); err != nil {
 		return nil, bad("PAYPAL_ENABLED", err.Error())
@@ -214,4 +236,29 @@ func bindEnvironmentRuntimeDependencyOwners(definitions, produced []deploymentpl
 		d.Object, d.Retain = wanted, true
 	}
 	return definitions, nil
+}
+
+// Ordinary runtime validates the native configuration contract. The separate
+// shared email cutover command's fixed hosted-domain policy does not apply to
+// explicitly configured production or private-cloud mail transports.
+func validateEnvironmentAccountEmailSettings(values map[string]string) error {
+	for _, key := range []string{"AUTH_TOKEN_BASE_URL", "SENDMAIL_HTTP_BASE_URL"} {
+		parsed, err := url.Parse(strings.TrimSpace(values[key]))
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Path != "" && parsed.Path != "/" {
+			return fmt.Errorf("%s must be an absolute credential-free HTTP(S) origin", key)
+		}
+		if values["ACCOUNT_MANAGER_ENV"] == "production" && parsed.Scheme != "https" {
+			return fmt.Errorf("%s must use https in production", key)
+		}
+	}
+	if strings.TrimSpace(values["SENDMAIL_HTTP_BEARER_TOKEN"]) == "" {
+		return errors.New("SENDMAIL_HTTP_BEARER_TOKEN is required")
+	}
+	if raw := strings.TrimSpace(values["SENDMAIL_HTTP_TIMEOUT"]); raw != "" {
+		timeout, err := time.ParseDuration(raw)
+		if err != nil || timeout <= 0 {
+			return errors.New("SENDMAIL_HTTP_TIMEOUT must be a positive duration")
+		}
+	}
+	return validateEmailOutboxDeployEnv(values)
 }
