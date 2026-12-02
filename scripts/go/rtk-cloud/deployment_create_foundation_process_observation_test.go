@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -143,7 +144,7 @@ func (c *isolatedOpenBaoFirstController) observeFoundationProcesses(ctx context.
 			spec["volumes"] = append(certIssuerObjectList(spec["volumes"]), deploymentplan.Object{"name": "data", "persistentVolumeClaim": deploymentplan.Object{"claimName": "data-postgresql-0"}})
 		}
 		process := c.foundationProcesses[role]
-		pod := deploymentplan.Object{"apiVersion": "v1", "kind": "Pod", "metadata": deploymentplan.Object{"name": podName, "namespace": ns, "uid": podUID, "resourceVersion": "isolated", "ownerReferences": []any{deploymentplan.Object{"apiVersion": "apps/v1", "kind": ownerKind, "name": ownerName, "uid": ownerUID, "controller": true}}}, "spec": spec, "status": deploymentplan.Object{"phase": "Running", "conditions": []any{deploymentplan.Object{"type": "Ready", "status": "True"}}, "containerStatuses": []any{deploymentplan.Object{"name": containerName, "image": image, "imageID": process.ConfigDigest, "containerID": "docker://" + process.Container, "ready": true, "started": true, "state": deploymentplan.Object{"running": deploymentplan.Object{"startedAt": process.StartedAt}}}}}}
+		pod := deploymentplan.Object{"apiVersion": "v1", "kind": "Pod", "metadata": isolatedFoundationPodMetadata(target, podName, ns, podUID, ownerKind, ownerName, ownerUID), "spec": spec, "status": deploymentplan.Object{"phase": "Running", "conditions": []any{deploymentplan.Object{"type": "Ready", "status": "True"}}, "containerStatuses": []any{deploymentplan.Object{"name": containerName, "image": image, "imageID": process.ConfigDigest, "containerID": "docker://" + process.Container, "ready": true, "started": true, "state": deploymentplan.Object{"running": deploymentplan.Object{"startedAt": process.StartedAt}}}}}}
 		if err := c.writeIsolatedFoundationObject(filepath.Join(c.objects, "Pod_"+ns+"_"+podName+".json"), pod); err != nil {
 			return bad("22")
 		}
@@ -216,6 +217,16 @@ func isolatedFoundationControllerStatus(controller deploymentplan.Object, expect
 	return status, nil
 }
 
+func isolatedFoundationPodMetadata(controller deploymentplan.Object, podName, namespace, podUID, ownerKind, ownerName, ownerUID string) deploymentplan.Object {
+	meta := deploymentplan.Object{"name": podName, "namespace": namespace, "uid": podUID, "resourceVersion": "isolated", "ownerReferences": []any{deploymentplan.Object{"apiVersion": "apps/v1", "kind": ownerKind, "name": ownerName, "uid": ownerUID, "controller": true}}}
+	template := deploymentplan.Map(deploymentplan.Map(controller["spec"])["template"])
+	labels := deploymentplan.Map(deploymentplan.Map(template["metadata"])["labels"])
+	if labels != nil {
+		meta["labels"] = deploymentplan.Clone(labels)
+	}
+	return meta
+}
+
 func TestIsolatedFoundationControllerStatusRejectsDrift(t *testing.T) {
 	base := deploymentplan.Object{"kind": "StatefulSet", "metadata": deploymentplan.Object{"uid": "original", "generation": float64(1)}, "spec": deploymentplan.Object{"template": deploymentplan.Object{"spec": deploymentplan.Object{"containers": []any{deploymentplan.Object{"name": "postgres"}}}}}}
 	if _, err := isolatedFoundationControllerStatus(base, "original", true); err != nil {
@@ -240,12 +251,26 @@ func (c *isolatedOpenBaoFirstController) writeIsolatedFoundationObject(path stri
 	}
 	var current deploymentplan.Object
 	if readExecutionJSON(path, &current) == nil {
-		if !isolatedMockCSIObjectMatches(obj, current) {
+		matches := isolatedMockCSIObjectMatches(obj, current)
+		if obj["kind"] == "Pod" {
+			// The caller has re-probed this exact owner-labelled process and data mount.
+			// Permit its controller's updated labels, without accepting any other drift.
+			want := deploymentplan.Clone(obj)
+			deploymentplan.Map(want["metadata"])["labels"] = deploymentplan.Map(deploymentplan.Map(current["metadata"])["labels"])
+			wantStatuses := certIssuerObjectList(deploymentplan.Map(obj["status"])["containerStatuses"])
+			gotStatuses := certIssuerObjectList(deploymentplan.Map(current["status"])["containerStatuses"])
+			if deploymentplan.Map(obj["metadata"])["deletionTimestamp"] != nil || len(wantStatuses) != 1 || len(gotStatuses) != 1 || deploymentplan.Map(wantStatuses[0])["containerID"] == "" || !reflect.DeepEqual(wantStatuses, gotStatuses) || !isolatedMockCSIObjectMatches(want, current) {
+				return errors.New("synthetic pod owner or process changed")
+			}
+			if matches {
+				return nil
+			}
+		} else if !matches {
 			return errors.New("synthetic owner changed")
+		} else {
+			return nil
 		}
-		return nil
-	}
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+	} else if _, err := os.Lstat(path); !os.IsNotExist(err) {
 		return errors.New("synthetic object unreadable")
 	}
 	b, err := json.Marshal(obj)

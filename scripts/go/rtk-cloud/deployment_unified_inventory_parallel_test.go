@@ -108,6 +108,7 @@ def obj(kind,name,namespace=''):
 if args==['get','namespace','-o','json']:
  update('namespace')
  names=['unrelated']+namespaces+[stack+'x-foreign']
+ if mode=='scoped': names += [stack+'-irrelevant']
  names += ['video-cloud-'+env+'-foreign' for env in ['dev','staging','prod'] if stack!='video-cloud-'+env]
  print(json.dumps({'items':[obj('Namespace',name) for name in names]}))
 elif args[:2]==['get',os.environ['RTK_INVENTORY_PROCESS_NAMESPACED_KINDS']]:

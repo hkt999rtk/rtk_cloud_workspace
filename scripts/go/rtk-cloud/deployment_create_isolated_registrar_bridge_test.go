@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"golang.org/x/sys/unix"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,8 +22,9 @@ import (
 	"time"
 )
 
-// isolatedRegistrarBridge exposes only the three bounded local-image actions
-// required for TURN artifact extraction, never a Docker daemon socket.
+// isolatedRegistrarBridge exposes bounded local-image artifact extraction,
+// capability probes and the maintained offline native PKI ceremony recipe.
+// It never exposes a Docker daemon socket to the isolated script.
 type isolatedRegistrarBridge struct {
 	server                                  *httptest.Server
 	mu                                      sync.Mutex
@@ -91,6 +94,14 @@ func (b *isolatedRegistrarBridge) serve(w http.ResponseWriter, r *http.Request) 
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
 	fail := func() { http.Error(w, "restricted docker operation failed", http.StatusBadRequest) }
+	if len(req.Args) > 18 && req.Args[0] == "run" && req.Args[18] == "/app/pkiceremony" {
+		if req.Config != "" || !b.ceremonyRequest(req.Args) {
+			fail()
+			return
+		}
+		b.runCeremony(ctx, w, req.Args)
+		return
+	}
 	if len(req.Args) >= 15 && req.Args[0] == "run" {
 		expected := []string{"run", "--rm", "--platform", "linux/amd64", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--entrypoint"}
 		if req.Config != "" || !equalIsolatedRegistrarStrings(req.Args[:12], expected) || !b.capabilityBinaries[req.Args[13]][req.Args[12]] {
@@ -224,6 +235,141 @@ func (b *isolatedRegistrarBridge) serve(w http.ResponseWriter, r *http.Request) 
 	}
 	fail()
 }
+
+// Validate only the maintained Docker recipe and its bounded file arguments.
+// Native pkiceremony independently validates issuer policy, approval digests,
+// CSR/parent bindings, encrypted custody and every cryptographic operation.
+func (b *isolatedRegistrarBridge) ceremonyRequest(args []string) bool {
+	prefix := []string{"run", "--rm", "--platform", "linux/amd64", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "--mount", "type=bind,src=" + b.root + ",dst=/store", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m", "--entrypoint", "/app/pkiceremony", b.image}
+	if b.image != isolatedPKINativeImage || len(args) <= len(prefix) || !equalIsolatedRegistrarStrings(args[:len(prefix)], prefix) {
+		return false
+	}
+	var required []string
+	switch args[20] {
+	case "generate":
+		required = []string{"--issuer", "--passphrase-file", "--out", "--expected-request-sha256"}
+	case "sign":
+		required = []string{"--issuer", "--key", "--passphrase-file", "--out", "--expected-request-sha256", "--expected-csr-sha256"}
+	case "crl":
+		required = []string{"--issuer", "--crl-request", "--key", "--passphrase-file", "--out", "--expected-request-sha256"}
+	default:
+		return false
+	}
+	flags := make(map[string]string)
+	if (len(args)-21)%2 != 0 {
+		return false
+	}
+	for i := 21; i < len(args); i += 2 {
+		key, value := args[i], args[i+1]
+		if value == "" || flags[key] != "" {
+			return false
+		}
+		allowed := false
+		for _, name := range required {
+			allowed = allowed || key == name
+		}
+		if args[20] == "sign" && (key == "--parent" || key == "--expected-parent-sha256") {
+			allowed = true
+		}
+		if !allowed {
+			return false
+		}
+		flags[key] = value
+	}
+	for _, name := range required {
+		if flags[name] == "" {
+			return false
+		}
+	}
+	if (flags["--parent"] == "") != (flags["--expected-parent-sha256"] == "") {
+		return false
+	}
+	for flag, value := range flags {
+		if strings.HasPrefix(flag, "--expected-") {
+			if !environmentPreflightDigest.MatchString(value) {
+				return false
+			}
+		} else if !b.ceremonyPath(value, flag == "--out") {
+			return false
+		}
+	}
+	return true
+}
+
+// Resolve no alternate store and follow no symlink component. Inputs are real
+// private files; output must be absent under an already private directory.
+func (b *isolatedRegistrarBridge) ceremonyPath(path string, output bool) bool {
+	if !strings.HasPrefix(path, "/store/") || strings.ContainsAny(path, "\x00\r\n,") {
+		return false
+	}
+	relative := strings.TrimPrefix(path, "/store/")
+	if relative == "." || relative == "" || filepath.Clean(relative) != relative || strings.HasPrefix(relative, "../") || filepath.IsAbs(relative) {
+		return false
+	}
+	current := b.root
+	parts := strings.Split(relative, "/")
+	for i := -1; i < len(parts); i++ {
+		if i >= 0 {
+			current = filepath.Join(current, parts[i])
+		}
+		info, err := os.Lstat(current)
+		if i == len(parts)-1 && output {
+			return errors.Is(err, os.ErrNotExist)
+		}
+		if err != nil || info.Mode()&os.ModeSymlink != 0 {
+			return false
+		}
+		if i < len(parts)-1 {
+			if !info.IsDir() || info.Mode().Perm() != 0700 {
+				return false
+			}
+		} else if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 256<<10 {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *isolatedRegistrarBridge) runCeremony(ctx context.Context, w http.ResponseWriter, request []string) {
+	cid, err := os.CreateTemp(b.root, ".isolated-ceremony-cid-*")
+	if err != nil {
+		http.Error(w, "native ceremony container identity unavailable", http.StatusBadRequest)
+		return
+	}
+	cidPath := cid.Name()
+	_ = cid.Close()
+	_ = os.Remove(cidPath)
+	owner := "rtk-native-ceremony-" + filepath.Base(cidPath)
+	defer func() {
+		defer os.Remove(cidPath)
+		raw, err := os.ReadFile(cidPath)
+		id := strings.TrimSpace(string(raw))
+		if err != nil || len(id) != 64 || strings.Trim(id, "0123456789abcdef") != "" {
+			return
+		}
+		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		actual, err := b.run(cleanup, "inspect", "--format", `{{.Id}}|{{index .Config.Labels "rtk.test.owner"}}|{{.Config.Image}}|{{.Path}}`, id)
+		if err == nil && strings.TrimSpace(string(actual)) == id+"|"+owner+"|"+b.image+"|/app/pkiceremony" {
+			_, _ = b.run(cleanup, "rm", "-f", id)
+		}
+	}()
+	args := append([]string{"run", "--pull=never", "--cidfile", cidPath, "--label", "rtk.test.owner=" + owner}, request[1:]...)
+	out, err := b.run(ctx, args...)
+	if err != nil {
+		// The production caller retains these real native diagnostics privately.
+		// Do not replace the native error with a generated ceremony response.
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write(out)
+		var native *exec.ExitError
+		if errors.As(err, &native) {
+			_, _ = w.Write(native.Stderr)
+		}
+		return
+	}
+	_, _ = w.Write(out)
+}
+
 func equalIsolatedRegistrarStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -264,6 +410,9 @@ req = urllib.request.Request(os.environ['RTK_TEST_REGISTRAR_BRIDGE'] + '/docker'
 try:
     with urllib.request.urlopen(req, timeout=35) as result:
         sys.stdout.buffer.write(result.read())
+except urllib.error.HTTPError as result:
+    sys.stderr.buffer.write(result.read())
+    sys.exit(1)
 except Exception:
     sys.exit(1)
 `

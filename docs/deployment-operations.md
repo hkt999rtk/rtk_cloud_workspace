@@ -77,13 +77,115 @@ image build and CI duration are separate from the rollout duration.
 The strict isolated lifecycle test driver is `scripts/test-deployment-lifecycle.sh
 --fixtures /absolute/path/to/native-fixtures`. The fixture directory contains
 `image-manifest.json`, a clean `source/` checkout matching that published Video
-Cloud source, and `oci/<digest>.json` registry responses. The current native
+Cloud source, and `oci/<digest>.json` registry responses for each selected native image and
+its linux/amd64 manifest. The current native
 fixture reads its source and images from the explicitly supplied immutable
 manifest; it never selects or updates an environment release. Fixtures must be
 inside the selected `TMPDIR`; for fixtures under `/private/tmp`, prefix the command
 with `TMPDIR=/private/tmp`. This check uses macOS network isolation and
 cached native Docker packages. Missing prerequisites fail; they do not count as
-passing or skipped complete-flow evidence.
+passing or skipped complete-flow evidence. Before the long create prefix, the
+driver requires the selected MQTT image's complete native broker startup,
+continuous readiness, QUIC application and actual VM arguments. It also runs
+all maintained application CRL Job envelopes with actual native mounts and
+process-user checks; expected IDs come from the original Pod/container policy
+or an independent observation of the selected image. A third native check
+verifies that the finalized broker URL and canonical API credentials are accepted
+with the optional handoff worker disabled; it stops at the next required-DB
+boundary and claims no PKI or readiness. A fourth check runs the selected native
+normal validators for the ordinary API, Device/App API profiles and LogIngester
+with the actual final rendered environment. It requires reaching construction
+after validation and claims no dependency, identity or readiness success.
+Two fast admission regressions also require the shared completion reader to
+resolve both original fresh-create and provider-recovery artifacts, including
+a replaced preflight pointer and rejection of changed or missing evidence.
+Retained-holder recipes, historical compatibility and matched-owner diagnostic
+regressions also execute. A native cleanup DB fixture uses the selected native
+foundation profile's pinned PostgreSQL child and the actual rendered custody
+reader; explicit synthetic registry inputs exercise native cleanup, marker,
+credential absence, idempotent retry, observation and original process retirement
+on the same container ID. It then performs an actual conditional Secret
+DELETE through the native API and observes Ingress followed by the maintained
+external workload catalog, using the normal workload health validator. Selected
+StorageClass fixtures are explicit; original Namespace and PV/PVC bytes remain
+unchanged. This does not claim native finalizer, external application or ACK
+acceptance. Four CSI inventory regressions require unrelated control objects
+to be ignored, unsafe relevant files to identify only a safe basename, and
+missing bound owners to fail without storage recreation. A concurrently deleted
+unallocated owner may disappear from the snapshot, never qualify allocation.
+Three private HTTP response-retention checks and four original trust/revocation
+checks also run. The existing complete finalizer contract includes403 partial
+progress and delayed covering-CRL publication, in addition to409 conflicts.
+A short public TLS regression also binds the exact qualified host catalog to
+one isolated DNS provider inventory. It exercises the unchanged authoritative
+and recursive propagation barrier, actual ACME/JWS/CSR signing, original Secret
+publication, owned TXT cleanup and same-order recovery. DNS transport remains
+inside the isolated provider; no public resolver or live zone is contacted.
+A fast canonical-snapshot regression also verifies that the reusable executable
+cache lives in its own0700 temporary directory outside SecretStore. Private
+source/binary hash metadata stays0600 inside the store; production permission
+checks retain their complete coverage.
+A fast renderer regression also uses the full flow's exact selected fresh
+configuration, joins its maintained native producer definitions to the observed
+OpenBao custody target and renders the ordinary full catalog. It uses explicit
+synthetic identity bindings, not native acceptance evidence. A separate static
+qualification regression requires the existing final Controller policy to be
+checked before native template/output dependencies; neither settings nor runtime
+state may change.
+The exact-configuration regression also renders the canonical runtime producers,
+binds their original owners and resolves the complete executable dependency
+graph. The same selected final catalog's native Pod containers also exercise
+the isolated environment resolver. Missing post-bootstrap producer values are
+represented only by in-memory test placeholders, so this check is not evidence
+of actual Secret availability. Nullable Kubernetes EnvVar fields are treated as
+unset while conflicting nonempty value and source remain invalid. Fast catalog,
+Account worker and exact-owner regressions also run before the long flow. The
+catalog check requires each selected final workload to have either native
+execution support or an explicitly bounded external Kubernetes model. The
+non-PKI clip verifier is modeled at its configured replica count, including
+four modeled Pods in the regression; its shared image is not evidence of native
+clip verifier execution. The model rejects other programs, PKI/identity inputs
+and ACK producers even when they use the same image.
+Namespace-controller CA tests require creation-only publication from the
+same original Kubernetes API CA and inventory-based projections; absent or
+changed ConfigMaps/namespace owners must fail without recreation. Aggregate
+failure diagnostics retain every validated Kubernetes ID while rejecting private
+paths or arbitrary process text.
+The native rollout fixture retries actual declared probes within the original
+rollout request deadline; it no longer substitutes a shorter local 45-second
+limit. Cancellation or deadline expiry fails the observation without marking the
+native process ready. A short readiness regression covers delayed success and
+expiry. A second native observation is rechecked within the same deadline if
+only its declared probe transiently fails. Original resource or controller
+identity changes remain terminal and have separate diagnostics. During an
+admitted replacement, an original container that has already exited is
+verified against its actual image, owner, start and network and then archived
+with its real exit code; it is never considered ready. Unknown or foreign
+containers still prevent replacement. After rollout, target-workload
+acceptance re-reads the actual inventory when an owned Pod temporarily reports
+a container not ready, within the environment's existing rollout timeout and
+the original overall deadline. A persistent unready Pod blocks completion;
+owner, image, and other evidence failures are not retried or waived.
+The Billing initial schema owner uses the selected real Billing migration image,
+not the modeled external workload image. Before the long flow, the driver checks
+its source revision and OCI manifests, runs the rendered migration against a
+disposable PostgreSQL instance, and compares every recorded migration version to
+the selected source. For distroless images, the isolated runner resolves numeric
+UID/GID from the selected image's own user metadata and passwd without requiring
+a shell. These are test-fixture inputs, not environment release settings.
+`native-prereq.jsonl` must contain PASS for every prerequisite selected by
+`scripts/test-deployment-lifecycle.sh`. The driver defines the native and full
+flow time limits, including bounded real trust-refresh waits in failure/recovery
+regressions. The full emulated create/interruption/resume/closure/health test has
+one shared upper bound; the CLI execution budget uses the same original start
+across interruption and resume. Actual stage durations remain recorded. This
+is an isolated test budget and changes no maintained environment setting. On an ARM Docker
+engine running this selected amd64 Erlang package, the isolated execution adapter
+mounts a readonly copy of the pinned image's VM argument file, preserving its
+original bytes/ownership/mode and appending only single JIT mapping. This also
+survives the unchanged supervisor's child-environment filtering. Declared Pod
+settings, image digest and protocol features remain unchanged; a contradictory
+mapping fails locally instead of being overwritten.
 
 The check invokes the maintained preflight and deployment shell scripts with one
 unchanged compiled CLI, deliberately stops after OpenBao initialization, runs
@@ -108,10 +210,103 @@ before scheduling its migration or API, using the same maintained configuration
 contract. Future catalog-generated secrets remain declared create outputs.
 Dev CI image rollout remains manually triggered.
 
-The current native fixture supports the foundation and migration processes;
-application rollout/tunnel and later acceptance adapters remain incomplete. Its
-strict full run currently stops at the unsupported Account Manager rollout and
-must not be presented as complete-flow PASS. See the
+A complete native403 response of exactly `Service identity denied` or
+`management identity denied` proves listener rejection before handler dispatch.
+The original ceremony client may wait one native trust sweep within its current
+deadline, recheck execution ownership, and repeat that exact unexecuted request
+once. A different, prefixed or truncated failure does not grant this permission.
+An ordinary finalizer403 permits only read-only original-session observation.
+Another dispatch requires the original sealed or genuinely expired session,
+full installed roster, matching issuer/root, and that original operator's
+committed native finalization revocation for the same bootstrap leaf. The
+current signed CRL must cover its serial and have all configured consumer ACKs.
+Active or unproved state, cancelled or changed ownership, and ambiguous mutation
+responses stop. Existing known409 partial-progress recovery remains available.
+
+All ceremony issuer/operation/CRL reads and password login share a maximum of
+three attempts for temporary transport,429 or5xx failures. Consecutive attempts
+wait one native10-second trust refresh under the original context/deadline,
+with original execution ownership checked before and after waiting. A safe GET
+can span a complete known pre-handler403 followed by503 without a new request
+identity. Unknown403/401, invalid public metadata and permanent failures stop.
+PKI mutations remain single-dispatch after uncertain responses; the exact
+pre-dispatch exception above still allows only one continuation. In particular,
+a finalizer409 followed by a temporary CRL-read503 does not authorize another
+finalizer: the original signed CRL and complete consumer ACK proof must arrive
+first. Exhausted reads preserve the pending original intent and custody.
+
+The native fixture runs the selected foundation, migration, Account Manager and
+PKI/application processes. Its external boundaries model provider allocation,
+Kubernetes controllers/CSI, DNS, VM files/services, ingress and non-PKI UI or
+monitoring workloads; those models cannot produce native identities or ACKs.
+Private raw TCP forwarding preserves actual application HTTP/TLS responses on
+owned Docker internal networks. Workload reads recheck actual retained native
+processes, original resource UIDs and PVC/PV bindings before serving Ready.
+A legal pending, probe-down or stopped original process stays readable through
+the modeled Kubernetes API with current negative status. Existing original
+records recover readiness only after current desired/input bindings still match
+the captured generation and real original processes/probes are healthy again.
+Observation cannot create a child, restart a process or accept a foreign
+UID/image/start time. Old CIDs cannot establish readiness for a new desired
+template. This keeps runtime failure and recovery distinguishable from API
+access failure without pinning a temporary NotReady state forever.
+
+Native sandbox hostnames follow the selected Pod's kubelet semantics: honor a
+valid explicit hostname, otherwise truncate the default Pod name to 63 bytes
+and remove trailing hyphens/dots. Original API Pod/ReplicaSet names, UIDs and
+downward API values remain unchanged. This follows
+[kubelet hostname generation](https://github.com/kubernetes/kubernetes/blob/v1.33.0/pkg/kubelet/kubelet_pods.go#L507-L542),
+rather than passing a long API object name directly into Docker's UTS hostname.
+Sandbox launch stderr is retained in the same private native generation log.
+Jobs reuse the same selected-image user resolution for volume projection and
+init/main execution, without rewriting their original captured definitions.
+Pre-container Job failures retain the first concrete cause once in the original
+Job's private log; diagnostics reject unsafe UIDs, non-private directories,
+symlinks and non-private files rather than writing through them.
+
+When the native finalizer retires a captured bootstrap Secret, the isolated
+observer accepts its absence only with the original admitted child body/UID and
+same-parent production retirement evidence. Namespace copies use their completed
+copy-retirement receipt; the primary source additionally requires the native
+finalization, original credential UID and key/certificate custody hashes.
+The exact original journal remains available after closure. This exception
+permits retained-process observation and explicit authenticated stopping; it
+cannot restore the Secret, repair launch inputs, adopt a replacement, or grant
+new readiness from absent content. Other missing inputs remain errors.
+
+Custody batch inspection uses its cutoff as an observation horizon. Standard
+health requests current validity, while preflight can request validity through
+a future execution window. The isolated recipe accepts any nonzero cutoff,
+matching the selected native reader: actual current identity is always checked,
+and future validity is checked only when requested. Job execution deadlines and
+original owner/image/input checks remain independent and unchanged.
+
+Projected Kubernetes tokens retain their declared audience and lifetime. The
+isolated kubelet boundary renews them before expiration with the same signer and
+original Namespace/ServiceAccount UIDs, and atomically publishes the complete
+volume generation when any declared token is due. A volume may contain multiple
+tokens with different audiences. Each projection stops when its original Pod
+retires. CA bytes, mount permissions and PKI identities remain unchanged. A narrow native OpenBao/API compatibility
+check also verifies the actual TokenReview client request shape.
+
+The isolated CSI boundary follows the original selected StorageClass binding
+mode, provisioner and reclaim policy. Immediate claims do not wait for a
+consumer; WaitForFirstConsumer claims do. Original class/claim/PV identities
+remain fixed, and deleted allocated resources are never recreated by observation.
+Native emptyDir mounts follow kubelet initialization and declared Memory/size
+settings. Owned mount holders preserve tmpfs through sequential init/main use
+and stop after the original Pod's processes retire. Writable directory subpaths
+use native Docker confinement only on newly owned Memory volumes; ConfigMap
+file subpaths retain their separate read-only allowlist. Prepared Docker volume
+mounts disable image copy-up, including ConfigMap files targeting existing image
+paths; bind-backed PVC mount arguments are unchanged. Private PVC contents
+and 0700/0600 files are not broadened by emptyDir initialization.
+Retained 0600 structural records correlate original owner/container IDs with
+declared mounts and security context; environment values, Secret data and
+command argument bodies are omitted.
+
+These adapter checks do not establish complete-flow PASS by themselves. The
+strict original-parent closure and full health result is recorded in the
 [lifecycle verification status](plans/2026-11-22-deployment-lifecycle-convergence.md#verification-status-2026-11-22).
 
 ## Current script flow

@@ -11,16 +11,24 @@ import (
 var deploymentDiagnosticResourcePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9.]{0,62}/([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)?/[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$`)
 
 func safeDeploymentDiagnosticResource(value string) string {
-	if len(value) > 512 || !deploymentDiagnosticResourcePattern.MatchString(value) {
+	// Dependency blockers carry several IDs. Keep the complete bounded list
+	// only after every item passes the existing native ID and kind checks.
+	if len(value) > 64<<10 {
 		return ""
 	}
-	kind, _, _ := strings.Cut(value, "/")
-	switch kind {
-	case "Namespace", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Pod", "Job", "CronJob", "Service", "ConfigMap", "Secret", "PersistentVolumeClaim", "PersistentVolume", "ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "NetworkPolicy", "Ingress", "IngressClass", "PodDisruptionBudget", "HorizontalPodAutoscaler", "Lease", "StorageClass", "CustomResourceDefinition", "ValidatingWebhookConfiguration", "MutatingWebhookConfiguration", "Node":
-		return value
-	default:
-		return ""
+	for _, id := range strings.Split(value, ",") {
+		if len(id) > 512 || !deploymentDiagnosticResourcePattern.MatchString(id) {
+			return ""
+		}
+		kind, _, _ := strings.Cut(id, "/")
+		switch kind {
+		case "Namespace", "Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Pod", "Job", "CronJob", "Service", "ConfigMap", "Secret", "PersistentVolumeClaim", "PersistentVolume", "ServiceAccount", "Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding", "NetworkPolicy", "Ingress", "IngressClass", "PodDisruptionBudget", "HorizontalPodAutoscaler", "Lease", "StorageClass", "CustomResourceDefinition", "ValidatingWebhookConfiguration", "MutatingWebhookConfiguration", "Node":
+			continue
+		default:
+			return ""
+		}
 	}
+	return value
 }
 
 // Classify dry-run diagnostics to a fixed code and discard their original text.

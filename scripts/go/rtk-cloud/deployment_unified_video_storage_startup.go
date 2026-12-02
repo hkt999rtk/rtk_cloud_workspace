@@ -19,7 +19,7 @@ const environmentMediaObservationPath = "deployment/storage/media-render-observa
 const environmentVideoStorageObjectStorageSecret = "video-storage-object-storage"
 
 func videoStorageStartupBlocker(id, cause string) error {
-	return &deploymentplan.Blocker{ID: "deployment.configuration.video-storage-startup", Resource: id, Cause: cause, Next: "restore the enabled independent VideoStorage role's original media allocation and credential/path references; derive its required runtime settings from genuine existing-provider metadata, preserve Core settings, and repeat preflight; do not create a bucket, rotate keys, perform cutover, or require future workload readiness"}
+	return &deploymentplan.Blocker{ID: "deployment.configuration.video-storage-startup", Resource: id, Cause: cause, Next: "restore the selected media consumers' original media allocation and credential/path references; derive its required runtime settings from genuine existing-provider metadata, preserve Core settings, and repeat preflight; do not create a bucket, rotate keys, perform cutover, or require future workload readiness"}
 }
 
 // Media and OTA observations use the same public allocated-provider shape.

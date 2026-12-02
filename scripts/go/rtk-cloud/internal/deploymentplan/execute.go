@@ -1134,7 +1134,17 @@ func (p *Plan) Verify(ctx context.Context, backend Backend) error {
 	for _, resource := range p.Resources {
 		if resource.Action != "retire" && String(resource.Desired["kind"]) == "PersistentVolumeClaim" {
 			if err := backend.Wait(ctx, resource); err != nil {
-				return blocked("deployment.storage.binding", resource.ID, "persistent storage has not bound after consumer rollout", "repair storage capacity, topology and consumer scheduling; keep the execution journal and ownership fence for recovery")
+				var failure *Blocker
+				if errors.As(err, &failure) && failure.Resource == resource.ID {
+					switch failure.ID {
+					case "deployment.rollout", "deployment.rollout.timeout", "deployment.rollout.deadline", "deployment.rollout.cancelled":
+						return err
+					}
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return blocked("deployment.storage.binding", resource.ID, "persistent storage binding could not be verified after consumer rollout", "inspect the original claim phase, storage provider and wait error; keep the execution journal and ownership fence for recovery")
 			}
 		}
 		current, err := backend.Read(ctx, resource.ID)

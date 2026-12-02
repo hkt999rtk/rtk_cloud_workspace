@@ -25,9 +25,11 @@ import (
 // It does not fabricate Kubernetes status, parent receipts, or ACKs. The caller
 // owns the test-labeled Docker network and synthetic Secret inventory.
 type isolatedMigrationRuntime struct {
-	ContainerID string
-	ImageID     string
-	ExitCode    int
+	PodUID         string
+	ContainerID    string
+	ImageID        string
+	ExitCode       int
+	InitContainers map[string]isolatedMigrationRuntime
 }
 
 func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner string, job deploymentplan.Object, selected map[string]bool, secrets map[string]map[string]string, logPath string, observers ...func(isolatedMigrationRuntime) error) (int, error) {
@@ -290,9 +292,23 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 	boundary = "container-security"
 	security := deploymentplan.Map(container["securityContext"])
 	for k := range security {
-		if k != "allowPrivilegeEscalation" && k != "capabilities" && k != "readOnlyRootFilesystem" {
+		if k != "allowPrivilegeEscalation" && k != "capabilities" && k != "readOnlyRootFilesystem" && k != "runAsNonRoot" {
 			return bad()
 		}
+	}
+	if security["runAsNonRoot"] == true {
+		// Kubernetes admits the image default only when it is numeric and
+		// non-root. Preserve that behavior; never substitute a test UID.
+		if podSecurity["runAsUser"] == nil {
+			raw, err := exec.CommandContext(ctx, docker, "image", "inspect", "--format", "{{.Config.User}}", runtimeImage).Output()
+			user, _, _ := strings.Cut(strings.TrimSpace(string(raw)), ":")
+			uid, parseErr := strconv.ParseUint(user, 10, 32)
+			if err != nil || parseErr != nil || uid == 0 {
+				return bad()
+			}
+		}
+	} else if security["runAsNonRoot"] != nil {
+		return bad()
 	}
 	if security["allowPrivilegeEscalation"] == false {
 		args = append(args, "--security-opt", "no-new-privileges")

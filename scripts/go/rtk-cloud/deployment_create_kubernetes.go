@@ -407,10 +407,6 @@ func executeCompiledEnvironmentCreateStage(ctx context.Context, cfg deploymentCo
 				return err
 			}
 		}
-		objects, err := native.TargetWorkloadInventory(ctx, p)
-		if err != nil {
-			return targetWorkloadBlocker("", "selected native stage inventory is unavailable")
-		}
 		var ownerProof []map[string]string
 		if stage == "normal-redis-durable-target" {
 			owners, err := environmentRedisTargetPodOwners(store, p)
@@ -419,31 +415,9 @@ func executeCompiledEnvironmentCreateStage(ctx context.Context, cfg deploymentCo
 			}
 			ownerProof = []map[string]string{owners}
 		}
-		runtimePlan, err := freshPreparationRuntimePlan(p, backend.completedPreparations)
-		if err != nil {
-			return err
-		}
-		// Original resources remain native verified. Only runtime health and its
-		// descendants use the authenticated application workload view.
-		for _, resource := range p.Resources {
-			uid := backend.completedPreparations[resource.ID]
-			if uid == "" {
-				continue
-			}
-			var actual deploymentplan.Object
-			for _, object := range objects {
-				if deploymentplan.ID(object) == resource.ID {
-					actual = object
-					break
-				}
-			}
-			if actual == nil || deploymentplan.Map(actual["metadata"])["uid"] != uid || !deploymentplan.Matches(resource.Desired, actual) {
-				return environmentCreateBootstrapBlocker("completed preparation owner or body changed before workload acceptance: " + resource.ID)
-			}
-		}
-		return verifyEnvironmentTargetWorkloads(ctx, runtimePlan, environmentCreateStageInventory(runtimePlan, objects), func(ctx context.Context, image string) (map[string]bool, error) {
+		return acceptEnvironmentCreateStageWorkloads(ctx, native.RolloutTimeout, time.Second, p, backend.completedPreparations, ownerProof, native.TargetCreateStageWorkloadInventory, func(ctx context.Context, image string) (map[string]bool, error) {
 			return environmentRuntimeImageDigests(ctx, store, image)
-		}, ownerProof...)
+		})
 	}
 	var phaseFences []deploymentplan.PhaseFence
 	if environmentCreateWorkloadStage(stage) {
@@ -484,6 +458,39 @@ func environmentCreateStageBindingsSHA(stage string, definitions []deploymentpla
 
 // Stage acceptance verifies planned controllers and their actual descendants.
 // It cannot certify the whole environment; full acceptance follows bootstrap.
+// Re-read actual stage inventory when a Pod is still starting, using the same
+// environment-defined deadline and strict acceptance as the unified upgrade.
+func acceptEnvironmentCreateStageWorkloads(ctx context.Context, timeout, interval time.Duration, plan *deploymentplan.Plan, completed map[string]string, ownerProof []map[string]string, inventory func(context.Context, *deploymentplan.Plan) ([]deploymentplan.Object, error), images func(context.Context, string) (map[string]bool, error)) error {
+	runtimePlan, err := freshPreparationRuntimePlan(plan, completed)
+	if err != nil {
+		return err
+	}
+	return waitTargetWorkloadReadiness(ctx, timeout, interval, func(ctx context.Context) error {
+		objects, err := inventory(ctx, plan)
+		if err != nil {
+			return targetWorkloadBlocker("", "selected native stage inventory is unavailable")
+		}
+		// Completed enrollment owners must still be original on every observation.
+		for _, resource := range plan.Resources {
+			uid := completed[resource.ID]
+			if uid == "" {
+				continue
+			}
+			var actual deploymentplan.Object
+			for _, object := range objects {
+				if deploymentplan.ID(object) == resource.ID {
+					actual = object
+					break
+				}
+			}
+			if actual == nil || deploymentplan.Map(actual["metadata"])["uid"] != uid || !deploymentplan.Matches(resource.Desired, actual) {
+				return environmentCreateBootstrapBlocker("completed preparation owner or body changed before workload acceptance: " + resource.ID)
+			}
+		}
+		return verifyEnvironmentTargetWorkloads(ctx, runtimePlan, environmentCreateStageInventory(runtimePlan, objects), images, ownerProof...)
+	})
+}
+
 func environmentCreateStageInventory(plan *deploymentplan.Plan, objects []deploymentplan.Object) []deploymentplan.Object {
 	selected := map[string]bool{}
 	live := map[string]deploymentplan.Object{}

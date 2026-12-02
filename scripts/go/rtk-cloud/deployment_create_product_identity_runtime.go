@@ -791,7 +791,7 @@ func productIdentityEnrollmentOwner(cfg deploymentConfig, p environmentCreateBoo
 	pod := environmentPKIPod(job.Object)
 	name := "pki-product-" + strings.TrimPrefix(product.Subject, "service:") + "-" + strings.ReplaceAll(service.BootstrapSessionID, "-", "")[:12]
 	container := deploymentplan.Map(certIssuerObjectList(pod["containers"])[0])
-	container["command"] = []any{"/bin/sh", "-ec", "/app/serviceidentity-bootstrap " + product.Subject + " && exec sleep 3600"}
+	container["command"] = []any{"/bin/sh", "-ec", "/app/serviceidentity-bootstrap " + product.Subject + " && " + environmentCreateCustodyHolderCommand}
 	container["readinessProbe"] = deploymentplan.Object{"exec": deploymentplan.Object{"command": []any{"/bin/sh", "-ec", "test -s /var/lib/pki-service/private/client.json"}}, "periodSeconds": float64(2)}
 	labels := deploymentplan.Object{"app.kubernetes.io/name": name, "rtk.realtek.com/stack": p.Stack}
 	delete(pod, "restartPolicy")

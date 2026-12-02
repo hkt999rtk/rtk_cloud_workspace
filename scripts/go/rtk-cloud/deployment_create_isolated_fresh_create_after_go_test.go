@@ -23,7 +23,7 @@ import (
 // Continue only the exact GO produced by the immediately preceding real shell
 // preflight in the same synthetic store. Provider, DNS, K8s and CSI are explicit
 // test fixtures; this helper never creates an owner, journal, or receipt itself.
-func runIsolatedFreshCreateAfterGO(t *testing.T, store secretStore, cfg deploymentConfig, root, workspace, environmentRoot, profile string, env []string, output []byte, preflightErr error, kubeconfig []byte, provider *isolatedFreshProvider) {
+func runIsolatedFreshCreateAfterGO(t *testing.T, store secretStore, cfg deploymentConfig, root, workspace, environmentRoot, profile string, env []string, output []byte, preflightErr error, kubeconfig []byte, provider *isolatedFreshProvider, kubeAPIs ...*isolatedKubernetesAPI) {
 	t.Helper()
 	if os.Getenv("RTK_TEST_FRESH_CREATE") != "1" {
 		return
@@ -99,9 +99,27 @@ func runIsolatedFreshCreateAfterGO(t *testing.T, store secretStore, cfg deployme
 		t.Fatal("isolated kubectl path is unavailable")
 	}
 	vars, kubeDir := installIsolatedFreshStatefulKube(t, store, kubeconfig, filepath.Dir(kubectl))
+	bindIsolatedFreshProviderNodes(t, provider, cfg, kubeDir)
 	var controller *isolatedOpenBaoFirstController
 	if os.Getenv("RTK_TEST_OPENBAO_FIRST") == "1" {
 		controller = newIsolatedOpenBaoFirstController(t, cfg, store, kubeDir)
+		if len(kubeAPIs) == 1 && kubeAPIs[0] != nil {
+			controller.kubeAPI = kubeAPIs[0]
+			if err := controller.kubeAPI.BindObjects(kubeDir); err != nil {
+				t.Fatal(err)
+			}
+			network, owner, err := controller.ensureIsolatedFoundationNetwork(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			docker, err := exec.LookPath("docker")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := controller.kubeAPI.StartDocker(t.Context(), docker, network, owner, selected.Release.Images["LKE_VIDEO_CLOUD_IMAGE"].Reference); err != nil {
+				t.Fatal(err)
+			}
+		}
 		for key, value := range installIsolatedOpenBaoFirstKubectl(t, filepath.Dir(kubectl), vars["RTK_FRESH_EXPECTED_KUBECONFIG"], controller) {
 			if _, exists := vars[key]; exists {
 				t.Fatal("ambiguous isolated OpenBao fixture environment", key)
@@ -123,10 +141,25 @@ func runIsolatedFreshCreateAfterGO(t *testing.T, store secretStore, cfg deployme
 		env = append(env, k+"="+v)
 	}
 	env, jobPort, jobController := installIsolatedFreshFoundationMigration(t, store, cfg, selected, controller, kubeDir, kubectl, vars["RTK_FRESH_EXPECTED_KUBECONFIG"], env)
+	if os.Getenv("RTK_TEST_LIFECYCLE_COMPLETE") == "1" {
+		var ports []int
+		env, ports = installIsolatedAccountRuntimeBridge(t, jobController, controller, selected.Release, env)
+		for _, port := range ports {
+			profile += `(allow network-outbound (remote ip "localhost:` + strconv.Itoa(port) + `"))`
+		}
+		sshVars, port := installIsolatedDataPlaneSSH(t, cfg, store, selected, sha, kubeDir, filepath.Dir(kubectl))
+		for key, value := range sshVars {
+			env = append(env, key+"="+value)
+		}
+		profile += `(allow network-outbound (remote ip "localhost:` + strconv.Itoa(port) + `"))`
+	}
 	defer func() {
+		retained := retainIsolatedFreshFailure(t, store, kubeDir)
+		t.Log("latest isolated continuation metadata:", retained)
+		if jobController != nil {
+			jobController.retainAccountHTTPDiagnostics(t, retained)
+		}
 		if t.Failed() {
-			retained := retainIsolatedFreshFailure(t, store, kubeDir)
-			t.Log("latest isolated continuation failure metadata:", retained)
 			if jobController != nil {
 				a, b, c, d, e := jobController.safeProgress()
 				t.Log("native migration counters:", a, b, c, d, e)
@@ -134,16 +167,7 @@ func runIsolatedFreshCreateAfterGO(t *testing.T, store secretStore, cfg deployme
 				diagnostic := jobController.diagnostic
 				jobController.traceMu.Unlock()
 				t.Log("native migration diagnostic:", diagnostic)
-				paths, _ := filepath.Glob(filepath.Join(jobController.root, "job-*.log"))
-				for _, path := range paths {
-					raw, err := os.ReadFile(path)
-					if err != nil {
-						t.Fatal("cannot preserve native migration failure log", err)
-					}
-					if err := os.WriteFile(filepath.Join(retained, filepath.Base(path)), raw, 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
+				jobController.retainNativeDiagnostics(t, retained)
 
 			}
 		}
@@ -155,7 +179,7 @@ func runIsolatedFreshCreateAfterGO(t *testing.T, store secretStore, cfg deployme
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 	script := filepath.Join(root, "scripts/deploy-environment.sh")
-	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", script, "create", "--environment", cfg.Environment, "--confirm", cfg.Values["CLOUD_STACK_NAME"], "--plan-sha256", sha, "--workspace", workspace, "--environment-root", environmentRoot, "--timeout", "45m")
+	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", "-p", profile, "/bin/bash", script, "create", "--environment", cfg.Environment, "--confirm", cfg.Values["CLOUD_STACK_NAME"], "--plan-sha256", sha, "--workspace", workspace, "--environment-root", environmentRoot, "--timeout", isolatedLifecycleExecutionTimeout)
 	cmd.Env = append([]string(nil), env...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
@@ -288,6 +312,7 @@ func retainIsolatedFreshFailure(t *testing.T, store secretStore, kubeDir string)
 		t.Fatal("cannot inspect isolated execution journals", statErr)
 	}
 	var objects []map[string]any
+	var discovery []deploymentplan.Object
 	files, err := filepath.Glob(filepath.Join(kubeDir, "*_*.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -303,8 +328,20 @@ func retainIsolatedFreshFailure(t *testing.T, store secretStore, kubeDir string)
 			t.Fatal("invalid isolated Kubernetes object")
 		}
 		metadata := deploymentplan.Map(raw["metadata"])
+		if view := isolatedCustodyDiscoveryObject(raw); view != nil {
+			discovery = append(discovery, view)
+		}
 		status := deploymentplan.Map(raw["status"])
 		row := map[string]any{"kind": raw["kind"], "name": metadata["name"], "namespace": metadata["namespace"], "uid": metadata["uid"], "phase": status["phase"]}
+		if marker := deploymentplan.Map(metadata["labels"])[isolatedModeledRuntimeLabel]; marker != nil {
+			row[isolatedModeledRuntimeLabel] = marker
+		}
+		var runtimes []map[string]any
+		for _, rawStatus := range certIssuerObjectList(status["containerStatuses"]) {
+			item := deploymentplan.Map(rawStatus)
+			runtimes = append(runtimes, map[string]any{"name": item["name"], "containerID": item["containerID"], "imageID": item["imageID"]})
+		}
+		row["runtimes"] = runtimes
 		var conditions []map[string]any
 		for _, condition := range certIssuerObjectList(status["conditions"]) {
 			value := deploymentplan.Map(condition)
@@ -313,7 +350,21 @@ func retainIsolatedFreshFailure(t *testing.T, store secretStore, kubeDir string)
 		row["conditions"] = conditions
 		objects = append(objects, row)
 	}
-	for name, value := range map[string]any{"journals.json": journals, "kubernetes-status.json": objects} {
+	var scopes []deploymentplan.Object
+	paths, err := filepath.Glob(filepath.Join(store.Root, "deployment", "create", "*", "bootstrap", "bindings.json"))
+	if err != nil {
+		t.Fatal("cannot enumerate isolated completed custody inputs", err)
+	}
+	for _, path := range paths {
+		var binding deploymentplan.Object
+		if err := readExecutionJSON(path, &binding); err != nil {
+			t.Fatal("cannot retain isolated completed custody inputs", err)
+		}
+		if custody := deploymentplan.Map(binding["workload_custody"]); custody != nil {
+			scopes = append(scopes, custody)
+		}
+	}
+	for name, value := range map[string]any{"journals.json": journals, "kubernetes-status.json": objects, "custody-discovery-inputs.json": deploymentplan.Object{"objects": discovery, "scopes": scopes}} {
 		data, err := json.Marshal(value)
 		if err != nil || os.WriteFile(filepath.Join(destination, name), data, 0600) != nil {
 			t.Fatal("cannot retain sanitized isolated status")
@@ -357,6 +408,9 @@ func TestRetainIsolatedFreshFailureKeepsPrivateEvidence(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(kubeDir, "safe-calls.log"), []byte("get namespace 0\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.write(filepath.Join("deployment/create", strings.Repeat("a", 64), "bootstrap/bindings.json"), []byte(`{"workload_custody":{"generation":"original-public-generation","owners":[]},"private":"PRIVATE_SENTINEL"}`), false); err != nil {
+		t.Fatal(err)
+	}
 	retained := retainIsolatedFreshFailure(t, store, kubeDir)
 	t.Cleanup(func() { _ = os.RemoveAll(retained) })
 	if !isolatedScriptTempPath(retained) {
@@ -365,6 +419,10 @@ func TestRetainIsolatedFreshFailureKeepsPrivateEvidence(t *testing.T) {
 	info, err := os.Stat(retained)
 	if err != nil || info.Mode().Perm() != 0700 {
 		t.Fatal("retained synthetic root must be private", err)
+	}
+	discovery, err := os.ReadFile(filepath.Join(retained, "custody-discovery-inputs.json"))
+	if err != nil || !strings.Contains(string(discovery), "original-public-generation") || strings.Contains(string(discovery), "PRIVATE_SENTINEL") {
+		t.Fatal("discovery retention lost original custody or retained private binding fields", err)
 	}
 	for path, expected := range map[string]string{"journals.json": "stage", "kubernetes-status.json": "owner", "kubernetes-calls.log": "get namespace 0"} {
 		path = filepath.Join(retained, path)

@@ -1834,7 +1834,7 @@ func (j *freshProductTerminalJoinedScenario) productEnrollmentSubject(t *testing
 					t.Fatal("external native product owner differs from frozen input")
 				}
 				container := deploymentplan.Map(containers[0])
-				expected := []any{"/bin/sh", "-ec", "/app/serviceidentity-bootstrap " + output.Subject + " && exec sleep 3600"}
+				expected := []any{"/bin/sh", "-ec", "/app/serviceidentity-bootstrap " + output.Subject + " && exec sleep infinity"}
 				if container["name"] != "enroll" || deploymentplan.Digest(container["command"]) != deploymentplan.Digest(expected) {
 					t.Fatal("external native product command changed its admitted subject")
 				}

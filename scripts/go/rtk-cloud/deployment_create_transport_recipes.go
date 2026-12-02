@@ -236,6 +236,16 @@ audit "file" "deployment-audit" {
 		return nil, err
 	}
 	pod := environmentPKIPod(openbao)
+	// The retained host is already a PKI consumer during bootstrap; use the
+	// same Pod label as the final environment renderer from its first rollout.
+	template := deploymentplan.Map(deploymentplan.Map(openbao["spec"])["template"])
+	templateMeta := deploymentplan.Map(template["metadata"])
+	templateLabels := deploymentplan.Map(templateMeta["labels"])
+	if templateLabels == nil {
+		templateLabels = deploymentplan.Object{}
+		templateMeta["labels"] = templateLabels
+	}
+	templateLabels["rtk.cloud/pki-consumer"] = "true"
 	deploymentplan.Map(pod["securityContext"])["fsGroupChangePolicy"] = "OnRootMismatch"
 	pod["volumes"] = []any{environmentCreateServiceVolume("file-config", "configMap", "openbao-file"), environmentCreateServiceVolume("host-state", "persistentVolumeClaim", "openbao-pki-identity"), environmentCreateServiceVolume("service-trust", "configMap", "pki-create-service-trust"), environmentCreateServiceVolume("host-trust", "configMap", "pki-create-openbao-tls-trust"), deploymentplan.Object{"name": "host-runtime", "emptyDir": deploymentplan.Object{}}, environmentCreateOpenBaoReviewerVolume()}
 	main := deploymentplan.Map(certIssuerObjectList(pod["containers"])[0])
@@ -328,8 +338,26 @@ audit "file" "deployment-audit" {
 	if err != nil {
 		return nil, err
 	}
-	dependencies = append(dependencies, servicePolicy...)
 	controllerID := "Deployment/" + p.Stack + "-video-cloud/pki-controller"
+	// A partial accepted recovery must preserve its recorded owner verbatim.
+	// Fresh cutover keeps the already prepared overlap trust instead of
+	// reverting the Controller to its earlier bootstrap-only TLS template.
+	partial := runtime.ServiceSessionRecovery != nil && runtime.ServiceSessionRecovery.ManagedTransportRecovery != nil && runtime.ServiceSessionRecovery.ManagedTransportRecovery.Partial != nil
+	if !partial {
+		root, intermediate := roots["openbao_tls"], intermediates["openbao_tls"]
+		manifest, err := json.Marshal([]map[string]string{{"issuer_id": root.ID, "trust_bundle_version": root.BundleVersion}, {"issuer_id": intermediate.ID, "trust_bundle_version": intermediate.BundleVersion}})
+		if err != nil {
+			return nil, err
+		}
+		for i := range servicePolicy {
+			if deploymentplan.ID(servicePolicy[i].Object) == controllerID {
+				if err := configurePreparedOpenBaoConsumer(p, root, manifest, &servicePolicy[i]); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	dependencies = append(dependencies, servicePolicy...)
 	mqttDependencies := []string{controllerID, "ConfigMap/" + p.Stack + "-video-cloud/mqtt-pki-config", "Secret/" + p.Stack + "-video-cloud/mqtt-pki-runtime"}
 	dependencies = append(dependencies, deploymentplan.Definition{Phase: "configuration", Object: config}, deploymentplan.Definition{Phase: "workload", Object: openbao, Dependencies: []string{controllerID, "ConfigMap/" + ns + "/pki-create-service-trust"}}, deploymentplan.Definition{Phase: "workload", Object: mqtt, Dependencies: mqttDependencies})
 	return dependencies, nil

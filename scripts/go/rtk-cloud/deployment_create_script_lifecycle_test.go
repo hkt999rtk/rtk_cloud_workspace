@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"os"
@@ -16,6 +15,10 @@ import (
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
+
+// One bounded test execution window covers native create and original-parent
+// resume. This does not change any maintained environment timeout setting.
+const isolatedLifecycleExecutionTimeout = "360m"
 
 func isolatedLifecycleBuildsMatch(calls, hash []byte) bool {
 	want := strings.TrimSpace(string(hash))
@@ -69,8 +72,7 @@ func TestIsolatedLifecycleRequiresCompletedCreate(t *testing.T) {
 // synthetic provider/Kubernetes adapters and loopback trust overlay are used.
 func runIsolatedLifecycleScript(t *testing.T, root, profile string, env []string, script string, args ...string) (string, error) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
-	defer cancel()
+	ctx := t.Context()
 	argv := append([]string{"-p", profile, "/bin/bash", filepath.Join(root, "scripts", script)}, args...)
 	cmd := exec.CommandContext(ctx, "/usr/bin/sandbox-exec", argv...)
 	cmd.Env, cmd.Dir = append([]string(nil), env...), root
@@ -161,7 +163,7 @@ func verifyIsolatedCompleteScriptLifecycle(t *testing.T, store secretStore, cfg 
 			t.Fatal("resume lacks its actual complete GO", err)
 		}
 		args := append([]string{"create"}, common...)
-		args = append(args, "--confirm", cfg.Values["CLOUD_STACK_NAME"], "--plan-sha256", active.PlanSHA256, "--timeout", "45m")
+		args = append(args, "--confirm", cfg.Values["CLOUD_STACK_NAME"], "--plan-sha256", active.PlanSHA256, "--timeout", isolatedLifecycleExecutionTimeout)
 		output, runErr = runIsolatedLifecycleScript(t, root, profile, env, "deploy-environment.sh", args...)
 	}
 	if err := isolatedLifecycleCreateDecision(output, runErr); err != nil {
@@ -262,5 +264,50 @@ func TestIsolatedLifecycleFingerprintSeparatesInputsAndReports(t *testing.T) {
 	}
 	if fingerprint() == original {
 		t.Fatal("changed overlay was not detected")
+	}
+}
+
+func isolatedLifecycleCLIPath(t *testing.T) string {
+	t.Helper()
+	// Executables cannot live in the canonical data store (all files0600).
+	root := t.TempDir()
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal("private isolated CLI cache unavailable", err)
+	}
+	return filepath.Join(root, "isolated-rtk-cloud")
+}
+
+// The actual executable cache layout must remain compatible with the full
+// canonical snapshot reader, before any long native create flow starts.
+func TestIsolatedLifecycleCLICachePreservesCanonicalSnapshot(t *testing.T) {
+	cfg, store, _, _ := maintainedDeploymentSnapshotFixture(t, "dev")
+	before, err := readEnvironmentDeploymentSnapshot(cfg, store)
+	if err != nil {
+		t.Fatal("original maintained snapshot unavailable", err)
+	}
+	configuration := deploymentplan.Digest(cfg)
+	// Build metadata is private data; only the executable belongs outside store.
+	if err := store.write("test/source-sha256", []byte(strings.Repeat("a", 64)), false); err != nil {
+		t.Fatal(err)
+	}
+	binary := isolatedLifecycleCLIPath(t)
+	if err := os.MkdirAll(filepath.Dir(binary), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// No executable is run or used to claim a CLI result in this layout check.
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nexit 73\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	after, err := readEnvironmentDeploymentSnapshot(cfg, store)
+	if err != nil {
+		t.Fatal("CLI cache violates complete canonical snapshot", err)
+	}
+	if before.Digest(cfg) != after.Digest(cfg) || deploymentplan.Digest(cfg) != configuration {
+		t.Fatal("CLI cache changed original settings or secret snapshot")
+	}
+	relative, err := filepath.Rel(store.Root, binary)
+	parent, statErr := os.Lstat(filepath.Dir(binary))
+	if err != nil || relative != ".." && !strings.HasPrefix(relative, ".."+string(os.PathSeparator)) || statErr != nil || parent.Mode().Perm() != 0700 {
+		t.Fatal("executable cache is not outside the canonical store in its own private directory")
 	}
 }

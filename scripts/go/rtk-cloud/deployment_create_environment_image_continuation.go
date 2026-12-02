@@ -338,15 +338,14 @@ func authenticatedCreateOperatorPlan(store secretStore, e *environmentCreateExec
 	if e == nil || e.Store != store || e.Check(context.Background()) != nil {
 		return bad()
 	}
-	path, err := store.safePath(filepath.Join("deployment", "create", "recovery", e.Journal.PlanSHA256, "qualification.json"))
-	if err != nil {
+	// Completion and image continuation consume the exact admission recorded
+	// by this owner, whether it was fresh create or provider recovery. The
+	// current preflight pointer and its TTL do not replace that provenance.
+	plan, _, err := loadEnvironmentCreateAdmittedGeneration(store, e.Journal.PlanSHA256, e.Journal.ArtifactSHA256)
+	if err != nil || plan.Environment != store.Environment || plan.Environment != e.Journal.Environment || plan.Stack != e.Journal.Stack || (e.originalPlanSHA != "" && deploymentplan.Digest(plan) != e.originalPlanSHA) {
 		return bad()
 	}
-	var artifact environmentCreateProviderRecoveryArtifact
-	if readExecutionJSON(path, &artifact) != nil || artifact.Schema != "rtk-cloud.provider-create-recovery-artifact/v1" || deploymentplan.Digest(artifact.Plan) != e.Journal.PlanSHA256 || deploymentplan.Digest(artifact) != e.Journal.ArtifactSHA256 || artifact.Qualification.Decision != "GO" || (e.originalPlanSHA != "" && deploymentplan.Digest(artifact.Plan.Plan) != e.originalPlanSHA) {
-		return bad()
-	}
-	return &artifact.Plan.Plan, nil
+	return &plan, nil
 }
 
 func createOperatorVersionEvidence(e *environmentCreateExecution, current map[string]string) (string, string, bool) {

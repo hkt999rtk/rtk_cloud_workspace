@@ -24,6 +24,7 @@ func loadQualifiedEnvironmentDeployment(ctx context.Context, cfg deploymentConfi
 // Read only the current canonical inputs and frozen artifacts. Loading a GO
 // never invokes renderers, CI selection, image pulls or candidate startup.
 func hydrateQualifiedEnvironmentDeployment(ctx context.Context, cfg deploymentConfig, store secretStore, artifact *environmentPreflightArtifact) (*compiledEnvironmentDeployment, error) {
+	store.selectedConfig = &cfg
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -171,6 +172,7 @@ func executionEnvironmentChecks(c *compiledEnvironmentDeployment) map[string]dep
 				return deploymentplan.GateEvidence{}, err
 			}
 			store := c.Store
+			store.selectedConfig = &c.Configuration
 			store.checkRuntime = c.newCheckRuntime(ctx)
 			// Keep deployment readiness pending until the existing rollout
 			// acceptance runs; current native trust/registry checks still run.
@@ -212,6 +214,7 @@ func executionEnvironmentChecks(c *compiledEnvironmentDeployment) map[string]dep
 				return deploymentplan.GateEvidence{}, err
 			}
 			store := c.Store
+			store.selectedConfig = &c.Configuration
 			store.checkRuntime = c.newCheckRuntime(ctx)
 			if err := verifyEnvironmentReleaseSchemasForPlan(ctx, c.Configuration, store, c.Release, p, c.Backend.Read); err != nil {
 				return deploymentplan.GateEvidence{}, environmentSchemaQualificationError(err)
@@ -237,6 +240,7 @@ func executionEnvironmentChecks(c *compiledEnvironmentDeployment) map[string]dep
 				return deploymentplan.GateEvidence{}, err
 			}
 			store := c.Store
+			store.selectedConfig = &c.Configuration
 			store.checkRuntime = c.newCheckRuntime(ctx)
 			if err := verifyDeploymentPublicCertIssuer(ctx, c.Configuration, store); err != nil {
 				return deploymentplan.GateEvidence{}, &deploymentplan.Blocker{ID: "deployment.network", Cause: "required public CertIssuer route or authenticated mTLS path is unavailable", Next: "repair the selected environment's owned DNS/ingress/Service and required mTLS path; verify with check-deployment-health.sh, then repeat preflight"}

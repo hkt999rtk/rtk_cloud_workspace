@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -166,5 +167,50 @@ func TestTransportServerEnrollmentRetainsOriginalStaticPolicyBeforeRuntimeConsum
 		if settings["PKI_BOOTSTRAP_SESSION_ID"] != service.BootstrapSessionID || settings[owner.prefix+"_SERVER_CRL_MANIFEST"] != environmentCreateServiceTrust+"/outbound-crls.json" || settings[owner.prefix+"_PKI_CONTROLLER_URL"] == "" || settings[owner.prefix+"_MANAGEMENT_CA"] == "" {
 			t.Fatal("installed runtime host omitted its actual native ACK consumer")
 		}
+	}
+}
+
+// The host cutover must retain the already installed overlap trust until the
+// managed OpenBao listener is ready. The Controller policy may change, but it
+// must not roll back its independently prepared provider trust.
+func TestManagedTransportRetainsPreparedOpenBaoControllerTrust(t *testing.T) {
+	for _, environment := range []string{"dev", "staging"} {
+		t.Run(environment, func(t *testing.T) {
+			cfg, p, release, runtime, service, roots, intermediates, _ := createApplicationFinalizeFixture(t, environment)
+			runtime.OpenBao.CACertPath = filepath.Join(t.TempDir(), "bootstrap-ca.pem")
+			if err := os.WriteFile(runtime.OpenBao.CACertPath, []byte(service.Root.Certificate), 0600); err != nil {
+				t.Fatal(err)
+			}
+			prepared, err := renderEnvironmentCreatePreparedOpenBaoConsumers(t.Context(), cfg, p, runtime, service, roots["openbao_tls"], intermediates["openbao_tls"])
+			if err != nil {
+				t.Fatal(err)
+			}
+			managed, err := renderEnvironmentCreateTransportDefinitions(t.Context(), cfg, p, runtime, service, roots, intermediates, release)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := "Deployment/" + p.Stack + "-video-cloud/pki-controller"
+			prior, next := createRecipeObject(t, prepared, id), createRecipeObject(t, managed, id)
+			priorPod, nextPod := environmentPKIPod(prior), environmentPKIPod(next)
+			priorContainer := managedNamedField(priorPod["containers"], "pki-controller")
+			nextContainer := managedNamedField(nextPod["containers"], "pki-controller")
+			before, after := createRecipeEnv(priorContainer), createRecipeEnv(nextContainer)
+			for _, key := range []string{"OPENBAO_CACERT", "OPENBAO_SERVER_BUNDLE_MANIFEST", "OPENBAO_SERVER_BUNDLE_ROOT_SHA256", "OPENBAO_SERVER_BUNDLE_PKI_CONTROLLER_URL", "OPENBAO_SERVER_BUNDLE_MANAGEMENT_CA"} {
+				if before[key] == "" || after[key] != before[key] {
+					t.Fatalf("prepared OpenBao trust lost: %s", key)
+				}
+			}
+			for _, pair := range [][2]any{{priorPod["volumes"], nextPod["volumes"]}, {priorContainer["volumeMounts"], nextContainer["volumeMounts"]}} {
+				if deploymentplan.Digest(managedNamedField(pair[0], "openbao-create-trust")) != deploymentplan.Digest(managedNamedField(pair[1], "openbao-create-trust")) || managedNamedField(pair[1], "openbao-create-trust") == nil {
+					t.Fatal("prepared trust mount or volume lost")
+				}
+			}
+			annotation := func(o deploymentplan.Object) any {
+				return deploymentplan.Map(deploymentplan.Map(deploymentplan.Map(deploymentplan.Map(o["spec"])["template"])["metadata"])["annotations"])["rtk.realtek.com/pki-create-openbao-bundle-sha256"]
+			}
+			if annotation(prior) == nil || annotation(prior) != annotation(next) {
+				t.Fatal("prepared trust revision lost")
+			}
+		})
 	}
 }

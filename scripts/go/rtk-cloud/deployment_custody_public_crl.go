@@ -208,7 +208,7 @@ func (r *maintenanceRuntime) custodyPublicCRLWithManagedRoot(ctx context.Context
 		raw, err := r.localConsumerCommand(ctx, c, after, nil, "cat", c.StatePath)
 		var projected environmentCustodyCRLState
 		if err != nil || json.Unmarshal(raw, &projected) != nil || deploymentplan.Digest(projected) != deploymentplan.Digest(result) {
-			return empty, environmentCreateBootstrapBlocker("running public CRL projection differs from its committed OpenBao state")
+			return empty, &custodyCRLStageError{stage: "running-projection", cause: environmentCreateBootstrapBlocker("running public CRL projection differs from its committed OpenBao state")}
 		}
 	}
 	return result, nil

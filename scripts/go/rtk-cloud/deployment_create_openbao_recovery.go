@@ -1247,7 +1247,9 @@ func runEnvironmentCreateOpenBaoRecoveryContext(parentContext context.Context, a
 			return validateEnvironmentCreateStorageAllocation(cfg)
 		}},
 		{"deployment.openbao.bootstrap", func() error {
-			if err := qualifyEnvironmentCreateRecordedRuntime(store); err != nil {
+			selectedStore := store
+			selectedStore.selectedConfig = &cfg
+			if err := qualifyEnvironmentCreateRecordedRuntime(selectedStore); err != nil {
 				return err
 			}
 			var preserved []string

@@ -99,6 +99,7 @@ func validateRequiredCertIssuerPublicIngress(stack, host string, port int, ingre
 }
 
 var deploymentCertIssuerProbeCode = regexp.MustCompile(`FAIL \[([A-Z_]+)\]`)
+var deploymentCertIssuerProbeTimeoutStage = regexp.MustCompile(`(?m)^FAIL \[PROBE_TIMEOUT\]: (pod-list|socket-detection|managed-tls|socket|tls|anonymous) probe exceeded its time limit\r?$`)
 
 // The probe uses the AM Pod's original identity, including the managed owner
 // when the app uses a private socket. It connects to the explicit public origin;
@@ -120,7 +121,13 @@ func runDeploymentCertIssuerPublicProbe(ctx context.Context, workspace, environm
 		if match := deploymentCertIssuerProbeCode.FindSubmatch(raw); len(match) == 2 {
 			code = string(match[1])
 		}
-		return &deploymentRuntimeError{code, "public CertIssuer authenticated mTLS and anonymous-denial qualification failed"}
+		detail := "public CertIssuer authenticated mTLS and anonymous-denial qualification failed"
+		if code == "PROBE_TIMEOUT" {
+			if match := deploymentCertIssuerProbeTimeoutStage.FindSubmatch(raw); len(match) == 2 {
+				detail += " at " + string(match[1])
+			}
+		}
+		return &deploymentRuntimeError{code, detail}
 	}
 	if !regexp.MustCompile(`(?m)^PASS: public CertIssuer mTLS validation and anonymous TLS denial verified$`).Match(raw) {
 		return errors.New("public CertIssuer probe returned no complete qualification result")

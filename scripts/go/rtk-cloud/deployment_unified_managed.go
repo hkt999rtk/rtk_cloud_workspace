@@ -17,27 +17,27 @@ func environmentControllerPolicySetting(name string) bool {
 
 // Process policies belong to maintained settings, not live workload adoption.
 // These existing runtime settings keep all managed trust domains refreshable.
-func applyEnvironmentControllerPolicy(env map[string]string, object deploymentplan.Object) error {
+func environmentControllerPolicyValues(env map[string]string, resource string) (map[string]string, error) {
 	block := func(cause string) error {
-		return &deploymentplan.Blocker{ID: "deployment.pki.controller-policy", Resource: deploymentplan.ID(object), Cause: cause, Next: "maintain exact domain consumer and bundle-consumer receipt IDs in cloud_deploy/architectures/kubernetes/architecture.env; maintain explicit MFA and CRL worker policies, then validate actual consumer acknowledgments before full preflight"}
+		return &deploymentplan.Blocker{ID: "deployment.pki.controller-policy", Resource: resource, Cause: cause, Next: "maintain exact domain consumer and bundle-consumer receipt IDs in cloud_deploy/architectures/kubernetes/architecture.env; maintain explicit MFA and CRL worker policies, then validate actual consumer acknowledgments before full preflight"}
 	}
 	if env["PKI_REQUIRED_CONSUMERS"] != "" {
-		return block("global controller consumer policy is retired for complete deployment; explicit domain policies are required")
+		return nil, block("global controller consumer policy is retired for complete deployment; explicit domain policies are required")
 	}
 	values := map[string]string{"PKI_REQUIRED_CONSUMERS": "", "PKI_APP_CRL_WORKER_ENABLED": env["PKI_APP_CRL_WORKER_ENABLED"], "PKI_SERVER_CRL_DOMAIN": "service,mqtt,openbao_tls", "PKI_REQUIRE_USER_MFA": env["PKI_REQUIRE_USER_MFA"]}
 	domains := map[string]bool{}
 	for _, domain := range strings.Split(env["PKI_SERVER_CRL_DOMAIN"], ",") {
 		domain = strings.TrimSpace(domain)
 		if domain != "service" && domain != "mqtt" && domain != "openbao_tls" || domains[domain] {
-			return block("server CRL refresh must select distinct Service, MQTT and OpenBao transport domains")
+			return nil, block("server CRL refresh must select distinct Service, MQTT and OpenBao transport domains")
 		}
 		domains[domain] = true
 	}
 	if values["PKI_APP_CRL_WORKER_ENABLED"] != "true" || len(domains) != 3 {
-		return block("complete managed PKI requires the App CRL worker and Service, MQTT and OpenBao transport CRL refresh workers")
+		return nil, block("complete managed PKI requires the App CRL worker and Service, MQTT and OpenBao transport CRL refresh workers")
 	}
 	if values["PKI_REQUIRE_USER_MFA"] != "true" && values["PKI_REQUIRE_USER_MFA"] != "false" || (env["DEPLOYMENT_PROTECTION_PROFILE"] == "production" || env["CLOUD_ENV_NAME"] == "prod") && values["PKI_REQUIRE_USER_MFA"] != "true" {
-		return block("controller authentication policy must be explicit; production requires MFA")
+		return nil, block("controller authentication policy must be explicit; production requires MFA")
 	}
 	for _, domain := range managedPKIDomains {
 		for _, prefix := range []string{"PKI_REQUIRED_CONSUMERS_", "PKI_REQUIRED_BUNDLE_CONSUMERS_"} {
@@ -49,17 +49,25 @@ func applyEnvironmentControllerPolicy(env map[string]string, object deploymentpl
 			}
 			ids, seen := strings.Split(raw, ","), map[string]bool{}
 			if len(ids) > 128 {
-				return block(name + " exceeds the native consumer policy bound")
+				return nil, block(name + " exceeds the native consumer policy bound")
 			}
 			for i, id := range ids {
 				id = strings.TrimSpace(id)
 				if id == "" || len(id) > 128 || seen[id] || strings.HasPrefix(id, "service:") || strings.ContainsAny(id, ",/\\") || strings.IndexFunc(id, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
-					return block(name + " requires distinct unprefixed receipt IDs")
+					return nil, block(name + " requires distinct unprefixed receipt IDs")
 				}
 				ids[i], seen[id] = id, true
 			}
 			values[name] = strings.Join(ids, ",")
 		}
+	}
+	return values, nil
+}
+
+func applyEnvironmentControllerPolicy(env map[string]string, object deploymentplan.Object) error {
+	values, err := environmentControllerPolicyValues(env, deploymentplan.ID(object))
+	if err != nil {
+		return err
 	}
 	pod := deploymentplan.Map(deploymentplan.Map(deploymentplan.Map(object["spec"])["template"])["spec"])
 	container := deploymentplan.Map(certIssuerObjectList(pod["containers"])[0])

@@ -38,7 +38,7 @@ func renderEnvironmentCreatePreparedOpenBaoConsumers(ctx context.Context, cfg de
 	if err != nil {
 		return nil, err
 	}
-	trustName, trustPath := "pki-create-openbao-tls-consumer-trust", "/run/pki-openbao-create"
+	trustName := "pki-create-openbao-tls-consumer-trust"
 	trust := deploymentplan.Definition{Phase: "configuration", Object: deploymentplan.Object{"apiVersion": "v1", "kind": "ConfigMap", "metadata": deploymentplan.Object{"name": trustName, "namespace": p.Stack + "-video-cloud"}, "data": deploymentplan.Object{"roots.pem": root.Certificate + "\n" + string(originalCA), "bundles.json": string(manifest)}}}
 	definitions = append(definitions, trust)
 	for index, d := range definitions {
@@ -49,22 +49,39 @@ func renderEnvironmentCreatePreparedOpenBaoConsumers(ctx context.Context, cfg de
 		if name != "pki-controller" && name != "certissuer" {
 			continue
 		}
-		definitions[index].Phase = "workload"
-		pod := environmentPKIPod(d.Object)
-		c := deploymentplan.Map(certIssuerObjectList(pod["containers"])[0])
-		settings := map[string]string{"OPENBAO_CACERT": trustPath + "/roots.pem", "OPENBAO_SERVER_BUNDLE_MANIFEST": trustPath + "/bundles.json", "OPENBAO_SERVER_BUNDLE_ROOT_SHA256": root.RootFingerprint, "OPENBAO_SERVER_BUNDLE_PKI_CONTROLLER_URL": "https://pki-controller." + p.Stack + "-video-cloud.svc:18446", "OPENBAO_SERVER_BUNDLE_MANAGEMENT_CA": environmentCreateServiceTrust + "/root.pem"}
-		c["env"] = mergeEnvironmentNamedFields(c["env"], environmentCreateEnv(settings))
-		c["volumeMounts"] = mergeEnvironmentNamedFields(c["volumeMounts"], []any{environmentCreateServiceMount("openbao-create-trust", trustPath, true)})
-		pod["volumes"] = mergeEnvironmentNamedFields(pod["volumes"], []any{environmentCreateServiceVolume("openbao-create-trust", "configMap", trustName)})
-		meta := deploymentplan.Map(deploymentplan.Map(deploymentplan.Map(d.Object["spec"])["template"])["metadata"])
-		annotations := deploymentplan.Map(meta["annotations"])
-		if annotations == nil {
-			annotations = deploymentplan.Object{}
-			meta["annotations"] = annotations
+		if err := configurePreparedOpenBaoConsumer(p, root, manifest, &definitions[index]); err != nil {
+			return nil, err
 		}
-		annotations["rtk.realtek.com/pki-create-openbao-bundle-sha256"] = environmentPreflightBytesSHA256(manifest)
 	}
 	return definitions, nil
+}
+
+// Keep the exact prepared overlap trust on every Controller/issuer rollout
+// until the managed OpenBao listener has taken over.
+func configurePreparedOpenBaoConsumer(p environmentCreateBootstrapPlan, root environmentCreateRegisteredIssuer, manifest []byte, d *deploymentplan.Definition) error {
+	if d == nil || d.Object["kind"] != "Deployment" {
+		return environmentCreateBootstrapBlocker("prepared OpenBao consumer lacks its original Deployment")
+	}
+	name := deploymentplan.String(deploymentplan.Map(d.Object["metadata"])["name"])
+	container := managedNamedField(environmentPKIPod(d.Object)["containers"], name)
+	if (name != "pki-controller" && name != "certissuer") || container == nil {
+		return environmentCreateBootstrapBlocker("prepared OpenBao consumer lacks its original container")
+	}
+	d.Phase = "workload"
+	pod := environmentPKIPod(d.Object)
+	trustName, trustPath := "pki-create-openbao-tls-consumer-trust", "/run/pki-openbao-create"
+	settings := map[string]string{"OPENBAO_CACERT": trustPath + "/roots.pem", "OPENBAO_SERVER_BUNDLE_MANIFEST": trustPath + "/bundles.json", "OPENBAO_SERVER_BUNDLE_ROOT_SHA256": root.RootFingerprint, "OPENBAO_SERVER_BUNDLE_PKI_CONTROLLER_URL": "https://pki-controller." + p.Stack + "-video-cloud.svc:18446", "OPENBAO_SERVER_BUNDLE_MANAGEMENT_CA": environmentCreateServiceTrust + "/root.pem"}
+	container["env"] = mergeEnvironmentNamedFields(container["env"], environmentCreateEnv(settings))
+	container["volumeMounts"] = mergeEnvironmentNamedFields(container["volumeMounts"], []any{environmentCreateServiceMount("openbao-create-trust", trustPath, true)})
+	pod["volumes"] = mergeEnvironmentNamedFields(pod["volumes"], []any{environmentCreateServiceVolume("openbao-create-trust", "configMap", trustName)})
+	meta := deploymentplan.Map(deploymentplan.Map(deploymentplan.Map(d.Object["spec"])["template"])["metadata"])
+	annotations := deploymentplan.Map(meta["annotations"])
+	if annotations == nil {
+		annotations = deploymentplan.Object{}
+		meta["annotations"] = annotations
+	}
+	annotations["rtk.realtek.com/pki-create-openbao-bundle-sha256"] = environmentPreflightBytesSHA256(manifest)
+	return nil
 }
 
 // MQTT's distribution callback is owned by the actual API/log-ingester

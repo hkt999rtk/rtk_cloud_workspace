@@ -24,6 +24,7 @@ type isolatedOpenBaoRPC struct {
 	listener                                        net.Listener
 	capability, namespace, owner, container, docker string
 	allowed                                         map[string]bool
+	network, networkOwner                           string
 }
 
 type isolatedOpenBaoRPCRequest struct {
@@ -128,7 +129,21 @@ os.execv(os.environ['RTK_TEST_BAO_FALLBACK'],[os.environ['RTK_TEST_BAO_FALLBACK'
 
 func (r *isolatedOpenBaoRPC) containerOwned() bool {
 	out, err := exec.Command(r.docker, "inspect", "--format", `{{index .Config.Labels "rtk.test.owner"}}|{{.HostConfig.NetworkMode}}|{{.State.Running}}`, r.container).Output()
-	return err == nil && strings.TrimSpace(string(out)) == r.owner+"|none|true"
+	network := r.network
+	if network == "" {
+		network = "none"
+	}
+	if err != nil || strings.TrimSpace(string(out)) != r.owner+"|"+network+"|true" {
+		return false
+	}
+	if network == "none" {
+		return r.networkOwner == ""
+	}
+	if r.networkOwner == "" {
+		return false
+	}
+	out, err = exec.Command(r.docker, "network", "inspect", "--format", `{{index .Labels "rtk.test.owner"}}|{{.Internal}}`, network).Output()
+	return err == nil && strings.TrimSpace(string(out)) == r.networkOwner+"|true"
 }
 func (r *isolatedOpenBaoRPC) serve() {
 	for {

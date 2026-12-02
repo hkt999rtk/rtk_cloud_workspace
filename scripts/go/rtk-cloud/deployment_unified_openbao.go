@@ -178,6 +178,14 @@ func renderEnvironmentOpenBao(env map[string]string, binding environmentPodBindi
 	profile := binding.OpenBao
 	launch := "exec bao server -config=" + shellQuote("/openbao/config/"+profile.ConfigKey)
 	ready := "bao status -address=https://127.0.0.1:8200 -tls-skip-verify"
+	// Preserve an already selected local TLS transport when it supplies the
+	// CA and server name. This is the same verified status probe used by
+	// native bootstrap, avoiding a needless restart of the dependency root.
+	for _, container := range binding.Containers {
+		if container.Name == "openbao" && mqttFoundationEnv(container.Fields, "BAO_ADDR") == "https://127.0.0.1:8200" && mqttFoundationEnv(container.Fields, "BAO_CACERT") != "" && mqttFoundationEnv(container.Fields, "BAO_TLS_SERVER_NAME") != "" {
+			ready = "bao status -format=json >/dev/null"
+		}
+	}
 	if profile.RuntimeDir != "" {
 		// Kubernetes expands $$ to $ before the shell sees this command. Escape
 		// both shell PID dollars so the marker names the process that execs bao.

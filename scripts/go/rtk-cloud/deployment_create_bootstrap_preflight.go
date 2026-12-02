@@ -13,6 +13,7 @@ import (
 // only after provider allocations. Historical teardown archives are evidence;
 // only the selected active identity and bootstrap paths are inspected here.
 func qualifyEnvironmentCreateBootstrapLocalState(ctx context.Context, cfg deploymentConfig, store secretStore, operator map[string]string) error {
+	store.selectedConfig = &cfg
 	if err := ctx.Err(); err != nil {
 		return err
 	}

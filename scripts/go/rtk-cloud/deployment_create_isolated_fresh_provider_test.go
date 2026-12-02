@@ -31,6 +31,8 @@ type isolatedFreshProvider struct {
 	objects    map[string][]byte
 	calls      []string
 	nextID     int
+
+	nodeObjects, nodeClassLabel string
 }
 
 type isolatedProviderResponse struct {
@@ -82,6 +84,18 @@ func newIsolatedFreshProvider(t *testing.T, cfg deploymentConfig, operator map[s
 	// the same explicit test-only trust anchor used by the ACME fixture.
 	f.s3Server = httptest.NewTLSServer(http.HandlerFunc(f.serveHTTP))
 	t.Cleanup(f.s3Server.Close)
+	// Release artifacts are a pre-existing shared input, not a fresh
+	// environment allocation. Install it only with explicit fixture credentials.
+	access, secret := operator["LINODE_ARTIFACT_OBJ_ACCESS_KEY_ID"], operator["LINODE_ARTIFACT_OBJ_SECRET_ACCESS_KEY"]
+	if access != "" || secret != "" {
+		target := cfg.Storage.ReleaseArtifacts
+		if target.Bucket == "" || target.Region == "" || access == "" || secret == "" || f.targets[target.Bucket].Bucket != "" || f.secrets[access] != "" {
+			t.Fatal("isolated artifacts require a distinct selected bucket and scoped credentials")
+		}
+		f.targets[target.Bucket], f.secrets[access] = target, secret
+		f.keys = append(f.keys, map[string]any{"id": 3, "access_key": access, "bucket_access": []any{map[string]string{"bucket_name": target.Bucket, "region": target.Region, "permissions": "read_write"}}})
+		f.resources["/object-storage/buckets"] = append(f.resources["/object-storage/buckets"], map[string]any{"label": target.Bucket, "region": target.Region, "s3_endpoint": f.s3Server.URL, "endpoint_type": "E1"})
+	}
 	t.Setenv("RTK_CLOUD_TEST_MODE", "1")
 	t.Setenv("RTK_CLOUD_LINODE_API_ROOT", f.server.URL)
 	return f
@@ -114,11 +128,19 @@ func (f *isolatedFreshProvider) serveHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-OAuth-Scopes", "firewall:read_write linodes:read_write lke:read_write nodebalancers:read_write object_storage:read_write volumes:read_write vpc:read_write")
 	emit := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	list := func(values any, n int) { emit(map[string]any{"data": values, "page": 1, "pages": 1, "results": n}) }
 	path := r.URL.Path
 	if r.Method == http.MethodGet {
 		switch {
+		case path == "/profile":
+			if len(r.URL.Query()) != 0 {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			emit(map[string]string{"username": "isolated-provider-account"})
+			return
 		case path == "/lke/versions":
 			list([]any{map[string]string{"id": "1.34"}}, 1)
 			return
@@ -238,7 +260,7 @@ func (f *isolatedFreshProvider) serveHTTP(w http.ResponseWriter, r *http.Request
 				for i := 0; i < int(count); i++ {
 					f.nextID++
 					nodes = append(nodes, map[string]any{"instance_id": f.nextID})
-					f.resources["/linode/instances"] = append(f.resources["/linode/instances"], map[string]any{"id": f.nextID, "label": fmt.Sprintf("isolated-worker-%d", f.nextID), "ipv4": []string{fmt.Sprintf("198.51.100.%d", f.nextID%200+1)}, "region": body["region"], "status": "running", "isolated_worker": true})
+					f.resources["/linode/instances"] = append(f.resources["/linode/instances"], map[string]any{"id": f.nextID, "label": fmt.Sprintf("isolated-worker-%d", f.nextID), "ipv4": []string{fmt.Sprintf("198.51.100.%d", f.nextID%200+1), fmt.Sprintf("10.100.%d.%d", f.nextID/250, f.nextID%250+1)}, "region": body["region"], "status": "running", "isolated_worker": true})
 				}
 				syntheticPool["nodes"] = nodes
 				f.resources[poolPath] = append(f.resources[poolPath], syntheticPool)
@@ -251,6 +273,12 @@ func (f *isolatedFreshProvider) serveHTTP(w http.ResponseWriter, r *http.Request
 			item["s3_endpoint"], item["endpoint_type"] = f.s3Server.URL, body["endpoint_type"]
 		}
 		f.resources[path] = append(f.resources[path], item)
+		if path == "/lke/clusters" && f.nodeObjects != "" {
+			if err := f.observeIsolatedProviderNodes(item); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+		}
 		emit(item)
 		return
 	}
@@ -323,6 +351,10 @@ func (f *isolatedFreshProvider) serveS3(w http.ResponseWriter, r *http.Request, 
 	signature := hex.EncodeToString(provisionHMACSHA256(provisionSigningKey(secret, date[:8], target.Region), []byte(message)))
 	if parts[1] != "SignedHeaders="+signed || parts[2] != "Signature="+signature {
 		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if r.URL.Query().Has("acl") {
+		_, _ = io.WriteString(w, `<AccessControlPolicy><Owner><ID>isolated-owner</ID></Owner><AccessControlList></AccessControlList></AccessControlPolicy>`)
 		return
 	}
 	if r.URL.Query().Has("policy") {

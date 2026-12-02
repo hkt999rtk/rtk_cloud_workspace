@@ -165,36 +165,54 @@ func finalizeEnvironmentCreateServiceSession(ctx context.Context, client *enviro
 			break
 		}
 		var rejected *environmentCreatePKIHTTPFailure
-		if !errors.As(err, &rejected) || rejected.Status != http.StatusConflict {
+		if !errors.As(err, &rejected) || rejected.Status != http.StatusConflict && rejected.Status != http.StatusForbidden {
 			return err
 		}
 		if attempt >= 1 {
 			return environmentCreateBootstrapBlocker("same-session native finalizer still rejects completion after genuine CRL receipts; preserve its original partial evidence")
 		}
-		query := "SELECT json_build_object('status',status,'issuer_id',issuer_id,'root_sha256',root_sha256,'complete',subjects <@ installed_subjects,'expires_at',expires_at) FROM pki_deployment_bootstrap_sessions WHERE environment='" + cfg.Environment + "' AND session_id='" + s.BootstrapSessionID + "'"
+		extra := ""
+		if rejected.Status == http.StatusForbidden {
+			if !environmentBootstrapOwnerUUID.MatchString(client.OperatorID) {
+				return err
+			}
+			// A denial alone never authorizes another mutation. Observe a native
+			// finalizer revocation by this original operator for this exact leaf.
+			extra = ",'bootstrap_fingerprint',bootstrap_fingerprint,'revoked_leaf',(SELECT c.certificate_pem FROM pki_service_client_issuances c JOIN pki_service_client_revocations r ON r.fingerprint=c.fingerprint AND r.issuer_id=c.issuer_id WHERE c.environment=pki_deployment_bootstrap_sessions.environment AND c.issuer_id=pki_deployment_bootstrap_sessions.issuer_id AND c.fingerprint=pki_deployment_bootstrap_sessions.bootstrap_fingerprint AND c.status='succeeded' AND c.revoked_at IS NOT NULL AND r.reason='deployment bootstrap finalized' AND r.requested_by='" + client.OperatorID + "' AND pki_deployment_bootstrap_sessions.finalized_at IS NULL LIMIT 1)"
+		}
+		query := "SELECT json_build_object('status',status,'issuer_id',issuer_id,'root_sha256',root_sha256,'complete',subjects <@ installed_subjects,'expires_at',expires_at" + extra + ") FROM pki_deployment_bootstrap_sessions WHERE environment='" + cfg.Environment + "' AND session_id='" + s.BootstrapSessionID + "'"
 		raw, inspectErr := readEnvironmentCreateRegistryJSON(ctx, cfg, runtime, query)
 		var session struct {
-			Status   string    `json:"status"`
-			Issuer   string    `json:"issuer_id"`
-			Root     string    `json:"root_sha256"`
-			Complete bool      `json:"complete"`
-			Expires  time.Time `json:"expires_at"`
+			Status      string    `json:"status"`
+			Issuer      string    `json:"issuer_id"`
+			Root        string    `json:"root_sha256"`
+			Complete    bool      `json:"complete"`
+			Expires     time.Time `json:"expires_at"`
+			Fingerprint string    `json:"bootstrap_fingerprint"`
+			RevokedLeaf string    `json:"revoked_leaf"`
 		}
 		if inspectErr != nil || decodeEnvironmentJSON(raw, &session) != nil || session.Status != "sealed" && session.Status != "expired" || session.Status == "expired" && (session.Expires.IsZero() || session.Expires.After(time.Now().UTC())) || session.Issuer != s.Intermediate.ID || session.Root != s.Root.RootFingerprint || !session.Complete {
 			return environmentCreateBootstrapBlocker("native finalization rejection has no confirmed original sealed-session progress; no retry is permitted")
 		}
+		if rejected.Status == http.StatusForbidden && !environmentCreateFinalizationLeafMatches(s, session.Fingerprint, session.RevokedLeaf) {
+			return environmentCreateBootstrapBlocker("native finalizer denial has no original operator revocation proof; no retry is permitted")
+		}
 		// The CRL is issued by the native controller under the original online
 		// intermediate key. All configured full Service consumers must install it.
-		var crl struct {
-			Issuer string    `json:"issuer_id"`
-			Digest string    `json:"crl_sha256"`
-			Number string    `json:"crl_number"`
-			PEM    string    `json:"crl_pem"`
-			This   time.Time `json:"this_update"`
-			Next   time.Time `json:"next_update"`
-		}
-		if err := client.call(ctx, http.MethodGet, "/v1/platform/pki/issuers/"+s.Intermediate.ID+"/crl", "", nil, &crl); err != nil {
-			return err
+		var crl environmentCreateFinalizationCRL
+		for observation := 0; ; observation++ {
+			if err := client.call(ctx, http.MethodGet, "/v1/platform/pki/issuers/"+s.Intermediate.ID+"/crl", "", nil, &crl); err != nil {
+				return err
+			}
+			if rejected.Status != http.StatusForbidden || environmentCreateFinalizationCRLCovers(s, session.Fingerprint, session.RevokedLeaf, crl) {
+				break
+			}
+			if observation >= 2 {
+				return environmentCreateBootstrapBlocker("original native revocation has no covering published CRL; no retry is permitted")
+			}
+			if err := client.waitForOriginalTrust(ctx); err != nil {
+				return err
+			}
 		}
 		if crl.Issuer != s.Intermediate.ID || !environmentPreflightDigest.MatchString(crl.Digest) || !crl.Next.After(time.Now().UTC()) {
 			return environmentCreateBootstrapBlocker("native same-session revocation CRL is unavailable")

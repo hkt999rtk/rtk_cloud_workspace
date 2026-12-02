@@ -69,7 +69,14 @@ func billingLifecycleSecretRequired(store secretStore, id string) bool {
 
 func billingLifecycleStoreFlags(store secretStore) (billingLifecycleFlags, error) {
 	values := map[string]string{}
-	if workspace, err := workspaceRoot(); err == nil {
+	if store.selectedConfig != nil {
+		for key, value := range store.selectedConfig.Values {
+			values[key] = value
+		}
+		for key, value := range store.selectedConfig.AdapterResolved {
+			values[key] = value
+		}
+	} else if workspace, err := workspaceRoot(); err == nil {
 		environmentRoot := filepath.Join(workspace, "cloud_env", store.Environment)
 		for _, file := range []string{"environment.env", "deployment.env", "storage.env"} {
 			entries, err := readOptionalStrictEnv(filepath.Join(environmentRoot, file))

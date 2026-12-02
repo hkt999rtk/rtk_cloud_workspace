@@ -353,7 +353,7 @@ func readEnvironmentCreateStorageRenderSnapshot(cfg deploymentConfig, store secr
 			return err
 		}
 	}
-	if cfg.Values["VIDEO_STORAGE_SERVICE_REGISTRATION_ENABLED"] == "true" {
+	if environmentNeedsMediaStorage(cfg) {
 		snapshot.MediaStorage, err = readMediaStorageObservation(cfg, store)
 		if err != nil {
 			return err

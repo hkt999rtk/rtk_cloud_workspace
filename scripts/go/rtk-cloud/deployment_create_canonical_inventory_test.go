@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -18,12 +19,24 @@ import (
 // not future identity evidence supplied to a deployment/preflight.
 func createdNativeInventoryFixture(t *testing.T, environment string, useOpenBao ...bool) (deploymentConfig, environmentCreateBootstrapPlan, environmentRelease, environmentCreateBootstrapRuntime, environmentCreateServiceCeremony, []deploymentplan.Definition) {
 	t.Helper()
+	return createdNativeInventoryFixtureWithConfiguration(t, environment, nil, useOpenBao...)
+}
+
+func createdNativeInventoryFixtureWithConfiguration(t *testing.T, environment string, selected *deploymentConfig, useOpenBao ...bool) (deploymentConfig, environmentCreateBootstrapPlan, environmentRelease, environmentCreateBootstrapRuntime, environmentCreateServiceCeremony, []deploymentplan.Definition) {
+	t.Helper()
 	ctx := context.Background()
 	cfg, p, release, runtime, service, roots, intermediates, _ := createApplicationFinalizeFixture(t, environment)
+	if selected != nil {
+		cfg = *selected
+		cfg.Values, cfg.AdapterValues, cfg.AdapterResolved = appendMap(nil, selected.Values), appendMap(nil, selected.AdapterValues), appendMap(nil, selected.AdapterResolved)
+		cfg.DNSValues = appendMap(nil, selected.DNSValues)
+	}
 	remote := len(useOpenBao) == 1 && useOpenBao[0]
 	if remote {
-		cfg.Values["PKI_STATE_BACKEND"], cfg.Values["PKI_STATE_KV_MOUNT"], cfg.Values["PKI_STATE_LEASE_DURATION"] = "openbao", "identities", "30s"
-		cfg.Values["DEPLOYMENT_ROLLOUT_TIMEOUT_SECONDS"], cfg.Values["DEPLOYMENT_UPGRADE_WINDOW_SECONDS"] = "120", "300"
+		if selected == nil {
+			cfg.Values["PKI_STATE_BACKEND"], cfg.Values["PKI_STATE_KV_MOUNT"], cfg.Values["PKI_STATE_LEASE_DURATION"] = "openbao", "identities", "30s"
+			cfg.Values["DEPLOYMENT_ROLLOUT_TIMEOUT_SECONDS"], cfg.Values["DEPLOYMENT_UPGRADE_WINDOW_SECONDS"] = "120", "300"
+		}
 		var err error
 		p.ProductIdentities, err = environmentCreateProductIdentityIntent(cfg)
 		if err != nil {
@@ -54,6 +67,19 @@ func createdNativeInventoryFixture(t *testing.T, environment string, useOpenBao 
 	// All producers below belong to this selected parent generation. Earlier
 	// issuer fixtures use separate stores and must not supply runtime inputs.
 	runtime.Backend.Store, runtime.Execution = store, execution
+	if selected != nil && environmentNeedsMediaStorage(cfg) {
+		// Selected configuration uses the same allocated public media metadata
+		// as the fresh flow. The provider is read-only and entirely synthetic.
+		endpoint, missing := "isolated-media-"+environment+".example.invalid", false
+		_, checker := mediaTestProvider(t, cfg, &endpoint, &missing)
+		observed, err := getMediaStorageObservation(ctx, cfg, map[string]string{"LINODE_TOKEN": "isolated-original-media-provider"}, checker)
+		if err != nil {
+			t.Fatal("selected created media observation", err)
+		}
+		if err := retainEnvironmentCreateStorageObservation(store, environmentMediaObservationPath, observed, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if remote {
 		runtime.ExecutionSHA256 = execution.Journal.PlanSHA256
 		runtime.Custody, err = createEnvironmentCustodyBinding(cfg, p, runtime.ExecutionSHA256, roots["openbao_tls"].RootFingerprint)
@@ -62,6 +88,29 @@ func createdNativeInventoryFixture(t *testing.T, environment string, useOpenBao 
 		}
 		runtime.Custody.ServiceRootSHA256 = service.Root.RootFingerprint
 		runtime.ServiceCeremony = &service
+	}
+	var namespaceInventory []deploymentplan.Definition
+	if selected != nil {
+		// Exercise the same namespace controller as the full fixture, before
+		// any managed producer captures its original Namespace UID/API CA.
+		api, objects, invoke := isolatedNamespaceCAFixture(t)
+		for _, namespace := range lkeNamespaces(environmentCreateProviderValues(cfg)) {
+			body := mustProviderRecoveryJSON(deploymentplan.Object{"apiVersion": "v1", "kind": "Namespace", "metadata": deploymentplan.Object{"name": namespace.Name, "labels": deploymentplan.Object{"rtk.realtek.com/stack": p.Stack}}})
+			raw, err := invoke(body, "create", "-f", "-", "-o", "json")
+			if err != nil {
+				t.Fatal("original modeled Namespace creation", namespace.Name, err)
+			}
+			var original, ca deploymentplan.Object
+			if json.Unmarshal(raw, &original) != nil || readExecutionJSON(filepath.Join(objects, "ConfigMap_"+namespace.Name+"_kube-root-ca.crt.json"), &ca) != nil {
+				t.Fatal("original Namespace/controller CA inventory unavailable", namespace.Name)
+			}
+			namespaceInventory = append(namespaceInventory, deploymentplan.Definition{Object: original, Phase: "namespace"}, deploymentplan.Definition{Object: ca, Phase: "configuration"})
+			if namespace.Name == p.Stack+"-video-cloud" {
+				service.CleanupBinding.NamespaceUID = deploymentplan.String(deploymentplan.Map(original["metadata"])["uid"])
+				service.CleanupBinding.KubernetesCA = base64.StdEncoding.EncodeToString(api.CAPEM)
+			}
+		}
+		t.Setenv("RTK_CLOUD_CONFIG_ROOT", store.ConfigRoot)
 	}
 	admission, err := prepareEnvironmentCreateIngressAdmissionMaterial(ctx, cfg, p, release, store, execution)
 	if err != nil {
@@ -77,9 +126,18 @@ func createdNativeInventoryFixture(t *testing.T, environment string, useOpenBao 
 		}
 	}
 	for _, entry := range rtkSecretCatalog() {
-		if err := store.write(filepath.Join("runtime", entry.ID), []byte("isolated-created-original-"+entry.ID+"\n"), false); err != nil {
+		// Match fresh creation's native secret formats in this isolated store.
+		value, err := generateCatalogRuntimeSecret(entry.ID)
+		if err != nil {
 			t.Fatal(err)
 		}
+		if err := store.write(filepath.Join("runtime", entry.ID), []byte(value+"\n"), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prerequisites := namespaceInventory
+	if selected != nil {
+		prerequisites = append(prerequisites, createdNativeDependencyInventoryFixture(t, cfg, p, release, runtime, roots, intermediates)...)
 	}
 	applications, err := renderEnvironmentCreateApplicationOwners(ctx, cfg, p, release, store, nil, service)
 	if err != nil {
@@ -118,7 +176,7 @@ func createdNativeInventoryFixture(t *testing.T, environment string, useOpenBao 
 		t.Fatal(err)
 	}
 	byID := map[string]deploymentplan.Definition{}
-	for _, group := range [][]deploymentplan.Definition{runtime.InitialListeners, transport, applications, core, ingress} {
+	for _, group := range [][]deploymentplan.Definition{prerequisites, runtime.InitialListeners, transport, applications, core, ingress} {
 		for _, definition := range group {
 			if definition.Object["kind"] != "Job" {
 				byID[deploymentplan.ID(definition.Object)] = definition
@@ -127,7 +185,9 @@ func createdNativeInventoryFixture(t *testing.T, environment string, useOpenBao 
 	}
 	for _, namespace := range lkeNamespaces(environmentCreateProviderValues(cfg)) {
 		object := deploymentplan.Object{"apiVersion": "v1", "kind": "Namespace", "metadata": deploymentplan.Object{"name": namespace.Name}}
-		byID[deploymentplan.ID(object)] = deploymentplan.Definition{Phase: "namespace", Object: object}
+		if byID[deploymentplan.ID(object)].Object == nil {
+			byID[deploymentplan.ID(object)] = deploymentplan.Definition{Phase: "namespace", Object: object}
+		}
 	}
 	// Native schema enrollment creates these original runtime grants. Model
 	// their real referenced keys with isolated values, never an empty Secret
@@ -174,11 +234,19 @@ func createdNativeInventoryFixture(t *testing.T, environment string, useOpenBao 
 			delete(definition.Object, "stringData")
 		}
 		meta := deploymentplan.Map(definition.Object["metadata"])
-		meta["uid"] = fmt.Sprintf("completed-fixture-owner-%d", len(definitions))
+		if selected == nil || meta["uid"] == nil {
+			meta["uid"] = fmt.Sprintf("completed-fixture-owner-%d", len(definitions))
+		}
 		if id == "Namespace//"+p.Stack+"-video-cloud" {
 			meta["uid"] = service.CleanupBinding.NamespaceUID
 		}
-		meta["resourceVersion"] = "1"
+		if meta["resourceVersion"] == nil {
+			meta["resourceVersion"] = "1"
+		}
+		if selected != nil && definition.Object["kind"] == "ConfigMap" && meta["name"] == "kube-root-ca.crt" {
+			definitions = append(definitions, definition)
+			continue // Preserve the actual namespace-controller output unchanged.
+		}
 		labels := deploymentplan.Map(meta["labels"])
 		if labels == nil {
 			labels = deploymentplan.Object{}
@@ -211,6 +279,86 @@ func createdNativeInventoryFixture(t *testing.T, environment string, useOpenBao 
 		}
 	}
 	return cfg, p, release, runtime, service, definitions
+}
+
+// Complete the static native inventory with the maintained prerequisite
+// producers. Material is isolated test input, never a native enrollment or
+// acknowledgement receipt. No Kubernetes namespace-controller CA is invented.
+func createdNativeDependencyInventoryFixture(t *testing.T, cfg deploymentConfig, p environmentCreateBootstrapPlan, release environmentRelease, runtime environmentCreateBootstrapRuntime, roots, issuers map[string]environmentCreateRegisteredIssuer) []deploymentplan.Definition {
+	t.Helper()
+	ctx, store := t.Context(), runtime.Backend.Store
+	secrets, err := environmentRuntimeSecretSnapshot(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	operator := map[string]string{"GHCR_PULL_USERNAME": "isolated-user", "GHCR_PULL_TOKEN": "isolated-fake-gh-only", "SENDMAIL_HTTP_BEARER_TOKEN": "isolated-only-sendmail-token", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_EMAIL": "operator@example.test", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_PASSWORD": secrets["platform-admin"]}
+	for key, value := range operator {
+		if err := store.write("operator/env/"+key, []byte(value), false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	signer, err := ensureEnvironmentCreateAccountSigner(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ns := p.Stack + "-video-cloud"
+	management, err := createEnvironmentTransport(store, runtime.Execution.Journal.PlanSHA256, "management", openBaoFirstManagementNames(cfg), time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrap, err := createEnvironmentTransport(store, runtime.Execution.Journal.PlanSHA256, "openbao", map[string][]string{"openbao": lkeOpenBaoDNSNames(environmentCreateProviderValues(cfg))}, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundation, err := renderEnvironmentCreateFoundationServices(cfg, &environmentCreatePlan{Environment: cfg.Environment, Stack: p.Stack, Release: release, DurableFoundation: true}, store, operator, nil, management, bootstrap, signer)
+	if err != nil {
+		t.Fatal("maintained original foundation dependencies", err)
+	}
+	var claims []deploymentplan.Definition
+	for _, owner := range environmentCreateTransportClientOwners(p.Stack) {
+		claims = append(claims, environmentCreateServiceClaimDefinition(cfg, owner.namespace, owner.claim))
+	}
+	claims = append(claims, environmentCreateServiceClaimDefinition(cfg, ns, "mqtt-pki-data"))
+	managed := roots["openbao_tls"]
+	custody, err := renderEnvironmentCustodyTrust(cfg, runtime.Custody.Generation, bootstrap.CACert, &managed, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []deploymentplan.Definition
+	for _, group := range [][]deploymentplan.Definition{foundation, claims, custody} {
+		for _, d := range group {
+			if kind := d.Object["kind"]; kind == "Secret" || kind == "ConfigMap" || kind == "PersistentVolumeClaim" {
+				out = append(out, d)
+			}
+		}
+	}
+	out = append(out, environmentCreateTransportTrust(p.Stack+"-secrets", "pki-create-openbao-tls-trust", managed, issuers["openbao_tls"]))
+	// These are the real export publisher's typed Secret definitions with real
+	// signed test material, not a modeled successful native export/receipt.
+	for _, name := range []string{"video-cloud-api-pki", "video-cloud-api-app-pki"} {
+		identityName := name
+		if name == "video-cloud-api-pki" {
+			identityName = "video-cloud-api"
+		}
+		identity := management.Identities[identityName]
+		out = append(out, environmentCreateSecret(ns, name+"-tls", map[string]string{"tls.crt": identity.Certificate, "tls.key": identity.Key, "ca.crt": management.CACert}))
+	}
+	// Execute the existing real CSR/ACME protocol fixture for the exact public
+	// host set. Its separate isolated journal never becomes bootstrap proof.
+	publicCfg, publicStore, execution, _, plan, ops, server, _, _ := publicTLSProtocolFixture(t, cfg)
+	server.hosts = append([]string(nil), plan.Hosts...)
+	server.dns.values = map[string][]string{}
+	for _, host := range plan.Hosts {
+		server.dns.values[host] = []string{"unrelated-txt"}
+	}
+	ops.WaitDNS01Set = publicTLSBatchFixtureWait(plan, server)
+	material, err := issueEnvironmentPublicTLS(ctx, publicCfg, publicStore, execution, plan, ops)
+	t.Setenv("RTK_CLOUD_CONFIG_ROOT", store.ConfigRoot)
+	if err != nil {
+		t.Fatal("actual selected public TLS producer", err)
+	}
+	out = append(out, publicTLSDefinition(plan, material, ""))
+	return out
 }
 
 func TestCreatedCompleteNativeOwnerInventoryCanonicalRender(t *testing.T) {

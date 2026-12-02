@@ -369,7 +369,7 @@ func emitEnvironmentCreateFailure(out, diagnostics io.Writer, o unifiedDeploymen
 		row.ID, row.Cause, row.Next = blocker.ID, blocker.Cause, blocker.Next
 		row.Resource = safeDeploymentDiagnosticResource(blocker.Resource)
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if blocker == nil && errors.Is(err, context.DeadlineExceeded) {
 		row.Cause = "deployment execution timeout exceeded; original stage evidence and ownership are retained"
 	}
 	if errors.Is(err, context.Canceled) {

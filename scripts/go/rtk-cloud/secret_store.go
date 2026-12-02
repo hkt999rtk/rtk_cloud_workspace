@@ -58,10 +58,11 @@ type secretInventoryEntry struct {
 }
 
 type secretStore struct {
-	ConfigRoot   string
-	Environment  string
-	Root         string
-	checkRuntime *deploymentCheckRuntime
+	ConfigRoot     string
+	Environment    string
+	Root           string
+	checkRuntime   *deploymentCheckRuntime
+	selectedConfig *deploymentConfig
 }
 
 var activeSecretEnvironmentRoot string
@@ -366,6 +367,9 @@ func supportSecretRequired(store secretStore, id string) bool {
 	}
 	if !strings.HasPrefix(id, "zammad-") {
 		return true
+	}
+	if store.selectedConfig != nil {
+		return store.selectedConfig.Values["SUPPORT_TICKETS_ENABLED"] == "true"
 	}
 	workspace, err := workspaceRoot()
 	if err != nil {

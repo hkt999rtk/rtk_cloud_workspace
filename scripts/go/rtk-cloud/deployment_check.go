@@ -34,6 +34,7 @@ type deploymentCheckDependencies struct {
 	guard                                          func([]string) error
 	resolve                                        func(string, string, string) (deploymentConfig, error)
 	store                                          func(string) (secretStore, error)
+	checkRuntime                                   func(context.Context, deploymentConfig, secretStore) (*deploymentCheckRuntime, error)
 	preflight                                      func(context.Context, deploymentConfig, io.Writer) error
 	local, bindings, migration, product, workloads func(secretStore) error
 	runtime                                        func(secretStore, time.Time) error
@@ -462,7 +463,16 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 		return
 	}
 	store, storeErr := deps.store(cfg.Environment)
-	store.checkRuntime = newEnvironmentCheckRuntime(ctx, cfg, store, nil, "")
+	store.selectedConfig = &cfg
+	if storeErr == nil && deps.checkRuntime != nil {
+		store.checkRuntime, storeErr = deps.checkRuntime(ctx, cfg, store)
+		if storeErr != nil || store.checkRuntime == nil {
+			storeErr = errors.New("selected rollout health context is unavailable")
+			store.checkRuntime = newDeploymentCheckRuntime(ctx, cfg.Environment)
+		}
+	} else {
+		store.checkRuntime = newEnvironmentCheckRuntime(ctx, cfg, store, nil, "")
+	}
 	type task struct {
 		id           string
 		required     bool
