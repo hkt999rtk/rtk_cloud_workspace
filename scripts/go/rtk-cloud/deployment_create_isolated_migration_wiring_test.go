@@ -159,6 +159,7 @@ func TestIsolatedNativeExecEquivalentNamespaceFormsKeepOwnerChecks(t *testing.T)
 
 // A label-filtered Job Pod list must not probe every workload in its namespace.
 func TestIsolatedFilteredPodReadUsesOnlyReturnedOriginalActor(t *testing.T) {
+	t.Setenv("TMPDIR", filepath.Dir(t.TempDir()))
 	store := makeIsolatedTestSecretStore(t, "dev")
 	if err := store.write("kube/kubeconfig.yaml", []byte("selected-original"), false); err != nil {
 		t.Fatal(err)
