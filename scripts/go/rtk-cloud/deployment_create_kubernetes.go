@@ -359,7 +359,7 @@ func executeCompiledEnvironmentCreateStage(ctx context.Context, cfg deploymentCo
 		err = runEnvironmentProgress(ctx, out, "deployment.create.preparations.completion", func(ctx context.Context) error {
 			objects, err := native.Inventory(ctx, plan.Stack)
 			if err != nil {
-				return err
+				return environmentFenceFailure(err, "deployment.inventory", "current Kubernetes inventory could not be read or decoded")
 			}
 			backend, err = newEnvironmentCreateStageReadinessBackend(ctx, cfg, store, execution, stage, plan, native, objects)
 			return err
@@ -427,7 +427,7 @@ func executeCompiledEnvironmentCreateStage(ctx context.Context, cfg deploymentCo
 			}
 			objects, err := native.Inventory(ctx, p.Stack)
 			if err != nil {
-				return nil, err
+				return nil, environmentFenceFailure(err, "deployment.inventory", "current Kubernetes inventory could not be read or decoded")
 			}
 			observed := make(map[string]deploymentplan.Object, len(objects))
 			for _, object := range objects {

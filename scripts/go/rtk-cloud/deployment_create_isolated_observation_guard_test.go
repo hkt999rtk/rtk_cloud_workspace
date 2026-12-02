@@ -102,7 +102,8 @@ func isolatedNativeObservationSlot(objects string, wanted deploymentplan.Object,
 
 // Status identity comes from the actual inspected generation, including every
 // declared initializer. Readiness/conditions may change; IDs, selected images,
-// original process start times and initializer outcomes cannot be rewritten.
+// process start times and initializer outcomes cannot be rewritten by a read.
+// Confirmed original-container restarts publish their inspected new start first.
 func isolatedNativeObservationProcessIdentity(g *isolatedDeploymentGeneration, pod deploymentplan.Object) bool {
 	for _, group := range []struct {
 		declaration, observation string
@@ -718,17 +719,20 @@ func (m *isolatedDeploymentRuntime) publishNativeReadState(g *isolatedDeployment
 		}
 		object["status"] = status
 	}
-	if observed != nil {
-		if err := writer.writeObject(filepath.Join(m.c.objects, "Pod_"+parts[1]+"_"+g.PodName+".json"), observed); err != nil {
-			return err
-		}
-	}
 	if replica != nil {
 		if err := writer.writeObject(filepath.Join(m.c.objects, "ReplicaSet_"+parts[1]+"_"+g.ReplicaName+".json"), replica); err != nil {
 			return err
 		}
 	}
-	return writer.writeObject(parentPath, parent)
+	if err := writer.writeObject(parentPath, parent); err != nil {
+		return err
+	}
+	// Commit process starts last. writeObject ends with atomic rename, so a
+	// failed earlier status write leaves the old Pod compatible with a retry.
+	if observed != nil {
+		return writer.writeObject(filepath.Join(m.c.objects, "Pod_"+parts[1]+"_"+g.PodName+".json"), observed)
+	}
+	return nil
 }
 
 // Caller holds the API observation lock. Recovery binds to the original API
@@ -910,48 +914,56 @@ func isolatedNativePodObservation(g *isolatedDeploymentGeneration) (deploymentpl
 	return deploymentplan.Object{"apiVersion": "v1", "kind": "Pod", "metadata": deploymentplan.Object{"name": g.PodName, "namespace": parts[1], "uid": g.PodUID, "labels": labels, "ownerReferences": []any{deploymentplan.Object{"apiVersion": "apps/v1", "kind": ownerKind, "name": ownerName, "uid": ownerUID, "controller": true}}}, "spec": podSpec}, nil
 }
 
-func (m *isolatedDeploymentRuntime) verifyNativeGenerationRecords(g *isolatedDeploymentGeneration) (bool, error) {
+func (m *isolatedDeploymentRuntime) nativeGenerationRecords(g *isolatedDeploymentGeneration) (deploymentplan.Object, error) {
 	bad := func(reason string) error {
 		return errors.New("original current native child records unavailable: " + reason)
 	}
 	parts := strings.Split(g.ID, "/")
-	if len(parts) != 3 || (parts[0] != "Deployment" && parts[0] != "StatefulSet") || !g.PodPublished && !(parts[0] == "StatefulSet" && parts[2] == "openbao") {
-		return false, bad("generation or observation lock")
+	if len(parts) != 3 || (parts[0] != "Deployment" && parts[0] != "StatefulSet") || g.RestartPublication != nil || !g.PodPublished && !(parts[0] == "StatefulSet" && parts[2] == "openbao") {
+		return nil, bad("generation or observation lock")
 	}
 	fd, err := syscall.Open(filepath.Join(m.c.objects, ".lock"), syscall.O_RDONLY|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
-		return false, bad("generation or observation lock")
+		return nil, bad("generation or observation lock")
 	}
 	lock := os.NewFile(uintptr(fd), "native current observation")
 	defer lock.Close()
 	if syscall.Flock(fd, syscall.LOCK_SH) != nil {
-		return false, bad("generation or observation lock")
+		return nil, bad("generation or observation lock")
 	}
 	defer syscall.Flock(fd, syscall.LOCK_UN)
 	if m.verifyNativeReadParent(g) != nil {
-		return false, bad("parent identity")
+		return nil, bad("parent identity")
 	}
 	if err := m.verifyCapturedNativeInputIdentities(g.Inputs); err != nil {
-		return false, fmt.Errorf("%w (%v)", bad("captured input identity"), err)
+		return nil, fmt.Errorf("%w (%v)", bad("captured input identity"), err)
 	}
 	wanted, err := isolatedNativePodObservation(g)
 	if err != nil {
-		return false, bad("pod declaration")
+		return nil, bad("pod declaration")
 	}
 	pod, err := isolatedNativeObservationSlot(m.c.objects, wanted, true)
 	if err != nil {
-		return false, bad("pod observation")
+		return nil, bad("pod observation")
 	}
 	if !isolatedNativeObservationProcessIdentity(g, pod) {
-		return false, bad("pod process identity")
+		return nil, bad("pod process identity")
 	}
 	if parts[0] == "Deployment" {
 		if !g.ReplicaPublished {
-			return false, bad("replica not published")
+			return nil, bad("replica not published")
 		}
 		if _, err := isolatedNativeObservationSlot(m.c.objects, isolatedNativeReplicaObservation(g), true); err != nil {
-			return false, bad("replica observation")
+			return nil, bad("replica observation")
 		}
+	}
+	return pod, nil
+}
+
+func (m *isolatedDeploymentRuntime) verifyNativeGenerationRecords(g *isolatedDeploymentGeneration) (bool, error) {
+	pod, err := m.nativeGenerationRecords(g)
+	if err != nil {
+		return false, err
 	}
 	claimedReady := false
 	for _, raw := range certIssuerObjectList(deploymentplan.Map(pod["status"])["conditions"]) {

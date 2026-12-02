@@ -635,6 +635,9 @@ func (c *isolatedMigrationController) retainNativeDiagnostics(t *testing.T, dest
 				declared[field] = containers
 			}
 			record := deploymentplan.Object{"controller_id": g.ID, "controller_uid": g.UID, "pod_uid": g.PodUID, "template_sha256": g.Template, "child_plan_sha256": g.Child, "declared_pod": declared, "recorded_container_starts": g.Containers, "recorded_initializer_completions": g.Initializers, "first_launch_error": g.LaunchError}
+			if g.RestartPublication != nil {
+				record["pending_container_starts"] = g.RestartPublication.containers
+			}
 			file, err := os.CreateTemp(destination, "native-owner-"+g.UID+"-*.json")
 			if err != nil {
 				t.Error("native owner diagnostics unavailable")

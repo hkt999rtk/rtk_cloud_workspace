@@ -693,6 +693,12 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			if fenceErr != nil {
 				journal.Failed = resource.ID
 				_ = saveJournal(directory, journal)
+				if errors.Is(fenceErr, context.Canceled) {
+					return context.Canceled
+				}
+				if errors.Is(fenceErr, context.DeadlineExceeded) {
+					return context.DeadlineExceeded
+				}
 				var failure *Blocker
 				if errors.As(fenceErr, &failure) && failure != nil {
 					selected := failure.Resource
@@ -701,7 +707,7 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 					}
 					return &Blocker{ID: failure.ID, Resource: selected, Cause: failure.Cause, Next: failure.Next}
 				}
-				return blocked("deployment.inputs", resource.ID, "environment configuration, release or PKI bindings changed", "repeat qualification; completed-resource journal retained")
+				return blocked("deployment.inputs", resource.ID, "environment configuration, release or PKI bindings could not be verified", "repeat qualification; completed-resource journal retained")
 			}
 			readDependency := func(id string) (Object, error) {
 				if err := ctx.Err(); err != nil {

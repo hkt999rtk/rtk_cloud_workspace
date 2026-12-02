@@ -161,7 +161,21 @@ identity changes remain terminal and have separate diagnostics. During an
 admitted replacement, an original container that has already exited is
 verified against its actual image, owner, start and network and then archived
 with its real exit code; it is never considered ready. Unknown or foreign
-containers still prevent replacement. After rollout, target-workload
+containers still prevent replacement.
+
+Known original-container restarts keep the same Pod UID, container ID, image
+and ownership. The isolated controller publishes each confirmed process start
+as not ready before updating its retained runtime record; declared probes must
+pass again before Ready is published. A later failed restart does not discard
+earlier confirmed starts. If status publication fails, a pending record allows
+publication retry without replaying Docker start or replacing a foreign Pod.
+The Pod status is written last under the inventory lock, so an earlier status
+write failure retains the original process observation. Private failure records
+include pending confirmed starts. Interrupted inventory reads retain their
+cancellation or deadline result; other inventory failures report that observation
+could not be verified rather than asserting that environment values changed.
+
+After rollout, target-workload
 acceptance re-reads the actual inventory when an owned Pod temporarily reports
 a container not ready, within the environment's existing rollout timeout and
 the original overall deadline. A persistent unready Pod blocks completion;

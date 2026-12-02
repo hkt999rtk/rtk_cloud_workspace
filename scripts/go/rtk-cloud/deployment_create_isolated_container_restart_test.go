@@ -72,7 +72,7 @@ else:sys.exit(19)
 			}
 			m := &isolatedDeploymentRuntime{root: root, docker: docker, c: &isolatedOpenBaoFirstController{foundationOwner: owner}}
 			g := &isolatedDeploymentGeneration{UID: uid, Template: template, Sandbox: sandbox, Containers: map[string]isolatedDeploymentContainer{"pki-controller": {ID: id, Image: "image@sha256:original", ImageID: "sha256:original", StartedAt: old, Name: "pki-controller"}}}
-			err := m.restartExitedNativeContainer(context.Background(), g, "pki-controller")
+			_, err := m.restartExitedNativeContainer(context.Background(), g, "pki-controller")
 			_, statErr := os.Stat(filepath.Join(root, "started"))
 			didStart := statErr == nil
 			switch scenario {
@@ -85,7 +85,8 @@ else:sys.exit(19)
 					t.Fatalf("running original was restarted: %v", err)
 				}
 			case "uncertain-start":
-				if err == nil || m.restartExitedNativeContainer(context.Background(), g, "pki-controller") == nil {
+				_, again := m.restartExitedNativeContainer(context.Background(), g, "pki-controller")
+				if err == nil || again == nil {
 					t.Fatal("unknown restart outcome was accepted")
 				}
 				attempts, readErr := os.ReadFile(filepath.Join(root, "attempts"))
@@ -235,14 +236,35 @@ else:sys.exit(19)
 // A busy scan for other workloads must not starve recovery of the consumer's
 // own exited process. Original container ownership is still mandatory.
 func TestIsolatedCurrentProcessRecoversDuringDependencyScan(t *testing.T) {
-	for _, foreign := range []bool{false, true} {
-		t.Run(map[bool]string{false: "original", true: "foreign-owner"}[foreign], func(t *testing.T) {
+	for _, mode := range []string{"original", "foreign-owner", "foreign-pod", "publication-failed"} {
+		t.Run(mode, func(t *testing.T) {
 			m, g, states := isolatedNativeCurrentObservationFixture(t, false)
 			m.t, m.nativeReconcileActive = t, true
 			app := g.Containers["app"]
 			states[app.ID][3] = false
-			if foreign {
+			parts := strings.Split(g.ID, "/")
+			podPath := filepath.Join(m.c.objects, "Pod_"+parts[1]+"_"+g.PodName+".json")
+			originalPod, readErr := os.ReadFile(podPath)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if mode == "foreign-owner" {
 				states[app.ID][6] = "foreign-owner"
+			}
+			if mode == "foreign-pod" {
+				var pod deploymentplan.Object
+				if readExecutionJSON(podPath, &pod) != nil {
+					t.Fatal("original Pod unavailable")
+				}
+				deploymentplan.Map(pod["metadata"])["uid"] = "foreign-pod"
+				if err := (&isolatedAccountRuntime{objects: m.c.objects}).writeObject(podPath, pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "publication-failed" {
+				if os.WriteFile(filepath.Join(m.root, "replace-pod"), []byte(podPath), 0600) != nil {
+					t.Fatal("publication interruption unavailable")
+				}
 			}
 			raw, err := json.Marshal(states)
 			if err != nil || os.WriteFile(filepath.Join(m.root, "states.json"), raw, 0600) != nil {
@@ -255,7 +277,14 @@ if len(a)==4 and a[:2]==['inspect','--format'] and a[3] in s:print(json.dumps(s[
 elif len(a)==2 and a[0]=='start' and a[1] in s:
  r=s[a[1]];r[3]=True;r[4]='2035-01-01T00:00:00Z';r[5]=0
  with open(p,'w') as f:json.dump(s,f)
- open(os.path.join(os.path.dirname(__file__),'started'),'w').close();print(a[1])
+ root=os.path.dirname(__file__)
+ with open(os.path.join(root,'started'),'a') as f:f.write('x')
+ marker=os.path.join(root,'replace-pod')
+ if os.path.exists(marker):
+  path=open(marker).read();pod=json.load(open(path));pod['metadata']['uid']='foreign-after-start'
+  with open(path,'w') as f:json.dump(pod,f)
+  os.unlink(marker)
+ print(a[1])
 else:sys.exit(19)
 `
 			if err := os.WriteFile(m.docker, []byte(script), 0700); err != nil {
@@ -265,12 +294,40 @@ else:sys.exit(19)
 			err = m.recoverCurrentNativeProcesses(t.Context(), g)
 			m.mu.Unlock()
 			_, statErr := os.Stat(filepath.Join(m.root, "started"))
-			if foreign {
+			if mode == "publication-failed" {
+				var pod deploymentplan.Object
+				if err == nil || g.RestartPublication == nil || g.Containers["app"].StartedAt != app.StartedAt || readExecutionJSON(podPath, &pod) != nil || deploymentplan.Map(pod["metadata"])["uid"] != "foreign-after-start" {
+					t.Fatal("failed publication lost its confirmed start or overwrote a foreign Pod", err)
+				}
+				// Model explicit restoration of the original API object, then retry.
+				if os.WriteFile(podPath, originalPod, 0600) != nil {
+					t.Fatal("cannot restore original test observation")
+				}
+				m.mu.Lock()
+				err = m.recoverCurrentNativeProcesses(t.Context(), g)
+				m.mu.Unlock()
+				starts, readErr := os.ReadFile(filepath.Join(m.root, "started"))
+				if err != nil || g.RestartPublication != nil || readErr != nil || string(starts) != "x" {
+					t.Fatal("publication recovery replayed start or lost its original pending state", err)
+				}
+			}
+			if mode == "foreign-owner" || mode == "foreign-pod" {
 				if err == nil || statErr == nil {
 					t.Fatal("foreign container was restarted")
 				}
 			} else if err != nil || statErr != nil {
 				t.Fatalf("current exited process was not recovered: %v", err)
+			} else if ready, err := m.verifyNativeGenerationRecords(g); err != nil || ready {
+				t.Fatalf("confirmed restart left the original Pod process observation stale: %v", err)
+			} else {
+				probed := false
+				m.mu.Lock()
+				err := m.observeNativeReadState(t.Context(), g, nil, func() error { probed = true; return nil })
+				m.mu.Unlock()
+				ready, readErr := m.verifyNativeGenerationRecords(g)
+				if err != nil || readErr != nil || !probed || !ready {
+					t.Fatalf("original restarted Pod did not pass fresh probes and inventory: %v %v", err, readErr)
+				}
 			}
 		})
 	}
@@ -284,6 +341,32 @@ func TestIsolatedRecoveryRetainsConfirmedStartsAfterLaterFailure(t *testing.T) {
 	second := first
 	second.Name, second.ID = "z-fails", strings.Repeat("f", 64)
 	g.Containers[second.Name] = second
+	// Declare both original containers in the fixture before the restart.
+	// Its published Pod and ReplicaSet must have the same original process set.
+	parts := strings.Split(g.ID, "/")
+	container := deploymentplan.Clone(deploymentplan.Map(certIssuerObjectList(environmentPKIPod(g.Object)["containers"])[0]))
+	container["name"] = second.Name
+	environmentPKIPod(g.Object)["containers"] = append(certIssuerObjectList(environmentPKIPod(g.Object)["containers"]), container)
+	writer := &isolatedAccountRuntime{objects: m.c.objects}
+	podPath := filepath.Join(m.c.objects, "Pod_"+parts[1]+"_"+g.PodName+".json")
+	var pod deploymentplan.Object
+	if readExecutionJSON(podPath, &pod) != nil {
+		t.Fatal("original Pod unavailable")
+	}
+	pod["spec"] = deploymentplan.Clone(environmentPKIPod(g.Object))
+	status := deploymentplan.Clone(deploymentplan.Map(certIssuerObjectList(deploymentplan.Map(pod["status"])["containerStatuses"])[0]))
+	status["name"], status["containerID"] = second.Name, "docker://"+second.ID
+	deploymentplan.Map(pod["status"])["containerStatuses"] = append(certIssuerObjectList(deploymentplan.Map(pod["status"])["containerStatuses"]), status)
+	for path, object := range map[string]deploymentplan.Object{podPath: pod, filepath.Join(m.c.objects, "Deployment_"+parts[1]+"_"+parts[2]+".json"): g.Object, filepath.Join(m.c.objects, "ReplicaSet_"+parts[1]+"_"+g.ReplicaName+".json"): isolatedNativeReplicaObservation(g)} {
+		if err := writer.writeObject(path, object); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, inputs, snapshot, loadErr := m.load(parts[0], parts[1], parts[2])
+	if loadErr != nil {
+		t.Fatal(loadErr)
+	}
+	g.Inputs, g.Snapshot = inputs, snapshot
 	records[first.ID][3] = false
 	records[second.ID] = append([]any(nil), records[first.ID]...)
 	records[second.ID][0] = second.ID
@@ -313,11 +396,14 @@ else:sys.exit(19)
 	if err == nil || g.Containers["app"].StartedAt != "2026-11-24T10:01:00Z" || g.Containers["z-fails"].StartedAt != second.StartedAt {
 		t.Fatalf("confirmed first start lost after later failure: %v", err)
 	}
+	if ready, readErr := m.verifyNativeGenerationRecords(g); readErr != nil || ready {
+		t.Fatalf("partial confirmed restart lost its readable unready Pod: %v", readErr)
+	}
 	m.mu.Lock()
 	err = m.recoverCurrentNativeProcesses(t.Context(), g)
 	m.mu.Unlock()
 	starts, readErr := os.ReadFile(filepath.Join(m.root, "starts"))
-	if err == nil || readErr != nil || string(starts) != "x" {
+	if err == nil || strings.Contains(err.Error(), "pod process identity") || readErr != nil || string(starts) != "x" {
 		t.Fatalf("recovery replayed or lost its confirmed original start: %v", err)
 	}
 }

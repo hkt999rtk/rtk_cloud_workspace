@@ -63,6 +63,7 @@ type isolatedDeploymentGeneration struct {
 	Inputs                                                                                       map[string]deploymentplan.Object
 	Projector                                                                                    *isolatedAccountRuntime
 	Containers                                                                                   map[string]isolatedDeploymentContainer
+	RestartPublication                                                                           *isolatedNativeRestartPublication
 	Initializers                                                                                 map[string]isolatedDeploymentContainer
 	Targets                                                                                      map[int]string
 	NativeListeners                                                                              []net.Listener
@@ -894,7 +895,7 @@ func isolatedNativeGenerationSnapshot(g *isolatedDeploymentGeneration) isolatedD
 }
 
 func (m *isolatedDeploymentRuntime) sameNativeGeneration(g *isolatedDeploymentGeneration, copy *isolatedDeploymentGeneration) bool {
-	return m.active[copy.ID] == g && g.ID == copy.ID && g.UID == copy.UID && g.Snapshot == copy.Snapshot && g.Template == copy.Template && g.Child == copy.Child && g.Sandbox == copy.Sandbox && g.PodIP == copy.PodIP && g.PodName == copy.PodName && g.PodUID == copy.PodUID && g.ReplicaName == copy.ReplicaName && g.ReplicaUID == copy.ReplicaUID && g.Attempted == copy.Attempted && reflect.DeepEqual(g.Object, copy.Object) && reflect.DeepEqual(g.Inputs, copy.Inputs) && reflect.DeepEqual(g.Containers, copy.Containers) && reflect.DeepEqual(g.Initializers, copy.Initializers) && reflect.DeepEqual(g.Targets, copy.Targets)
+	return m.active[copy.ID] == g && g.ID == copy.ID && g.UID == copy.UID && g.Snapshot == copy.Snapshot && g.Template == copy.Template && g.Child == copy.Child && g.Sandbox == copy.Sandbox && g.PodIP == copy.PodIP && g.PodName == copy.PodName && g.PodUID == copy.PodUID && g.ReplicaName == copy.ReplicaName && g.ReplicaUID == copy.ReplicaUID && g.Attempted == copy.Attempted && g.RestartPublication == copy.RestartPublication && reflect.DeepEqual(g.Object, copy.Object) && reflect.DeepEqual(g.Inputs, copy.Inputs) && reflect.DeepEqual(g.Containers, copy.Containers) && reflect.DeepEqual(g.Initializers, copy.Initializers) && reflect.DeepEqual(g.Targets, copy.Targets)
 }
 
 // Caller holds m.mu. Probe without monopolizing the manager; services may need
