@@ -23,7 +23,9 @@ import (
 // helper supplies every registry/custody/CRL response and no child journal is
 // invented for the CLI's directly-created observer Jobs.
 type isolatedCustodyJobs struct {
-	mu                            sync.Mutex
+	mu                            sync.Mutex // protects the Job index, never native I/O
+	closed                        bool
+	authorityMu                   sync.Mutex
 	c                             *isolatedOpenBaoFirstController
 	manager                       *isolatedDeploymentRuntime
 	root                          string
@@ -31,12 +33,13 @@ type isolatedCustodyJobs struct {
 	parent, artifact, journalPath string
 }
 type isolatedCustodyJob struct {
+	mu                                                                             sync.Mutex // serializes operations on this exact original Job
 	Object                                                                         deploymentplan.Object
 	Inputs                                                                         map[string]deploymentplan.Object
 	PodUID, PodName, Container, Pending, ImageID, StartedAt, FinishedAt, DeleteSHA string
 	Projector                                                                      *isolatedAccountRuntime
 	Log                                                                            *os.File
-	Interactive, Attempted, Stopped, Deleted, PodRecorded                          bool
+	Interactive, Attempted, Stopped, Deleted, PodRecorded, Closed                  bool
 	ExitCode                                                                       int
 }
 
@@ -58,7 +61,7 @@ func newIsolatedCustodyJobs(t *testing.T, c *isolatedOpenBaoFirstController, man
 func (h *isolatedCustodyJobs) Owns(namespace, target string) bool {
 	target = strings.TrimPrefix(strings.TrimPrefix(strings.TrimPrefix(target, "Job/"), "Pod/"), "pod/")
 	// Non-custody Pods never belong to this controller. Reject them before
-	// taking the Job lock, which may be held during a native inspection.
+	// consulting the Job index.
 	name := strings.TrimSuffix(target, "-native-0")
 	if !isolatedCustodyJobName.MatchString(name) {
 		return false
@@ -87,32 +90,37 @@ func (h *isolatedCustodyJobs) authority() (environmentCreatePlan, environmentCre
 	var empty environmentCreatePlan
 	var journal environmentCreateJournal
 	bad := errors.New("native custody Job has no original admitted owner scope")
-	if checkpoint, err := inspectCreateRecoveryCheckpoint(h.c.cfg, h.c.store); err == nil {
+	checkpoint, checkpointErr := inspectCreateRecoveryCheckpoint(h.c.cfg, h.c.store)
+	h.authorityMu.Lock()
+	if checkpointErr == nil {
 		if h.parent != "" && (h.parent != checkpoint.Journal.PlanSHA256 || h.artifact != checkpoint.Journal.ArtifactSHA256) {
+			h.authorityMu.Unlock()
 			return empty, journal, nil, "", bad
 		}
 		h.parent, h.artifact = checkpoint.Journal.PlanSHA256, checkpoint.Journal.ArtifactSHA256
 		h.journalPath = filepath.Join(h.c.store.Root, checkpoint.Owner.Journal)
 	}
-	if h.parent == "" || h.journalPath == "" || readExecutionJSON(h.journalPath, &journal) != nil || journal.PlanSHA256 != h.parent || journal.ArtifactSHA256 != h.artifact || journal.Environment != h.c.cfg.Environment || journal.Stack != h.c.cfg.Values["CLOUD_STACK_NAME"] {
+	parent, artifact, journalPath := h.parent, h.artifact, h.journalPath
+	h.authorityMu.Unlock()
+	if parent == "" || journalPath == "" || readExecutionJSON(journalPath, &journal) != nil || journal.PlanSHA256 != parent || journal.ArtifactSHA256 != artifact || journal.Environment != h.c.cfg.Environment || journal.Stack != h.c.cfg.Values["CLOUD_STACK_NAME"] {
 		return empty, journal, nil, "", bad
 	}
-	original, config, err := loadEnvironmentCreateAdmittedGeneration(h.c.store, h.parent, h.artifact)
+	original, config, err := loadEnvironmentCreateAdmittedGeneration(h.c.store, parent, artifact)
 	if err != nil || !original.OpenBaoFirst || config != deploymentplan.Digest(h.c.cfg) || original.Stack != journal.Stack {
 		return empty, journal, nil, "", bad
 	}
-	binding, err := createEnvironmentCustodyBinding(h.c.cfg, original.Bootstrap, h.parent, "")
+	binding, err := createEnvironmentCustodyBinding(h.c.cfg, original.Bootstrap, parent, "")
 	if err != nil {
 		return empty, journal, nil, "", err
 	}
-	scope := deploymentplan.Object{"schema": "rtk.custody.bootstrap/v1", "environment": h.c.cfg.Environment, "generation": h.parent, "mount": h.c.cfg.Values["PKI_STATE_KV_MOUNT"], "cas_required": true, "owners": binding.Owners}
-	raw, err := readBoundedEnvironmentFile(filepath.Join(h.c.store.Root, "deployment/create", h.parent, "custody/owners.json"), true)
+	scope := deploymentplan.Object{"schema": "rtk.custody.bootstrap/v1", "environment": h.c.cfg.Environment, "generation": parent, "mount": h.c.cfg.Values["PKI_STATE_KV_MOUNT"], "cas_required": true, "owners": binding.Owners}
+	raw, err := readBoundedEnvironmentFile(filepath.Join(h.c.store.Root, "deployment/create", parent, "custody/owners.json"), true)
 	entry := createOpenBaoACKCompletionEntry(journal, "workload-custody-initialize")
 	scopeSHA, scopeErr := environmentCreatePlanSHA256(raw)
 	if err != nil || scopeErr != nil || !isolatedCustodyScopeMatches(raw, scope) || entry == nil || entry.State != "completed" || entry.Phase != "bootstrap" || entry.IntentSHA256 != scopeSHA || deploymentplan.Digest(jsonRawObject(entry.Receipt)) != deploymentplan.Digest(map[string]string{"scope_sha256": scopeSHA}) {
 		return empty, journal, nil, "", bad
 	}
-	snapshot, bootstrapRoot, err := readEnvironmentCustodyTransportState(h.c.cfg, h.c.store, h.parent)
+	snapshot, bootstrapRoot, err := readEnvironmentCustodyTransportState(h.c.cfg, h.c.store, parent)
 	if err != nil {
 		return empty, journal, nil, "", err
 	}
@@ -321,9 +329,22 @@ func (h *isolatedCustodyJobs) unchanged(r *isolatedCustodyJob, deleted bool) boo
 	}
 	return true
 }
-func (h *isolatedCustodyJobs) Admit(ctx context.Context, namespace, name string) error {
+func (h *isolatedCustodyJobs) job(namespace, name string) *isolatedCustodyJob {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return nil
+	}
+	return h.jobs[namespace+"/"+name]
+}
+
+func (h *isolatedCustodyJobs) observeExisting(ctx context.Context, job *isolatedCustodyJob) error {
+	job.mu.Lock()
+	defer job.mu.Unlock()
+	return h.record(ctx, job)
+}
+
+func (h *isolatedCustodyJobs) Admit(ctx context.Context, namespace, name string) error {
 	if !isolatedCustodyJobName.MatchString(name) || !strings.HasPrefix(namespace, h.c.cfg.Values["CLOUD_STACK_NAME"]+"-") {
 		return errors.New("native custody Job namespace or name unavailable")
 	}
@@ -332,11 +353,8 @@ func (h *isolatedCustodyJobs) Admit(ctx context.Context, namespace, name string)
 		return errors.New("original custody Job unavailable")
 	}
 	key := namespace + "/" + name
-	if old := h.jobs[key]; old != nil {
-		if !h.unchanged(old, false) || old.Deleted {
-			return errors.New("original custody Job changed")
-		}
-		return h.record(ctx, old)
+	if old := h.job(namespace, name); old != nil {
+		return h.observeExisting(ctx, old)
 	}
 	if !environmentBootstrapOwnerUUID.MatchString(deploymentplan.String(deploymentplan.Map(job["metadata"])["uid"])) {
 		return errors.New("original custody Job UID unavailable")
@@ -353,7 +371,19 @@ func (h *isolatedCustodyJobs) Admit(ctx context.Context, namespace, name string)
 	if err != nil {
 		return err
 	}
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return errors.New("original custody runtime is closed")
+	}
+	if old := h.jobs[key]; old != nil {
+		h.mu.Unlock()
+		return h.observeExisting(ctx, old)
+	}
+	r.mu.Lock()     // Not visible to any peer until the reservation below.
 	h.jobs[key] = r // Retain an uncertain attempt; never silently launch twice.
+	h.mu.Unlock()
+	defer r.mu.Unlock()
 	r.Log, err = os.OpenFile(filepath.Join(h.root, "job-"+deploymentplan.String(deploymentplan.Map(job["metadata"])["uid"])+".log"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return err
@@ -466,7 +496,7 @@ func (h *isolatedCustodyJobs) inspect(ctx context.Context, r *isolatedCustodyJob
 	return running, nil
 }
 func (h *isolatedCustodyJobs) record(ctx context.Context, r *isolatedCustodyJob) error {
-	if r.Deleted || !h.unchanged(r, false) {
+	if r.Closed || r.Deleted || !h.unchanged(r, false) {
 		return errors.New("original custody Job changed before observation")
 	}
 	running, err := h.inspect(ctx, r)
@@ -560,6 +590,11 @@ func (h *isolatedCustodyJobs) inventory(fn func() error) error {
 	return fn()
 }
 func (h *isolatedCustodyJobs) pod(namespace, target string) *isolatedCustodyJob {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return nil
+	}
 	target = strings.TrimPrefix(strings.TrimPrefix(target, "Pod/"), "pod/")
 	for _, r := range h.jobs {
 		if deploymentplan.Map(r.Object["metadata"])["namespace"] == namespace && r.PodName == target {
@@ -570,16 +605,15 @@ func (h *isolatedCustodyJobs) pod(namespace, target string) *isolatedCustodyJob 
 }
 func (h *isolatedCustodyJobs) Wait(ctx context.Context, namespace, name string) error {
 	for {
-		h.mu.Lock()
-		r := h.jobs[namespace+"/"+strings.TrimPrefix(name, "Job/")]
+		r := h.job(namespace, strings.TrimPrefix(name, "Job/"))
 		if r == nil {
-			h.mu.Unlock()
 			return errors.New("original custody Job not admitted")
 		}
+		r.mu.Lock()
 		err := h.record(ctx, r)
 		done := r.ExitCode >= 0
 		code := r.ExitCode
-		h.mu.Unlock()
+		r.mu.Unlock()
 		if err != nil {
 			return err
 		}
@@ -597,10 +631,13 @@ func (h *isolatedCustodyJobs) Wait(ctx context.Context, namespace, name string) 
 	}
 }
 func (h *isolatedCustodyJobs) Ready(ctx context.Context, namespace, target string) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	r := h.pod(namespace, target)
-	if r == nil || !r.Interactive {
+	if r == nil {
+		return errors.New("original interactive custody Pod unavailable")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.Interactive {
 		return errors.New("original interactive custody Pod unavailable")
 	}
 	if err := h.record(ctx, r); err != nil {
@@ -616,10 +653,13 @@ func (h *isolatedCustodyJobs) Ready(ctx context.Context, namespace, target strin
 	return nil
 }
 func (h *isolatedCustodyJobs) Logs(ctx context.Context, namespace, target, container string) ([]byte, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	r := h.pod(namespace, target)
-	if r == nil || container != "inspect" || r.Deleted || !h.unchanged(r, false) {
+	if r == nil {
+		return nil, errors.New("original custody log owner changed")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Closed || container != "inspect" || r.Deleted || !h.unchanged(r, false) {
 		return nil, errors.New("original custody log owner changed")
 	}
 	if _, err := h.inspect(ctx, r); err != nil {
@@ -632,10 +672,13 @@ func (h *isolatedCustodyJobs) Logs(ctx context.Context, namespace, target, conta
 	return raw, nil
 }
 func (h *isolatedCustodyJobs) Execute(ctx context.Context, namespace, target, container string, argv []string, input []byte) ([]byte, int, error) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	r := h.pod(namespace, target)
-	if r == nil || !r.Interactive || container != "inspect" || r.Deleted || !h.unchanged(r, false) || len(argv) != 5 || argv[0] != "/app/serviceidentity-bootstrap" || argv[1] != "inspect-public-crl" && argv[1] != "apply-public-crl" || !filepath.IsAbs(argv[2]) || filepath.Clean(argv[2]) != argv[2] || !environmentBootstrapOwnerUUID.MatchString(argv[3]) || !environmentPreflightDigest.MatchString(argv[4]) || len(input) > 2<<20 {
+	if r == nil {
+		return nil, -1, errors.New("original custody RPC scope unavailable")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Closed || !r.Interactive || container != "inspect" || r.Deleted || !h.unchanged(r, false) || len(argv) != 5 || argv[0] != "/app/serviceidentity-bootstrap" || argv[1] != "inspect-public-crl" && argv[1] != "apply-public-crl" || !filepath.IsAbs(argv[2]) || filepath.Clean(argv[2]) != argv[2] || !environmentBootstrapOwnerUUID.MatchString(argv[3]) || !environmentPreflightDigest.MatchString(argv[4]) || len(input) > 2<<20 {
 		return nil, -1, errors.New("original custody RPC scope unavailable")
 	}
 	if running, err := h.inspect(ctx, r); err != nil || !running {
@@ -659,10 +702,13 @@ func isolatedCustodyDeleteOptions(body []byte, uid string) error {
 	return nil
 }
 func (h *isolatedCustodyJobs) PrepareDelete(ctx context.Context, namespace, name string, body []byte) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	r := h.jobs[namespace+"/"+name]
-	if r == nil || r.Deleted || !h.unchanged(r, false) {
+	r := h.job(namespace, name)
+	if r == nil {
+		return errors.New("original custody Job deletion unavailable")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Closed || r.Deleted || !h.unchanged(r, false) {
 		return errors.New("original custody Job deletion unavailable")
 	}
 	if err := isolatedCustodyDeleteOptions(body, deploymentplan.String(deploymentplan.Map(r.Object["metadata"])["uid"])); err != nil {
@@ -708,10 +754,13 @@ func (h *isolatedCustodyJobs) stop(ctx context.Context, r *isolatedCustodyJob) e
 	return nil
 }
 func (h *isolatedCustodyJobs) AfterDelete(ctx context.Context, namespace, name string, body []byte) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	r := h.jobs[namespace+"/"+name]
-	if r == nil || r.DeleteSHA == "" || r.DeleteSHA != environmentPreflightBytesSHA256(body) {
+	r := h.job(namespace, name)
+	if r == nil {
+		return errors.New("original custody deletion has no prepared request")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.Closed || r.DeleteSHA == "" || r.DeleteSHA != environmentPreflightBytesSHA256(body) {
 		return errors.New("original custody deletion has no prepared request")
 	}
 	if r.Deleted {
@@ -747,10 +796,17 @@ func (h *isolatedCustodyJobs) AfterDelete(ctx context.Context, namespace, name s
 }
 func (h *isolatedCustodyJobs) close() {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.closed = true
+	jobs := make([]*isolatedCustodyJob, 0, len(h.jobs))
+	for _, r := range h.jobs {
+		jobs = append(jobs, r)
+	}
+	h.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
-	for _, r := range h.jobs {
+	for _, r := range jobs {
+		r.mu.Lock()
+		r.Closed = true
 		if !r.Deleted {
 			_ = h.stop(ctx, r)
 		}
@@ -760,6 +816,7 @@ func (h *isolatedCustodyJobs) close() {
 		if r.Log != nil {
 			r.Log.Close()
 		}
+		r.mu.Unlock()
 	}
 }
 
