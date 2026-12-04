@@ -22,10 +22,13 @@ import (
 
 func installProductRuntimeBillingInputs(t *testing.T, f *productProtocolFixture) {
 	t.Helper()
-	for key, value := range map[string]string{"PAYPAL_ENABLED": "true", "NEWEBPAY_ENABLED": "false", "PAYMENT_SIMULATOR_ENABLED": "false", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_EMAIL": "operator@example.test", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_PASSWORD": "isolated-original-password", "GHCR_PULL_USERNAME": "isolated-publisher", "GHCR_PULL_TOKEN": "isolated-registry-token", "LINODE_MEDIA_OBJ_ACCESS_KEY_ID": "isolated-media-access", "LINODE_MEDIA_OBJ_SECRET_ACCESS_KEY": "isolated-media-secret", "LINODE_OTA_OBJ_ACCESS_KEY_ID": "isolated-ota-access", "LINODE_OTA_OBJ_SECRET_ACCESS_KEY": "isolated-ota-secret"} {
+	for key, value := range map[string]string{"PAYPAL_ENABLED": "true", "NEWEBPAY_ENABLED": "false", "PAYMENT_SIMULATOR_ENABLED": "false", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_EMAIL": "operator@example.test", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_PASSWORD": "isolated-original-password", "GHCR_PULL_USERNAME": "isolated-publisher", "GHCR_PULL_TOKEN": "isolated-registry-token", "LINODE_MEDIA_OBJ_ACCESS_KEY_ID": "isolated-media-access", "LINODE_MEDIA_OBJ_SECRET_ACCESS_KEY": "isolated-media-secret", "LINODE_OTA_OBJ_ACCESS_KEY_ID": "isolated-ota-access", "LINODE_OTA_OBJ_SECRET_ACCESS_KEY": "isolated-ota-secret", "SENDMAIL_HTTP_BEARER_TOKEN": "isolated-sendmail-token"} {
 		if err := f.store.write(filepath.Join("operator/env", key), []byte(value), true); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := f.store.write("runtime/email-outbox-encryption", []byte(base64.StdEncoding.EncodeToString([]byte(strings.Repeat("m", 32)))), true); err != nil {
+		t.Fatal(err)
 	}
 	if err := f.store.write("runtime/payment-reference-encryption", []byte(strings.Repeat("s", 32)), true); err != nil {
 		t.Fatal(err)

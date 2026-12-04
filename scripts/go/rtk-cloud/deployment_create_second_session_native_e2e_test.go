@@ -801,7 +801,7 @@ func runSecondSessionCandidateNativeJournal(t *testing.T, unified bool, currentC
 	thirdLeaf := *leafTemplate
 	thirdLeaf.SerialNumber = big.NewInt(102)
 	if joined != nil {
-		thirdLeaf.NotAfter = time.Now().UTC().Add(5 * time.Minute).Truncate(time.Second)
+		thirdLeaf.NotAfter = time.Now().UTC().Add(joined.initialTTL).Truncate(time.Second)
 	}
 	thirdDER, err := x509.CreateCertificate(rand.Reader, &thirdLeaf, issuer, &key.PublicKey, signer)
 	if err != nil {

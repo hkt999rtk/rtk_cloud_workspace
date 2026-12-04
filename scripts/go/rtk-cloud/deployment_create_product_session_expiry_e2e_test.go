@@ -78,6 +78,7 @@ func newProductExpiryE2EFixture(t *testing.T, runtimeCorrection ...bool) *produc
 	settings["ACCOUNT_MANAGER_SERVICE_REGISTRATION_ENABLED"] = "true"
 	settings["VIDEO_CLOUD_OTA_ENTITLEMENTS_REQUIRED"] = "true"
 	if billingRuntime {
+		appendFile(t, filepath.Join(selected.EnvironmentRoot, "environment.env"), "AUTH_TOKEN_BASE_URL=https://admin.dev.example.test\nSENDMAIL_HTTP_BASE_URL=https://mail.dev.example.test\n")
 		maintained, err := readStrictEnv(filepath.Join(mustWorkspaceRoot(t), "cloud_deploy/architectures/kubernetes/architecture.env"))
 		if err != nil {
 			t.Fatal("maintained support image configuration", err)

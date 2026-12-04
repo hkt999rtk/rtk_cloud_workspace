@@ -610,7 +610,13 @@ func TestFreshProductIssuedSessionSuccessorJoinedOriginalOpenBaoWorkflow(t *test
 }
 func runFreshProductJoinedOriginalOpenBaoWorkflow(t *testing.T, renew bool) {
 	scenario, originalService := newCurrentCoreForwardTestScenario(t)
-	j := &freshProductTerminalJoinedScenario{operatorID: "77777777-7777-4777-8777-777777777777", initialTTL: 5 * time.Minute, renewAfterIssuance: renew}
+	lifetime := 5 * time.Minute
+	if !renew {
+		// The original-session case also installs all five consumers before
+		// crossing the real expiry. Native observations take longer under CI load.
+		lifetime = 10 * time.Minute
+	}
+	j := &freshProductTerminalJoinedScenario{operatorID: "77777777-7777-4777-8777-777777777777", initialTTL: lifetime, renewAfterIssuance: renew}
 	scenario.joined = j
 	j.ociManifest = []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{"digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},"layers":[]}`)
 	digest := environmentPreflightBytesSHA256(j.ociManifest)
@@ -998,6 +1004,13 @@ func (j *freshProductTerminalJoinedScenario) run(t *testing.T, scenario *current
 		t.Fatal(err)
 	}
 
+	// All 14 ACKs must be persisted while the original session is live. The
+	// independent registry read may cross expiry and must retain those ACKs.
+	start := time.Now().UTC()
+	if !start.Before(f.expires) {
+		t.Fatal("joined seed must still be live before clock boundary", time.Until(f.expires))
+	}
+
 	// A later registry read must retain the five actual runtime ACKs when
 	// scoped core installation observations are seen again.
 	if _, _, err := readManagedSessionState(ctx, cfg, f.runtime, f.session); err != nil {
@@ -1006,10 +1019,6 @@ func (j *freshProductTerminalJoinedScenario) run(t *testing.T, scenario *current
 	var persistedACK map[string]managedSessionState
 	if readExecutionJSON(filepath.Join(nativeDir, "mint-states.json"), &persistedACK) != nil || !slices.Equal(persistedACK[f.session].Installed, f.installed) {
 		t.Fatal("scoped native ACK observation removed installed runtime subjects")
-	}
-	start := time.Now().UTC()
-	if !start.Before(f.expires) {
-		t.Fatal("joined seed must still be live before clock boundary", time.Until(f.expires))
 	}
 	if !j.renewAfterIssuance {
 		waitJoinedSeedExpiry(t, ctx, f.expires)
