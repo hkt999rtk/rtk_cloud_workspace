@@ -118,16 +118,16 @@ elif args[:2]==['get',os.environ['RTK_INVENTORY_PROCESS_NAMESPACED_KINDS']]:
  index=namespaces.index(namespace)
  update('namespaced',namespace)
  while not Path(os.environ['RTK_INVENTORY_PROCESS_RELEASE']).exists(): time.sleep(0.01)
- if mode in ['failure','invalid']:
-  time.sleep(0.01 if index==1 else 0.2 if index==0 else 0.3)
- else:
+ # All fault-mode responses fail, so scheduling cannot let a successful
+ # response refill a worker slot before the dispatcher observes the fault.
+ if mode not in ['failure','invalid']:
   time.sleep(0.12 if index==0 else 0.01)
  update('namespaced',namespace,True)
- if mode=='failure' and index in [0,1]:
+ if mode=='failure':
   print('private-inventory-marker')
   sys.stderr.write('private-inventory-marker')
   sys.exit(1)
- if mode=='invalid' and index==1:
+ if mode=='invalid':
   print('private-inventory-marker')
  else:
   print(json.dumps({'items':[obj('ConfigMap','first',namespace),obj('ConfigMap','second',namespace)]}))
