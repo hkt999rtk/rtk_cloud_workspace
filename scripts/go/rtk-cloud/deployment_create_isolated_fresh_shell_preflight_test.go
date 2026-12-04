@@ -1027,19 +1027,25 @@ func TestIsolatedSyntheticOCIUsesVerifiedContentDigests(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dockerPath, err := exec.LookPath("docker")
-	if err != nil {
-		t.Fatal("installed Docker client required for its actual plugin inventory", err)
-	}
-	dockerLiteral, _ := json.Marshal(dockerPath)
 	bin := t.TempDir()
-	fallback := "#!/usr/bin/python3\nimport os,sys\nif sys.argv[1:]==['info','--format','{{json .ClientInfo.Plugins}}']:os.execv(" + string(dockerLiteral) + ",['docker']+sys.argv[1:])\nsys.exit(93)\n"
-	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fallback), 0700); err != nil {
-		t.Fatal(err)
-	}
+	// The synthetic registry replaces Buildx requests and provides its plugin
+	// metadata too. The native initializer scenario still uses real Docker.
+	fallback := `#!/usr/bin/python3
+import json,sys
+if sys.argv[1:]!=['info','--format','{{json .ClientInfo.Plugins}}']:sys.exit(93)
+print(json.dumps([{'Name':'buildx','Path':'/isolated/plugins/docker-buildx'}]))
+`
 	reference, metadata := isolatedSyntheticOCIMetadata("example.test/isolated/frontend", "rtk.test/fixture", strings.Repeat("a", 40))
 	nativeReference := ""
+	var dockerPath string
 	if directory := os.Getenv("RTK_TEST_FOUNDATION_OCI_INPUT_DIR"); directory != "" {
+		var err error
+		dockerPath, err = exec.LookPath("docker")
+		if err != nil {
+			t.Fatal("installed Docker client required for its actual plugin inventory", err)
+		}
+		dockerLiteral, _ := json.Marshal(dockerPath)
+		fallback = "#!/usr/bin/python3\nimport os,sys\nif sys.argv[1:]==['info','--format','{{json .ClientInfo.Plugins}}']:os.execv(" + string(dockerLiteral) + ",['docker']+sys.argv[1:])\nsys.exit(93)\n"
 		root, err := workspaceRoot()
 		if err != nil {
 			t.Fatal(err)
@@ -1055,6 +1061,9 @@ func TestIsolatedSyntheticOCIUsesVerifiedContentDigests(t *testing.T) {
 		if err := validateIsolatedRuntimeOCIInputs(nil, map[string]string{"selected-native-initializer": nativeReference}, metadata); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(fallback), 0700); err != nil {
+		t.Fatal(err)
 	}
 	installIsolatedFixtureOCIMetadata(t, bin, store, metadata)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
