@@ -81,6 +81,21 @@ func verifyAcceptedStageAfterRecordedHistory(ctx context.Context, store secretSt
 			return source, err
 		}
 	}
+	if key == "kubernetes/managed-complete-issuer" {
+		if entry := createOpenBaoACKCompletionEntry(e.Journal, key); entry != nil && entry.State == "completed" && currentCoreForwardReceiptMatches(entry.Receipt) {
+			source, journal, err := currentCoreOriginal(store, e)
+			if err != nil {
+				return nil, err
+			}
+			if err := validateCurrentCoreForwardReceipt(store, e, "managed-complete-issuer", source, journal, entry.Receipt); err != nil {
+				return nil, err
+			}
+			var receipt currentCoreForwardReceipt
+			_ = decodeEnvironmentJSON(entry.Receipt, &receipt)
+			_, err = verifyAcceptedStageAfterRecordedHistory(ctx, store, e, b, receipt.ForwardStage)
+			return source, err
+		}
+	}
 	plan, journal, err := acceptedCreateStage(store, e, key)
 	if err != nil {
 		return nil, err

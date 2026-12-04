@@ -357,7 +357,9 @@ def generate(*, check=False):
         scratch = Path(directory)
         container = 'rtk-er-schema-' + digest(str(scratch))[:12]
         _run(['docker', 'run', '--detach', '--rm', '--name', container,
-              '--label', 'rtk.local-test=er-schema', '-e', 'POSTGRES_USER=postgres',
+              '--label', 'rtk.local-test=er-schema',
+              '--tmpfs', '/var/lib/postgresql/data:rw,size=2g',
+              '-e', 'POSTGRES_USER=postgres',
               '-e', 'POSTGRES_PASSWORD=local_test_only', '-e', 'POSTGRES_DB=postgres',
               '-p', '127.0.0.1::5432', 'postgres:16-alpine'])
         try:
