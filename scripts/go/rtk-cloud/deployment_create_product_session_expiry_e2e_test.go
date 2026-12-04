@@ -671,7 +671,7 @@ func newProductExpiryE2EFixture(t *testing.T, runtimeCorrection ...bool) *produc
 	if err = ensureCreateNormalTailPostgresAccessWithApply(t.Context(), f.cfg, f.h, &p, f.b.Read, applyAccess); err != nil {
 		t.Fatal("real early runtime policy child", err)
 	}
-	if _, err := compileCreateNormalTailProductTarget(withCreateNormalTailHandoff(t.Context(), f.h), f.cfg, f.h, &p, f.runtime.Backend, false); err != nil {
+	if compiled, err := compileCreateNormalTailProductTarget(withCreateNormalTailHandoff(t.Context(), f.h), f.cfg, f.h, &p, f.runtime.Backend, false); err != nil {
 		// This new case preserves an already admitted historical public profile.
 		// The current compiler must refuse that known defect before correction;
 		// its real steady compile after the owned repair must succeed.
@@ -681,6 +681,8 @@ func newProductExpiryE2EFixture(t *testing.T, runtimeCorrection ...bool) *produc
 		t.Log("historical admitted public defect correctly rejected by current compiler; immutable original target retained")
 	} else if postCleanup {
 		t.Fatal("historical public profile unexpectedly passed current compiler")
+	} else if compiled.Store != f.e.Store {
+		t.Fatal("compiled continuation lost the original execution store")
 	}
 	t.Log("milestone: actual initial common target compiler checked original dependencies and access policies")
 	c, err = prepareCreateNormalTailWorkloadForwardWithInventory(t.Context(), f.cfg, f.h, c, func(context.Context, string) ([]deploymentplan.Object, error) {

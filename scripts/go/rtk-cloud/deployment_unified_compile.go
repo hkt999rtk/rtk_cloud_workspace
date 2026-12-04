@@ -465,7 +465,17 @@ func compileRenderedEnvironmentDeploymentTarget(ctx context.Context, cfg deploym
 	var err error
 	definitions, runtimeDependencies, live := rendered.Definitions, rendered.RuntimeDependencies, rendered.Live
 	bindings, backend, store := rendered.Bindings, rendered.Backend, rendered.Store
-	store.selectedConfig = &cfg
+	if handoff, ok := createNormalTailHandoffFromContext(ctx); operation == "create" && ok {
+		original := handoff.Execution.Store
+		if store.ConfigRoot != original.ConfigRoot || store.Environment != original.Environment || store.Root != original.Root {
+			return nil, environmentCreateBlocker("deployment.create.target", "the rendered target uses a different environment store from the original execution")
+		}
+		// Recovery readers compare against the original execution's store.
+		// Individual snapshot reads bind cfg on their own local store copy.
+		store = original
+	} else {
+		store.selectedConfig = &cfg
+	}
 	release := rendered.Release
 	if operation == "upgrade" {
 		release, err = bindEnvironmentRetainedDevImages(store, release, live)

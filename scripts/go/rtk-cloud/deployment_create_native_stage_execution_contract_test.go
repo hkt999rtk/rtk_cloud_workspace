@@ -240,7 +240,7 @@ func TestCreateStageNativeWrapperAcceptsAndRevalidatesKnownOwner(t *testing.T) {
 				t.Cleanup(func() { current := f.read(t); current.Objects = before.Objects; f.save(t, current) })
 			}
 			err := f.apply(t)
-			cause := map[string]string{"configuration": "maintained intent or operator credentials changed", "operator": "original operator evidence differs from the admitted stage", "definitions": "stage changed its qualified original input", "native-uid": "accepted owner differs from its recorded current state", "native-body": "accepted owner differs from its recorded current state"}[mode]
+			cause := map[string]string{"configuration": "maintained intent or operator credentials changed", "operator": "environment OpenBao image change lacks a unique exact updater receipt", "definitions": "stage changed its qualified original input", "native-uid": "accepted owner differs from its recorded current state", "native-body": "accepted owner differs from its recorded current state"}[mode]
 			if err == nil || !strings.Contains(err.Error(), cause) {
 				t.Fatalf("%s did not refuse at the actual boundary: %v", mode, err)
 			}
