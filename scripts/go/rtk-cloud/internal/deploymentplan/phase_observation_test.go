@@ -126,8 +126,16 @@ func phaseObservationProfile(t *testing.T, environment string, createFuture bool
 func assertPhaseExecutionStopped(t *testing.T, f phaseObservationFixture, err error, failed string, completed, writes int) {
 	t.Helper()
 	var failure *Blocker
-	if !errors.As(err, &failure) || failure.Resource != failed || f.backend.leaseHeld || len(f.backend.written) != writes {
-		t.Fatal("phase drift lost its resource, persisted a dependent write, or retained execution ownership", err)
+	if !errors.As(err, &failure) || failure.Resource != failed {
+		t.Fatal("phase drift lost its resource", err)
+	}
+	assertPhaseJournalStopped(t, f, failed, completed, writes)
+}
+
+func assertPhaseJournalStopped(t *testing.T, f phaseObservationFixture, failed string, completed, writes int) {
+	t.Helper()
+	if f.backend.leaseHeld || len(f.backend.written) != writes {
+		t.Fatal("phase failure persisted a dependent write or retained execution ownership")
 	}
 	journal := readExecutionJournal(t, f.root, f.plan.SHA256())
 	if journal.Failed != failed || journal.Accepted || journal.InFlight != "" || len(journal.Completed) != completed {
@@ -299,10 +307,17 @@ func TestPhaseObservationFailureAndCancellationPreserveTheOriginalJournal(t *tes
 			}
 			qualified := func(context.Context, *Plan) error { return nil }
 			err := f.plan.Execute(ctx, f.backend, f.plan.SHA256(), f.root, qualified, qualified, qualified, phaseFence)
-			assertPhaseExecutionStopped(t, f, err, f.first, 0, 0)
-			var failure *Blocker
-			if !errors.As(err, &failure) || failure.ID != "deployment.inputs" || len(f.backend.reads) != 3 {
-				t.Fatal("phase failure changed journal semantics or continued dependency reads", err, f.backend.reads)
+			if mode == "callback-error" {
+				var failure *Blocker
+				if !errors.As(err, &failure) || failure.ID != "deployment.inputs" || failure.Resource != f.first {
+					t.Fatal("phase callback lost its typed diagnostic", err)
+				}
+			} else if !errors.Is(err, context.Canceled) {
+				t.Fatal("phase cancellation was not preserved", err)
+			}
+			assertPhaseJournalStopped(t, f, f.first, 0, 0)
+			if len(f.backend.reads) != 3 {
+				t.Fatal("phase failure continued dependency reads", err, f.backend.reads)
 			}
 		})
 	}

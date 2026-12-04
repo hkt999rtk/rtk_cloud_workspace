@@ -25,6 +25,18 @@ scripts/deploy-environment.sh remove --environment staging --confirm video-cloud
 go run ./scripts/go/rtk-cloud -- deployment acceptance --environment staging
 ```
 
+Run the isolated official-script lifecycle regression with native release fixtures:
+
+```sh
+./scripts/test-deployment-lifecycle.sh --fixtures "$TMPDIR/native-fixtures"
+```
+
+This local macOS check runs fresh preflight, create, a controlled interruption,
+complete preflight again, the original create continuation, and full health. It
+uses synthetic stores and isolated endpoints. Required inputs and completion
+rules are in [deployment lifecycle regression](../docs/deployment-operations.md#deployment-lifecycle-regression).
+Private logs survive failures. Dev rollout remains manual.
+
 Use the same rehearsal entry point for every environment:
 
 ```sh

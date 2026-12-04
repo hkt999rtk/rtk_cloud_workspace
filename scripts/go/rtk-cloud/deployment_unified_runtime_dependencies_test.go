@@ -98,9 +98,12 @@ func runtimeDependencyFixture(t *testing.T, environment string) (deploymentConfi
 		secrets[lkeSecretFileName(entry.ID)] = "isolated-original-" + entry.ID
 	}
 	secrets["payment-reference-encryption"] = base64.StdEncoding.EncodeToString(make([]byte, 32))
+	secrets["email-outbox-encryption"] = base64.StdEncoding.EncodeToString(make([]byte, 32))
+	env["AUTH_TOKEN_BASE_URL"] = "https://admin." + environment + ".example.test"
+	env["SENDMAIL_HTTP_BASE_URL"] = "https://sm.realtekconnect.com"
 	cfg := deploymentConfig{Environment: environment, Adapter: "lke", DNSAdapter: "godaddy", Values: env}
 	store := makeIsolatedTestSecretStore(t, environment)
-	snapshot := environmentDeploymentSnapshot{Secrets: secrets, Operator: map[string]string{"GHCR_PULL_USERNAME": "isolated-pull-user", "GHCR_PULL_TOKEN": "private-pull-canary"}}
+	snapshot := environmentDeploymentSnapshot{Secrets: secrets, Operator: map[string]string{"GHCR_PULL_USERNAME": "isolated-pull-user", "GHCR_PULL_TOKEN": "private-pull-canary", "SENDMAIL_HTTP_BEARER_TOKEN": "isolated-only-sendmail-token"}}
 	return cfg, store, release, snapshot
 }
 
@@ -283,5 +286,35 @@ func TestRuntimeDependencyClosureAggregatesAllUnproducedLifecycleReferences(t *t
 	sort.Strings(want)
 	if blocker.Resource != strings.Join(want, ",") {
 		t.Fatal("compiler stopped at first missing lifecycle dependency", blocker.Resource)
+	}
+}
+
+func TestRuntimeAccountSettingsFailBeforeCreateOrUpgradeWrites(t *testing.T) {
+	for _, environment := range []string{"dev", "staging", "prod"} {
+		for _, mode := range []string{"valid", "private-mail-origin", "missing-origin", "missing-mail", "invalid-email-key"} {
+			t.Run(environment+"/"+mode, func(t *testing.T) {
+				cfg, store, release, snapshot := runtimeDependencyFixture(t, environment)
+				switch mode {
+				case "private-mail-origin":
+					cfg.Values["SENDMAIL_HTTP_BASE_URL"] = "https://mail.private.example.test:9443"
+				case "missing-origin":
+					cfg.Values["AUTH_TOKEN_BASE_URL"] = ""
+					cfg.Values["FRONTEND_DOMAIN"] = ""
+				case "missing-mail":
+					snapshot.Operator["SENDMAIL_HTTP_BEARER_TOKEN"] = ""
+				case "invalid-email-key":
+					snapshot.Secrets["email-outbox-encryption"] = "invalid-private-canary"
+				}
+				before := createBootstrapStateSnapshot(t, store.Root)
+				_, err := renderRuntimeDependencyFixture(t, cfg, store, release, snapshot)
+				if (err == nil) != (mode == "valid" || mode == "private-mail-origin") {
+					t.Fatal("runtime settings were not checked before execution", err)
+				}
+				if err != nil && strings.Contains(err.Error(), "invalid-private-canary") {
+					t.Fatal("private value leaked")
+				}
+				assertRecoveryContractReadOnly(t, store, before)
+			})
+		}
 	}
 }

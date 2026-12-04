@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -11,9 +12,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
 // Synthetic external publication input. Image keys are exact repository names;
@@ -22,15 +27,18 @@ type isolatedPublicationInput struct {
 	Repository, Revision, Primary string
 	RunID                         int64
 	Attempt                       int
+	Manifest                      []byte
 	Images                        map[string]string
 }
 
 type isolatedPublicationDNSFixture struct {
-	ciDir    string
-	dns      *httptest.Server
-	mu       sync.Mutex
-	records  map[string][]map[string]any
-	requests []string
+	zone, acmePlan string
+	acmeHosts      map[string]bool
+	ciDir          string
+	dns            *httptest.Server
+	mu             sync.Mutex
+	records        map[string][]map[string]any
+	requests       []string
 }
 
 // installIsolatedPublicationDNS creates only localhost responses and temp
@@ -41,7 +49,7 @@ func installIsolatedPublicationDNS(t *testing.T, fakeBin, zone string, publicati
 	if !isolatedScriptTempPath(fakeBin) || zone != "example.test" || len(publications) == 0 {
 		t.Fatal("isolated CI/DNS selection required")
 	}
-	f := &isolatedPublicationDNSFixture{ciDir: t.TempDir(), records: map[string][]map[string]any{}}
+	f := &isolatedPublicationDNSFixture{zone: zone, ciDir: t.TempDir(), records: map[string][]map[string]any{}}
 	responses := map[string]string{}
 	images := map[string]map[string]string{}
 	write := func(key string, raw []byte) {
@@ -68,6 +76,9 @@ func installIsolatedPublicationDNS(t *testing.T, fakeBin, zone string, publicati
 			images[ref] = map[string]string{"digest": ref, "source": "https://github.com/" + p.Repository, "revision": p.Revision}
 		}
 		manifest := mustProviderRecoveryJSON(map[string]any{"schema": "rtk-service-image/v1", "repository": p.Repository, "source_commit": p.Revision, "run_id": fmt.Sprint(p.RunID), "run_attempt": fmt.Sprint(p.Attempt), "image": p.Primary, "digest": p.Images[p.Primary], "images": roles})
+		if len(p.Manifest) != 0 {
+			manifest = append([]byte(nil), p.Manifest...)
+		}
 		archive := publicationZIP(t, "image-manifest.json", manifest)
 		artifactID := p.RunID + 100000
 		run := map[string]any{"id": p.RunID, "head_sha": p.Revision, "head_branch": "main", "event": "push", "status": "completed", "conclusion": "success", "run_attempt": p.Attempt}
@@ -119,7 +130,7 @@ if len(a)==5 and a[:2]==['image','inspect'] and a[3]=='--format' and a[2] in m:
 # Never fake bootstrap capabilities, native crypto, or a real Kubernetes job.
 sys.exit(73)
 `
-	for name, body := range map[string]string{"gh": gh, "docker": docker} {
+	for name, body := range map[string]string{"gh": gh, "docker": docker, "dig": isolatedPublicTLSDigTransport} {
 		if err := os.WriteFile(filepath.Join(fakeBin, name), []byte(body), 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -129,6 +140,16 @@ sys.exit(73)
 		defer f.mu.Unlock()
 		if r.Header.Get("Authorization") != "sso-key isolated-dns-key:isolated-dns-secret" {
 			http.Error(w, "synthetic DNS credentials required", 403)
+			return
+		}
+		if r.URL.Path == "/isolated-dns-query" {
+			body, err := f.dnsAnswer(r)
+			if err != nil {
+				http.Error(w, "unsupported isolated DNS query", 400)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = io.WriteString(w, body)
 			return
 		}
 		prefix := "/v1/domains/" + zone + "/records/"
@@ -168,6 +189,139 @@ sys.exit(73)
 	t.Cleanup(f.dns.Close)
 	return f
 }
+
+// Bind the external ACME model to the exact qualified consumer contract before
+// the first order. Every DNS view and CA check observes the same provider rows.
+func (f *isolatedPublicationDNSFixture) bindPublicTLSACME(server *publicTLSACMEServer, plan *environmentPublicTLSPlan) error {
+	if server == nil || plan == nil || plan.Environment != "dev" || plan.RootDomain != f.zone || plan.DirectoryURL != server.server.URL+"/directory" || len(plan.Hosts) == 0 || !slices.IsSorted(plan.Hosts) {
+		return errors.New("exact qualified isolated ACME scope required")
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.acmePlan != "" {
+		if f.acmePlan != deploymentplan.Digest(plan) {
+			return errors.New("original isolated ACME scope changed")
+		}
+		return nil
+	}
+	for _, host := range plan.Hosts {
+		if validateManagedDNSHostname(host) != nil || host != f.zone && !strings.HasSuffix(host, "."+f.zone) {
+			return errors.New("isolated ACME host is outside selected zone")
+		}
+	}
+	f.acmePlan = deploymentplan.Digest(plan)
+	f.acmeHosts = map[string]bool{}
+	for _, host := range plan.Hosts {
+		f.acmeHosts[host] = true
+		key := "TXT/" + dnsRecordName(f.zone, "_acme-challenge."+host)
+		if f.records[key] == nil {
+			f.records[key] = []map[string]any{{"data": "unrelated-original-txt", "ttl": float64(600)}}
+		}
+	}
+	server.hosts = slices.Clone(plan.Hosts)
+	server.verifyDNS01 = func(expected map[string]string) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if len(expected) != len(f.acmeHosts) {
+			return errors.New("ACME challenge scope differs")
+		}
+		for host, value := range expected {
+			if !f.acmeHosts[host] || value == "" {
+				return errors.New("ACME challenge scope differs")
+			}
+			found := false
+			for _, record := range f.records["TXT/"+dnsRecordName(f.zone, "_acme-challenge."+host)] {
+				found = found || record["data"] == value
+			}
+			if !found {
+				return errors.New("actual DNS-01 record is not published")
+			}
+		}
+		return nil
+	}
+	return nil
+}
+
+// Called with f.mu held. This is an explicit external DNS transport model,
+// never a propagation/authorization success callback. The maintained dig parser,
+// resolver quorum, SOA cache horizon and barrier persistence all still execute.
+func (f *isolatedPublicationDNSFixture) dnsAnswer(r *http.Request) (string, error) {
+	q := r.URL.Query()
+	if r.Method != http.MethodGet || len(q) != 4 {
+		return "", errors.New("unsupported isolated DNS query")
+	}
+	for _, key := range []string{"name", "kind", "server", "authoritative"} {
+		if len(q[key]) != 1 {
+			return "", errors.New("ambiguous isolated DNS query")
+		}
+	}
+	name, kind, server := q.Get("name"), q.Get("kind"), q.Get("server")
+	authoritative := q.Get("authoritative") == "true"
+	if q.Get("authoritative") != "true" && q.Get("authoritative") != "false" {
+		return "", errors.New("invalid isolated DNS view")
+	}
+	recursive := slices.Contains(publicTLSDNSResolvers, server)
+	authority := server == "ns1."+f.zone || server == "ns2."+f.zone
+	if authoritative && !authority || !authoritative && !recursive {
+		return "", errors.New("unselected isolated DNS view")
+	}
+	flags := "qr ra"
+	if authoritative {
+		flags = "qr aa"
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n;; flags: %s; QUERY: 1\n", flags)
+	switch kind {
+	case "NS":
+		if name != f.zone || authoritative {
+			return "", errors.New("unselected isolated DNS zone")
+		}
+		fmt.Fprintf(&out, "%s. 1 IN NS ns1.%s.\n%s. 1 IN NS ns2.%s.\n", f.zone, f.zone, f.zone, f.zone)
+	case "SOA":
+		if name != f.zone || !authoritative {
+			return "", errors.New("unselected isolated SOA")
+		}
+		// One actual second is the explicit synthetic zone's negative cache TTL.
+		fmt.Fprintf(&out, "%s. 1 IN SOA ns1.%s. hostmaster.%s. 1 60 60 60 1\n", f.zone, f.zone, f.zone)
+	case "TXT":
+		host := strings.TrimPrefix(name, "_acme-challenge.")
+		if host == name || !f.acmeHosts[host] {
+			return "", errors.New("unselected isolated TXT owner")
+		}
+		for _, record := range f.records["TXT/"+dnsRecordName(f.zone, name)] {
+			value, ok := record["data"].(string)
+			if !ok {
+				return "", errors.New("invalid isolated provider TXT")
+			}
+			fmt.Fprintf(&out, "%s. %v IN TXT %s\n", name, record["ttl"], strconv.Quote(value))
+		}
+	default:
+		return "", errors.New("unsupported isolated DNS type")
+	}
+	f.requests = append(f.requests, fmt.Sprintf("DNS %s %t %s", kind, authoritative, server))
+	return out.String(), nil
+}
+
+const isolatedPublicTLSDigTransport = `#!/usr/bin/env python3
+import os,sys,urllib.parse,urllib.request
+args=sys.argv[1:]
+if args[:6]!=['+time=2','+tries=1','+noall','+answer','+authority','+comments']:sys.exit(71)
+args=args[6:]
+authoritative=bool(args and args[0]=='+norecurse')
+if authoritative:args=args[1:]
+if len(args)!=3 or args[1] not in ('NS','SOA','TXT') or not args[2].startswith('@'):sys.exit(71)
+root=os.environ.get('RTK_CLOUD_GODADDY_API_ROOT','')
+u=urllib.parse.urlparse(root)
+if u.scheme!='http' or u.hostname!='127.0.0.1' or u.port is None or u.path not in ('','/') or u.query or u.fragment or u.username:sys.exit(72)
+query=urllib.parse.urlencode({'name':args[0],'kind':args[1],'server':args[2][1:],'authoritative':'true' if authoritative else 'false'})
+request=urllib.request.Request(root.rstrip('/')+'/isolated-dns-query?'+query,headers={'Authorization':'sso-key isolated-dns-key:isolated-dns-secret'})
+try:
+ with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request,timeout=5) as response:
+  body=response.read(1048577)
+  if len(body)>1048576:sys.exit(73)
+  sys.stdout.buffer.write(body)
+except Exception:sys.exit(74)
+`
 
 func (f *isolatedPublicationDNSFixture) environment() map[string]string {
 	return map[string]string{"RTK_ISOLATED_CI_DIR": f.ciDir, "RTK_CLOUD_GODADDY_API_ROOT": f.dns.URL}

@@ -65,3 +65,22 @@ func TestNativeDryRunReportsSafeCategoryWithoutRawServerOutput(t *testing.T) {
 		t.Fatal("native server error not safely classified", err)
 	}
 }
+
+func TestCreateFailureDistinguishesTransportFromOverallDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		err        error
+	}{
+		{"transport", "authenticated initial ceremony transport failed; retain its original journal", &environmentCreatePKITransportFailure{cause: context.DeadlineExceeded}},
+		{"overall", "deployment execution timeout exceeded; original stage evidence and ownership are retained", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, diagnostics bytes.Buffer
+			report := unifiedDeploymentReport{Environment: "dev", Operation: "create", Decision: "NO-GO"}
+			_ = emitEnvironmentCreateFailure(&out, &diagnostics, unifiedDeploymentOptions{}, &report, tc.err)
+			if len(report.Gates) != 1 || report.Gates[0].Cause != tc.want {
+				t.Fatalf("deadline classified incorrectly: %#v", report.Gates)
+			}
+		})
+	}
+}

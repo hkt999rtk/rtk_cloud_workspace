@@ -28,6 +28,13 @@ Record provider-neutral MQTT request/limit memory and, when changed, the
 adapter-specific EMQX heap limit in the experiment request before using
 that run as evidence.
 
+For the managed MQTT broker, create and upgrade read `MQTT_REQUEST_CPU` and
+`MQTT_REQUEST_MEMORY` from the selected environment configuration. The optional
+`MQTT_LIMIT_MEMORY` sets the broker container memory limit; when it is absent,
+the rendered broker container does not specify a memory limit. Set these values
+in the environment configuration according to measured capacity and available
+node resources; running preflight or health checks does not change them.
+
 Load-generator VM count is formula-driven, not a fixed profile value. The
 current planning input is `load_generator_devices_per_vm=20000`, so the wrapper
 computes `ceil(target_devices / 20000)`. If a run proves that input unsafe, update

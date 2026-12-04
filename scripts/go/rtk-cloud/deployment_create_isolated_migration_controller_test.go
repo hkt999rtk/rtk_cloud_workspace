@@ -27,8 +27,9 @@ import (
 )
 
 type isolatedMigrationResult struct {
-	Code  int  `json:"code"`
-	Error bool `json:"error"`
+	Code   int    `json:"code"`
+	Error  bool   `json:"error"`
+	Output string `json:"output,omitempty"`
 }
 type isolatedMigrationPending struct {
 	done     chan struct{}
@@ -36,6 +37,15 @@ type isolatedMigrationPending struct {
 	result   isolatedMigrationResult
 }
 type isolatedMigrationController struct {
+	custodyJobs                                              *isolatedCustodyJobs
+	publicTransport                                          *isolatedPublicCertIssuerTransport
+	deployments                                              *isolatedDeploymentRuntime
+	workloads                                                *isolatedKubernetesWorkloadModel
+	account                                                  *isolatedAccountRuntime
+	pki                                                      map[string]*isolatedPKIRuntime
+	claims                                                   *isolatedClaimController
+	foundation                                               *isolatedOpenBaoFirstController
+	diagnostic                                               string
 	listener                                                 net.Listener
 	capability, objects, root, docker, network, owner, stack string
 	selected                                                 map[string]string
@@ -107,7 +117,7 @@ func installIsolatedMigrationController(t *testing.T, store secretStore, objects
 	}
 	shim := filepath.Join(root, "kubectl")
 	program := `#!/usr/bin/env python3
-import hmac,json,os,re,socket,sys
+import base64,hmac,json,os,re,socket,subprocess,sys,urllib.parse
 args=sys.argv[1:]
 if len(args)<4 or args[0]!='--kubeconfig' or not args[2].startswith('--request-timeout='): sys.exit(71)
 try:
@@ -115,6 +125,153 @@ try:
   if not hmac.compare_digest(a.read(),b.read()):sys.exit(72)
 except OSError:sys.exit(72)
 a=args[3:]
+if len(a)==5 and a[:2]==['delete','--raw'] and a[3:]==['-f','-']:a=['delete','--raw='+a[2],'-f','-']
+# Normalize equivalent kubectl exec namespace orderings before dispatch. Unknown
+# or conflicting scopes remain rejected; command bytes after -- stay unchanged.
+if a and a[0]=='exec' and '--' in a:
+ end=a.index('--');head=a[1:end];scope=[];rest=[];i=0
+ while i<len(head):
+  if head[i] in ('-n','--namespace'):
+   if i+1>=len(head):sys.exit(74)
+   scope.append(head[i+1]);i+=2
+  elif head[i].startswith('--namespace='):
+   scope.append(head[i].split('=',1)[1]);i+=1
+  else:rest.append(head[i]);i+=1
+ if len(scope)!=1 or not re.fullmatch(r'[a-z0-9][a-z0-9.-]*',scope[0]):sys.exit(74)
+ a=['--namespace',scope[0],'exec']+rest+a[end:]
+if len(a)>2 and a[0]=='-n':a=['--namespace']+a[1:]
+args=args[:3]+a
+ns=os.environ['RTK_TEST_JOB_PLATFORM_NAMESPACE']
+def bridge(request):
+ request['capability']=os.environ['RTK_TEST_JOB_CAPABILITY']
+ host,port=os.environ['RTK_TEST_JOB_BRIDGE'].split(':')
+ with socket.create_connection((host,int(port)),timeout=10) as sock:
+  sock.settimeout(360);sock.sendall((json.dumps(request)+'\n').encode());data=b''
+  while b'\n' not in data and len(data)<8388608:
+   chunk=sock.recv(65536)
+   if not chunk:break
+   data+=chunk
+ result=json.loads(data)
+ if result.get('error'):raise ValueError('native boundary rejected')
+ return result
+# Validate fresh native processes before returning their stored Kubernetes
+# observations. This never starts actors or rewrites an identity/status.
+read=a
+scope=''
+if len(read)>2 and read[0]=='--namespace':scope,read=read[1],read[2:]
+if len(read)>1 and read[0]=='get':
+ if '--namespace' in read:
+  position=read.index('--namespace')
+  if position+1>=len(read) or scope and scope!=read[position+1]:sys.exit(74)
+  scope=read[position+1]
+ kinds={'pod':'Pod','pods':'Pod','deployment':'Deployment','deployments':'Deployment','statefulset':'StatefulSet','statefulsets':'StatefulSet','replicaset':'ReplicaSet','replicasets':'ReplicaSet'}
+ selected=[]
+ for resource in read[1].split(','):
+  parts=resource.split('/',1);kind=kinds.get(parts[0].lower());name=parts[1] if len(parts)==2 else ''
+  if len(read)>2 and not name and not read[2].startswith('-'):name=read[2]
+  if kind is not None:selected.append((kind,name))
+ # A filtered list observes only the actors returned by the original API.
+ # Probing every workload in its namespace makes an unrelated rollout block
+ # a completed custody Job and can exhaust the caller's short read deadline.
+ filtered=any(flag in ('--selector','-l') or flag.startswith(('--selector=','-l=')) for flag in read)
+ if selected and filtered and all(not name for _,name in selected):
+  try:
+   actual=subprocess.run([os.environ['RTK_TEST_JOB_FALLBACK']]+args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90)
+   if actual.returncode:
+    sys.stdout.buffer.write(actual.stdout);sys.stderr.buffer.write(actual.stderr);sys.exit(actual.returncode)
+   payload=json.loads(actual.stdout)
+   if not isinstance(payload,dict) or not isinstance(payload.get('items'),list):sys.exit(74)
+   expected={kind for kind,_ in selected}
+   for item in payload['items']:
+    if not isinstance(item,dict) or item.get('kind') not in expected or not isinstance(item.get('metadata'),dict):sys.exit(74)
+    meta=item['metadata'];namespace=meta.get('namespace','');name=meta.get('name','')
+    if not all(isinstance(value,str) and re.fullmatch(r'[a-z0-9][a-z0-9.-]*',value) for value in (namespace,name)) or scope and namespace!=scope:sys.exit(74)
+    if bridge({'action':'native-inventory-verify','kind':item['kind'],'namespace':namespace,'name':name}).get('code')!=0:sys.exit(75)
+   sys.stdout.buffer.write(actual.stdout);sys.stderr.buffer.write(actual.stderr);sys.exit(0)
+  except Exception:sys.exit(76)
+ # The maintained complete inventory requests all four kinds together. Verify
+ # each actual generation once rather than once per API representation.
+ if set(selected)=={('Pod',''),('Deployment',''),('StatefulSet',''),('ReplicaSet','')}:selected=[('','')]
+ for kind,name in selected:
+  try:
+   if bridge({'action':'native-inventory-verify','kind':kind,'namespace':scope,'name':name}).get('code')!=0:sys.exit(75)
+  except Exception:sys.exit(76)
+# A real original conditional API delete separates the two native generations.
+# Read-only dry-runs go through the API without either lifecycle hook.
+retirement=None
+if len(a)==4 and a[0]=='delete' and a[1].startswith('--raw=') and a[2:]==['-f','-']:
+ url=urllib.parse.urlparse(a[1][6:]);parts=url.path.split('/')
+ if url.path=='/api/v1/namespaces/'+ns.removesuffix('-platform')+'-secrets/pods/openbao-0':
+  retirement=('openbao',ns.removesuffix('-platform')+'-secrets','openbao-0')
+ elif len(parts)==8 and parts[1:5]==['apis','apps','v1','namespaces'] and parts[6]=='deployments':
+  namespace,name=urllib.parse.unquote(parts[5]),urllib.parse.unquote(parts[7])
+  if namespace.startswith(ns.removesuffix('-platform')+'-') and all(re.fullmatch(r'[a-z0-9][a-z0-9.-]*',v) for v in (namespace,name)):
+   retirement=('deployment',namespace,name)
+ elif len(parts)==8 and parts[1:5]==['apis','batch','v1','namespaces'] and parts[6]=='jobs' and re.fullmatch(r'pki-custody-inspect-[0-9a-f]{32}',parts[7]):
+  namespace,name=urllib.parse.unquote(parts[5]),urllib.parse.unquote(parts[7])
+  if namespace.startswith(ns.removesuffix('-platform')+'-') and re.fullmatch(r'[a-z0-9][a-z0-9.-]*',namespace):retirement=('custody',namespace,name)
+if retirement is not None:
+ try:
+  body=sys.stdin.buffer.read(4194305)
+  if len(body)>4194304:sys.exit(74)
+  options=json.loads(body)
+  dry=bool(options.get('dryRun')) or bool(urllib.parse.parse_qs(url.query).get('dryRun'))
+  prefix,namespace,name=retirement
+  request={'action':prefix+'-delete-prepare','namespace':namespace,'name':name,'input':base64.b64encode(body).decode()}
+  if not dry and bridge(request).get('code')!=0:sys.exit(75)
+  actual=subprocess.run([os.environ['RTK_TEST_JOB_FALLBACK']]+args,input=body,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90)
+  sys.stdout.buffer.write(actual.stdout);sys.stderr.buffer.write(actual.stderr)
+  if actual.returncode:sys.exit(actual.returncode)
+  request['action']=prefix+'-delete-after'
+  if not dry and bridge(request).get('code')!=0:sys.exit(75)
+  sys.exit(0)
+ except Exception:sys.exit(76)
+# Runtime custody Jobs use the actual external API before native launch.
+if a==['create','-f','-','-o','json']:
+ try:
+  body=sys.stdin.buffer.read(4194305)
+  if len(body)>4194304:sys.exit(74)
+  object=json.loads(body);meta=object.get('metadata',{})
+  actual=subprocess.run([os.environ['RTK_TEST_JOB_FALLBACK']]+args,input=body,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=90)
+  if actual.returncode:
+   sys.stdout.buffer.write(actual.stdout);sys.stderr.buffer.write(actual.stderr);sys.exit(actual.returncode)
+  if object.get('kind')=='Job' and re.fullmatch(r'pki-custody-inspect-[0-9a-f]{32}',meta.get('name','')):
+   result=bridge({'action':'custody-admit','namespace':meta.get('namespace',''),'name':meta['name']})
+   if result.get('code')!=0:sys.exit(75)
+  sys.stdout.buffer.write(actual.stdout);sys.stderr.buffer.write(actual.stderr);sys.exit(0)
+ except Exception:sys.exit(76)
+request=None
+if len(a)==6 and a[0]=='--namespace' and a[2:4]==['wait','--for=condition=Ready'] and a[4].startswith('pod/pki-custody-inspect-') and a[5].startswith('--timeout='):
+ request={'action':'custody-ready','namespace':a[1],'name':a[4].split('/',1)[1]}
+if len(a)==7 and a[0]=='--namespace' and a[2]=='logs' and a[3].startswith('Pod/pki-custody-inspect-') and a[4:]==['--container','inspect','--limit-bytes=65536']:
+ request={'action':'custody-logs','namespace':a[1],'name':a[3].split('/',1)[1],'container':'inspect'}
+if len(a)==6 and a[0] in ('--namespace','-n') and a[2:4]==['rollout','status'] and '/' in a[4] and a[5].startswith('--timeout='):
+ kind,name=a[4].split('/',1)
+ if (a[1],kind,name) not in ((ns,'Deployment','redis'),(ns,'StatefulSet','postgresql'),(ns.removesuffix('-platform')+'-secrets','StatefulSet','openbao')):
+  request={'action':'workload-rollout','kind':kind,'namespace':a[1],'name':name}
+if len(a)==6 and a[0]=='--namespace' and a[2:4]==['wait','--for=jsonpath={.status.phase}=Bound'] and a[4].startswith('PersistentVolumeClaim/') and a[4]!='PersistentVolumeClaim/redis-data':
+ request={'action':'pvc-bound','namespace':a[1],'name':a[4].split('/',1)[1]}
+if len(a)>=7 and a[0] in ('-n','--namespace') and a[2]=='exec' and '--' in a:
+ import base64
+ end=a.index('--');head=a[3:end];target=None;cname='';i=0
+ while i<len(head):
+  item=head[i]
+  if item in ('--container','-c'):
+   if cname or i+1>=len(head):sys.exit(74)
+   cname=head[i+1];i+=2
+  elif item in ('-i','--stdin','-t','--tty'):i+=1
+  elif item.startswith('-') or target is not None:sys.exit(74)
+  else:target=item;i+=1
+ if target is not None:
+  request={'action':'native-exec','namespace':a[1],'name':target,'container':cname,'args':a[end+1:],'input':base64.b64encode(sys.stdin.buffer.read(4194305)).decode()}
+if request is not None:
+ try:
+  result=bridge(request)
+  if result.get('output'):
+   import base64
+   sys.stdout.buffer.write(base64.b64decode(result['output'],validate=True))
+  sys.exit(result['code'])
+ except Exception:sys.exit(76)
 if len(a)==6 and a[0]=='--namespace' and a[2]=='wait' and a[3]=='--for=condition=complete' and a[4].startswith('Job/') and a[5].startswith('--timeout='):
  try:
   match=re.fullmatch(r'--timeout=([1-9][0-9]*)s',a[5])
@@ -138,8 +295,9 @@ if len(a)==6 and a[0]=='--namespace' and a[2]=='wait' and a[3]=='--for=condition
 if 'wait' in a or ('rollout' in a and 'status' in a):
  ns=os.environ['RTK_TEST_JOB_PLATFORM_NAMESPACE']
  pvc=len(a)==6 and a[:5]==['--namespace',ns,'wait','--for=jsonpath={.status.phase}=Bound','PersistentVolumeClaim/redis-data'] and a[5].startswith('--timeout=')
- rollout=len(a)==6 and a[:4]==['--namespace',ns,'rollout','status'] and a[4] in ('Deployment/redis','StatefulSet/postgresql') and a[5].startswith('--timeout=')
- if not pvc and not rollout:sys.exit(75)
+ rollout=len(a)==6 and a[0]=='--namespace' and a[2:4]==['rollout','status'] and ((a[1]==ns and a[4] in ('Deployment/redis','StatefulSet/postgresql')) or (a[1]==ns.removesuffix('-platform')+'-secrets' and a[4]=='StatefulSet/openbao')) and a[5].startswith('--timeout=')
+ deleting=len(a)==6 and a[0]=='--namespace' and a[2:4]==['wait','--for=delete'] and a[4].split('/',1)[0] in ('Job','Deployment') and a[5].startswith('--timeout=')
+ if not pvc and not rollout and not deleting:sys.exit(75)
 os.execv(os.environ['RTK_TEST_JOB_FALLBACK'],[os.environ['RTK_TEST_JOB_FALLBACK']]+args)
 `
 	if err := os.WriteFile(shim, []byte(program), 0700); err != nil {
@@ -166,35 +324,189 @@ func (c *isolatedMigrationController) serve() {
 }
 func (c *isolatedMigrationController) handle(conn net.Conn) {
 	defer conn.Close()
+	started := time.Now()
 	c.traceMu.Lock()
 	c.requests++
 	c.traceMu.Unlock()
 	_ = conn.SetDeadline(time.Now().Add(6 * time.Minute))
 	var req struct {
-		Capability string `json:"capability"`
-		Namespace  string `json:"namespace"`
-		Name       string `json:"name"`
+		Capability string   `json:"capability"`
+		Namespace  string   `json:"namespace"`
+		Name       string   `json:"name"`
+		Kind       string   `json:"kind"`
+		Container  string   `json:"container"`
+		Action     string   `json:"action"`
+		Args       []string `json:"args"`
+		Input      string   `json:"input"`
 	}
-	dec := json.NewDecoder(io.LimitReader(bufio.NewReader(conn), 4096))
+	dec := json.NewDecoder(io.LimitReader(bufio.NewReader(conn), 8<<20))
 	dec.DisallowUnknownFields()
 	result := isolatedMigrationResult{Code: -1, Error: true}
 	if dec.Decode(&req) == nil && req.Capability == c.capability {
 		c.traceMu.Lock()
 		c.authenticated++
 		c.traceMu.Unlock()
-		result = c.wait(req.Namespace, req.Name)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		if req.Action == "native-inventory-verify" {
+			// A timed-out kubectl closes its bridge socket. Stop this read too,
+			// so it cannot retain generation waits or probes in later checks.
+			// Mutations retain their independent original-owner execution.
+			go func() { _, _ = io.Copy(io.Discard, conn); cancel() }()
+		}
+		switch req.Action {
+		case "":
+			result = c.wait(req.Namespace, req.Name)
+		case "native-inventory-verify":
+			var err error
+			if c.deployments != nil {
+				err = c.deployments.VerifyInventory(ctx, req.Kind, req.Namespace, req.Name)
+			}
+			if err == nil {
+				result = isolatedMigrationResult{Code: 0}
+			} else {
+				c.traceMu.Lock()
+				changed := c.diagnostic != err.Error()
+				c.diagnostic = err.Error()
+				c.traceMu.Unlock()
+				// Emit changes while the test runs; a later successful request
+				// must not erase the evidence for the earlier failed read.
+				if changed && c.deployments != nil && c.deployments.t != nil {
+					c.deployments.t.Logf("isolated native inventory diagnostic: %s", err)
+				}
+				c.noteNativeBoundaryFailure(req.Action, req.Kind, req.Namespace, req.Name, started, err)
+			}
+		case "workload-rollout":
+			if err := c.observeWorkload(ctx, req.Kind, req.Namespace, req.Name); err == nil {
+				result = isolatedMigrationResult{Code: 0}
+			} else {
+				c.noteNativeBoundaryFailure(req.Action, req.Kind, req.Namespace, req.Name, started, err)
+			}
+		case "custody-admit", "custody-ready", "custody-logs", "custody-delete-prepare", "custody-delete-after":
+			if c.custodyJobs != nil {
+				var err error
+				var out []byte
+				switch req.Action {
+				case "custody-admit":
+					err = c.custodyJobs.Admit(ctx, req.Namespace, req.Name)
+				case "custody-ready":
+					err = c.custodyJobs.Ready(ctx, req.Namespace, req.Name)
+				case "custody-logs":
+					out, err = c.custodyJobs.Logs(ctx, req.Namespace, req.Name, req.Container)
+				default:
+					var body []byte
+					body, err = base64.StdEncoding.DecodeString(req.Input)
+					if err == nil && len(body) <= 4<<20 {
+						if req.Action == "custody-delete-prepare" {
+							err = c.custodyJobs.PrepareDelete(ctx, req.Namespace, req.Name, body)
+						} else {
+							err = c.custodyJobs.AfterDelete(ctx, req.Namespace, req.Name, body)
+						}
+					} else if err == nil {
+						err = errors.New("custody request exceeds bound")
+					}
+				}
+				if err == nil {
+					result = isolatedMigrationResult{Code: 0, Output: base64.StdEncoding.EncodeToString(out)}
+				} else {
+					c.traceMu.Lock()
+					c.diagnostic = err.Error()
+					c.traceMu.Unlock()
+					if c.deployments != nil && c.deployments.t != nil {
+						c.deployments.t.Logf("isolated custody %s rejected: %s", req.Action, err)
+					}
+				}
+			}
+		case "deployment-delete-prepare", "deployment-delete-after":
+			if c.deployments != nil {
+				input, err := base64.StdEncoding.DecodeString(req.Input)
+				if err == nil && len(input) <= 4<<20 {
+					if req.Action == "deployment-delete-prepare" {
+						err = c.deployments.prepareDeploymentRetirement(ctx, req.Namespace, req.Name, input)
+					} else {
+						err = c.deployments.afterDeploymentRetirement(ctx, req.Namespace, req.Name, input)
+					}
+					if err == nil {
+						result = isolatedMigrationResult{Code: 0}
+					} else {
+						c.traceMu.Lock()
+						c.diagnostic = err.Error()
+						c.traceMu.Unlock()
+					}
+				}
+			}
+		case "openbao-delete-prepare", "openbao-delete-after":
+			if c.foundation != nil && c.foundation.onDelete != nil && req.Namespace == c.foundation.namespace {
+				input, err := base64.StdEncoding.DecodeString(req.Input)
+				if err == nil && len(input) <= 4<<20 {
+					if req.Action == "openbao-delete-prepare" {
+						err = c.foundation.onDelete.PrepareDelete(ctx, input)
+					} else {
+						err = c.foundation.onDelete.AfterDelete(ctx, input)
+					}
+					if err == nil {
+						result = isolatedMigrationResult{Code: 0}
+					} else {
+						c.traceMu.Lock()
+						c.diagnostic = err.Error()
+						c.traceMu.Unlock()
+					}
+				}
+			}
+		case "native-exec":
+			output, code, err := c.nativeExec(ctx, req.Namespace, req.Name, req.Container, req.Args, req.Input)
+			if err == nil {
+				result = isolatedMigrationResult{Code: code, Output: base64.StdEncoding.EncodeToString(output)}
+			} else {
+				c.traceMu.Lock()
+				c.diagnostic = err.Error()
+				c.traceMu.Unlock()
+			}
+		case "pvc-bound":
+			if err := c.waitClaim(ctx, req.Namespace, req.Name); err == nil {
+				result = isolatedMigrationResult{Code: 0}
+			}
+
+		}
 	}
 	_ = json.NewEncoder(conn).Encode(result)
 }
 
-func (c *isolatedMigrationController) wait(namespace, name string) isolatedMigrationResult {
+func (c *isolatedMigrationController) wait(namespace, name string) (result isolatedMigrationResult) {
+	boundary := "scope"
+	defer func() {
+		if result.Error && boundary != "" {
+			c.traceMu.Lock()
+			c.diagnostic = boundary
+			c.traceMu.Unlock()
+		}
+	}()
+
 	bad := isolatedMigrationResult{Code: -1, Error: true}
 	image, allowed := c.selected[name]
 	expectedNS := c.stack + "-video-cloud"
 	if name == "account-manager-migrate" {
 		expectedNS = c.stack + "-account-manager"
 	}
-	if !allowed || namespace != expectedNS {
+	if !allowed {
+		// Delegated native waits retain their concrete execution error. The
+		// outer foundation scope is not the cause of a native Job failure.
+		boundary = ""
+		if c.custodyJobs != nil && strings.HasPrefix(name, "pki-custody-inspect-") {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+			defer cancel()
+			if err := c.custodyJobs.Wait(ctx, namespace, name); err == nil {
+				return isolatedMigrationResult{Code: 0}
+			} else {
+				c.traceMu.Lock()
+				c.diagnostic = err.Error()
+				c.traceMu.Unlock()
+				return bad
+			}
+		}
+		return c.waitNativeJob(namespace, name)
+	}
+	if namespace != expectedNS {
 		return bad
 	}
 	c.traceMu.Lock()
@@ -204,6 +516,7 @@ func (c *isolatedMigrationController) wait(namespace, name string) isolatedMigra
 	if !component.MatchString(name) || !component.MatchString(namespace) {
 		return bad
 	}
+	boundary = "job-object"
 	path := filepath.Join(c.objects, "Job_"+namespace+"_"+name+".json")
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -218,11 +531,13 @@ func (c *isolatedMigrationController) wait(namespace, name string) isolatedMigra
 	if job["kind"] != "Job" || meta["name"] != name || meta["namespace"] != namespace || !component.MatchString(uid) {
 		return bad
 	}
+	boundary = "job-template"
 	pod := deploymentplan.Map(deploymentplan.Map(deploymentplan.Map(job["spec"])["template"])["spec"])
 	cs := certIssuerObjectList(pod["containers"])
 	if len(cs) != 1 || deploymentplan.Map(cs[0])["image"] != image {
 		return bad
 	}
+	boundary = "original-intent"
 	key := namespace + "/" + name + "/" + uid
 	body := deploymentplan.Clone(job)
 	delete(body, "status")
@@ -247,6 +562,7 @@ func (c *isolatedMigrationController) wait(namespace, name string) isolatedMigra
 	c.runs[key] = pending
 	c.mu.Unlock()
 	defer close(pending.done)
+	boundary = "referenced-secret"
 	secrets := map[string]map[string]string{}
 	for _, x := range certIssuerObjectList(deploymentplan.Map(cs[0])["envFrom"]) {
 		name := deploymentplan.String(deploymentplan.Map(deploymentplan.Map(x)["secretRef"])["name"])
@@ -271,14 +587,20 @@ func (c *isolatedMigrationController) wait(namespace, name string) isolatedMigra
 	c.traceMu.Lock()
 	c.executed++
 	c.traceMu.Unlock()
+	boundary = "native-execution"
 	var observed isolatedMigrationRuntime
 	code, err := runIsolatedMigrationJob(ctx, c.docker, c.root, c.network, c.owner, job, map[string]bool{image: true}, secrets, filepath.Join(c.root, "job-"+uid+".log"), func(runtime isolatedMigrationRuntime) error {
 		observed = runtime
 		return nil
 	})
 	if err != nil {
+		c.traceMu.Lock()
+		c.diagnostic = err.Error()
+		boundary = err.Error()
+		c.traceMu.Unlock()
 		return bad
 	}
+	boundary = "native-observation"
 	if observed.ExitCode != code {
 		return bad
 	}
@@ -379,7 +701,33 @@ func (c *isolatedMigrationController) recordActualJobStatus(path string, origina
 	// Kubernetes ownership is explicitly synthetic. Runtime IDs, image ID and
 	// exit code come only from the inspected, owner-checked real container.
 	name := deploymentplan.String(meta["name"]) + "-runtime"
-	pod := deploymentplan.Object{"apiVersion": "v1", "kind": "Pod", "metadata": deploymentplan.Object{"name": name, "namespace": meta["namespace"], "uid": "isolated-" + id[:32], "labels": deploymentplan.Object{"rtk.realtek.com/stack": c.stack}, "ownerReferences": []any{deploymentplan.Object{"apiVersion": current["apiVersion"], "kind": "Job", "name": meta["name"], "uid": meta["uid"], "controller": true}}}, "spec": deploymentplan.Clone(spec), "status": deploymentplan.Object{"phase": phase, "containerStatuses": []any{deploymentplan.Object{"name": deploymentplan.Map(containers[0])["name"], "containerID": runtime.ContainerID, "imageID": runtime.ImageID, "ready": false, "state": deploymentplan.Object{"terminated": deploymentplan.Object{"exitCode": code}}}}}}
+	podUID := "isolated-" + id[:32]
+	if runtime.PodUID != "" {
+		if !environmentBootstrapOwnerUUID.MatchString(runtime.PodUID) {
+			return errors.New("actual native Job Pod UID unavailable")
+		}
+		podUID = runtime.PodUID
+	}
+	pod := deploymentplan.Object{"apiVersion": "v1", "kind": "Pod", "metadata": deploymentplan.Object{"name": name, "namespace": meta["namespace"], "uid": podUID, "labels": deploymentplan.Object{"rtk.realtek.com/stack": c.stack}, "ownerReferences": []any{deploymentplan.Object{"apiVersion": current["apiVersion"], "kind": "Job", "name": meta["name"], "uid": meta["uid"], "controller": true}}}, "spec": deploymentplan.Clone(spec), "status": deploymentplan.Object{"phase": phase, "containerStatuses": []any{deploymentplan.Object{"name": deploymentplan.Map(containers[0])["name"], "containerID": runtime.ContainerID, "imageID": runtime.ImageID, "ready": false, "state": deploymentplan.Object{"terminated": deploymentplan.Object{"exitCode": code}}}}}}
+	if len(runtime.InitContainers) > 0 {
+		var statuses []any
+		declared := certIssuerObjectList(spec["initContainers"])
+		if len(declared) != len(runtime.InitContainers) {
+			return errors.New("actual init container inventory differs")
+		}
+		for _, raw := range declared {
+			name := deploymentplan.String(deploymentplan.Map(raw)["name"])
+			actual, ok := runtime.InitContainers[name]
+			id := strings.TrimPrefix(actual.ContainerID, "docker://")
+			if !ok || actual.ExitCode != 0 || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(id) || !deploymentImageDigestPattern.MatchString(actual.ImageID) {
+				return errors.New("actual init container outcome unavailable")
+			}
+			statuses = append(statuses, deploymentplan.Object{"name": name, "containerID": actual.ContainerID, "imageID": actual.ImageID, "ready": false, "state": deploymentplan.Object{"terminated": deploymentplan.Object{"exitCode": 0}}})
+		}
+		deploymentplan.Map(pod["status"])["initContainerStatuses"] = statuses
+	} else if len(certIssuerObjectList(spec["initContainers"])) > 0 {
+		return errors.New("native init observation missing")
+	}
 	podBytes, err := json.Marshal(pod)
 	if err != nil {
 		return err

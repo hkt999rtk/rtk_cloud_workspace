@@ -51,6 +51,10 @@ type unifiedDeploymentDependencies struct {
 func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 	return unifiedDeploymentDependencies{
 		ContinueCreate: func(ctx context.Context, cfg deploymentConfig, o unifiedDeploymentOptions, report *unifiedDeploymentReport, out, diagnostics io.Writer) (bool, error) {
+			if handled, err := tryUnifiedOpenBaoFirstCreate(ctx, cfg, o, report, out, diagnostics); handled {
+				return true, err
+			}
+
 			if handled, err := tryUnifiedIssuerEnrollment(ctx, cfg, o, report, out, diagnostics); handled {
 				return true, err
 			}
@@ -200,6 +204,7 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 						return deploymentplan.GateEvidence{}, err
 					}
 					store := c.Store
+					store.selectedConfig = &c.Configuration
 					store.checkRuntime = c.newCheckRuntime(ctx)
 					nextStep("deployment.pki.consumer-policy")
 					if err := checkEnvironmentCRLConsumerPolicy(p); err != nil {
@@ -242,6 +247,7 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 						return deploymentplan.GateEvidence{}, err
 					}
 					store := c.Store
+					store.selectedConfig = &c.Configuration
 					store.checkRuntime = c.newCheckRuntime(ctx)
 					if err := verifyEnvironmentReleaseSchemasForPlan(ctx, c.Configuration, store, c.Release, p, c.Backend.Read); err != nil {
 						return deploymentplan.GateEvidence{}, environmentSchemaQualificationError(err)
@@ -275,6 +281,7 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 						return deploymentplan.GateEvidence{}, err
 					}
 					store := c.Store
+					store.selectedConfig = &c.Configuration
 					store.checkRuntime = c.newCheckRuntime(ctx)
 					if err := verifyDeploymentPublicCertIssuer(ctx, c.Configuration, store); err != nil {
 						return deploymentplan.GateEvidence{}, &deploymentplan.Blocker{ID: "deployment.network", Cause: "required public CertIssuer route or authenticated mTLS path is unavailable", Next: "repair the selected environment's owned DNS/ingress/Service and required mTLS path; verify with check-deployment-health.sh, then repeat preflight"}
@@ -348,6 +355,14 @@ func environmentPaymentSimulatorTarget(resource deploymentplan.Resource) (*deplo
 func acceptEnvironmentRollout(ctx context.Context, c *compiledEnvironmentDeployment, checks deploymentCheckDependencies, out io.Writer) error {
 	if c == nil || c.Plan == nil || c.Configuration.Environment != c.Plan.Environment {
 		return &deploymentplan.Blocker{ID: "deployment.post-deploy", Cause: "selected rollout environment is unavailable", Next: "restore the exact checked plan and environment before retrying deployment"}
+	}
+	if c.Store.Root != "" {
+		checks.checkRuntime = func(ctx context.Context, cfg deploymentConfig, store secretStore) (*deploymentCheckRuntime, error) {
+			if cfg.Environment != c.Configuration.Environment || cfg.Workspace != c.Configuration.Workspace || cfg.EnvironmentRoot != c.Configuration.EnvironmentRoot || store.Root != c.Store.Root || store.Environment != c.Store.Environment {
+				return nil, errors.New("selected rollout health environment differs")
+			}
+			return c.newCheckRuntime(ctx), nil
+		}
 	}
 	args := []string{"--environment", c.Plan.Environment, "--workspace", c.Configuration.Workspace, "--phase", deploymentCheckPostDeploy, "--read-only"}
 	if c.Configuration.EnvironmentRoot != "" {

@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
@@ -55,5 +57,25 @@ func TestCustodyTransportBarrierVerifiesMountedSnapshotAndOriginalPod(t *testing
 				t.Fatal("private backend failure leaked")
 			}
 		})
+	}
+}
+
+func TestCustodyProjectionWaitDistinguishesInnerDeadlineAndParentCancellation(t *testing.T) {
+	parent := context.Background()
+	expired, cancel := context.WithDeadline(parent, time.Now().Add(-time.Second))
+	defer cancel()
+	err := environmentCustodyProjectionWaitError(parent, expired, context.DeadlineExceeded)
+	var blocker *deploymentplan.Blocker
+	if !errors.As(err, &blocker) || !strings.Contains(blocker.Cause, "transport snapshot") {
+		t.Fatalf("inner projection deadline lost its specific blocker: %v", err)
+	}
+	cancelled, stop := context.WithCancel(parent)
+	stop()
+	if err := environmentCustodyProjectionWaitError(cancelled, cancelled, context.Canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("parent cancellation lost: %v", err)
+	}
+	sentinel := errors.New("original execution owner changed")
+	if err := environmentCustodyProjectionWaitError(parent, parent, sentinel); !errors.Is(err, sentinel) {
+		t.Fatalf("original owner error lost: %v", err)
 	}
 }

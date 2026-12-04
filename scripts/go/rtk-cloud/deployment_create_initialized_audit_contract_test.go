@@ -98,9 +98,15 @@ func newInitializedAuditContractFixture(t *testing.T, inputs ...initializedAudit
 		OriginalOwnerSHA256: deploymentplan.Digest(old.owner), Plan: plan, Receipts: receipts, KubeconfigSHA256: kubeSHA,
 	}
 	sha := deploymentplan.Digest(recovery)
+	qualifiedRecovery := deploymentplan.Qualification{Decision: "GO", PlanSHA256: sha}
+	for _, id := range environmentCreateProviderRecoveryRequiredGates {
+		qualifiedRecovery.Gates = append(qualifiedRecovery.Gates, deploymentplan.GateResult{
+			ID: id, Status: "PASS", Required: true, EvidenceSHA256: deploymentplan.Digest("isolated recovery proof:" + id),
+		})
+	}
 	artifact := environmentCreateProviderRecoveryArtifact{
 		Schema: "rtk-cloud.provider-create-recovery-artifact/v1", Plan: recovery,
-		Qualification: deploymentplan.Qualification{Decision: "GO", PlanSHA256: sha},
+		Qualification: qualifiedRecovery,
 		QualifiedAt:   time.Now().UTC().Add(-time.Minute), ValidUntil: time.Now().UTC().Add(time.Hour),
 	}
 	parent, err := forkProviderCreateRecovery(old, recovery, sha, deploymentplan.Digest(artifact))

@@ -238,3 +238,36 @@ func TestDatabaseLoginRecoveryAuthenticatesEveryOriginalPasswordAndExactPrivileg
 		}
 	}
 }
+
+func TestCreateDatabaseReentryNeverRegeneratesMissingOriginalPasswords(t *testing.T) {
+	for _, state := range []string{"pending", "completed"} {
+		t.Run(state, func(t *testing.T) {
+			cfg, store, op, artifact := createStateFixture(t, "dev")
+			e, err := startEnvironmentCreateExecution(t.Context(), cfg, artifact, op, time.Now().UTC())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer e.Close()
+			if err := e.BeginEntry("kubernetes/database-runtime-roles", "database-runtime-roles", []byte(`{"original":true}`), time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+			if state == "completed" {
+				if err := e.RecordReceipt("kubernetes/database-runtime-roles", []byte(`{"original":"receipt"}`)); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.CompleteEntry("kubernetes/database-runtime-roles", time.Now().UTC()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := createBootstrapStateSnapshot(t, store.Root)
+			applied := false
+			err = initializeEnvironmentCreateDatabaseRoles(t.Context(), cfg, &environmentCreatePlan{Stack: e.Journal.Stack}, store, e, func(context.Context, string, []deploymentplan.Definition) error { applied = true; return nil })
+			if err == nil || applied {
+				t.Fatal("missing original password did not stop before rendering/apply", err)
+			}
+			if !reflect.DeepEqual(before, createBootstrapStateSnapshot(t, store.Root)) {
+				t.Fatal("database reentry generated replacement passwords")
+			}
+		})
+	}
+}

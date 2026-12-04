@@ -146,7 +146,7 @@ func managedLateCompletedExportReaderMatches(owner deploymentplan.Object, p envi
 	}
 	c := deploymentplan.Map(containers[0])
 	m := deploymentplan.Map(owner["metadata"])
-	if owner["kind"] != "Deployment" || m["namespace"] != namespace || c["name"] != "custody" || c["image"] != p.Image || deploymentplan.Digest(c["command"]) != deploymentplan.Digest([]any{"/bin/sh", "-ec", "exec sleep 3600"}) {
+	if owner["kind"] != "Deployment" || m["namespace"] != namespace || c["name"] != "custody" || c["image"] != p.Image || deploymentplan.Digest(c["command"]) != deploymentplan.Digest([]any{"/bin/sh", "-ec", environmentCreateCustodyHolderCommand}) && deploymentplan.Digest(c["command"]) != deploymentplan.Digest([]any{"/bin/sh", "-ec", "exec sleep 3600"}) {
 		return false
 	}
 	settings := map[string]string{"PKI_ENVIRONMENT": p.Environment, "PKI_SERVER_NAME": name, "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_STATE": client, "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_SUBJECT": "service:account-manager", "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_ROOT_SHA256": service.Root.RootFingerprint}

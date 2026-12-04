@@ -24,10 +24,13 @@ func billingConfigurationFixture(t *testing.T, environment string) (deploymentCo
 	delete(cfg.Values, "PAYPAL_ENABLED")
 	cfg.Values["TEST_LAB_ENABLED"] = "true"
 	for id := range snapshot.Secrets {
+		// Keep the canonical encodings for consumers that decode typed keys.
+		if id == "payment-reference-encryption" || id == "email-outbox-encryption" {
+			continue
+		}
 		sum := sha256.Sum256([]byte(id))
 		snapshot.Secrets[id] = hex.EncodeToString(sum[:])
 	}
-	snapshot.Secrets["payment-reference-encryption"] = base64.StdEncoding.EncodeToString(make([]byte, 32))
 	snapshot.Operator = appendMap(snapshot.Operator, map[string]string{"PAYMENT_SIMULATOR_ENABLED": "false", "NEWEBPAY_ENABLED": "false", "PAYPAL_ENABLED": "false", "PAYPAL_ENVIRONMENT": "sandbox"})
 	return cfg, store, release, snapshot
 }

@@ -138,6 +138,12 @@ func buildEnvironmentCreatePlan(ctx context.Context, cfg deploymentConfig, relea
 }
 
 func qualifyEnvironmentCreatePlan(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, store secretStore, operator map[string]string, out io.Writer) (deploymentplan.Qualification, error) {
+	return qualifyEnvironmentCreatePlanForCheckpoint(ctx, cfg, plan, store, operator, out, nil)
+}
+
+// Fresh and resumed creation qualify the same six requirements. A verified
+// original generation supplies ownership instead of target-absence evidence.
+func qualifyEnvironmentCreatePlanForCheckpoint(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, store secretStore, operator map[string]string, out io.Writer, original *environmentCreateBootstrapRuntime) (deploymentplan.Qualification, error) {
 	raw, err := json.Marshal(plan)
 	if err != nil {
 		return deploymentplan.Qualification{}, err
@@ -151,13 +157,33 @@ func qualifyEnvironmentCreatePlan(ctx context.Context, cfg deploymentConfig, pla
 		id  string
 		run func(context.Context) error
 	}{
-		{"deployment.create.target", func(ctx context.Context) error { return checkEnvironmentCreateAbsence(ctx, cfg, store) }},
+		{"deployment.create.target", func(ctx context.Context) error {
+			if original != nil {
+				e := original.Execution
+				if e == nil || e.Store != store || e.Journal.PlanSHA256 != sha || e.Check(ctx) != nil {
+					return environmentCreateBlocker("deployment.create.target", "original create owner or immutable plan changed")
+				}
+				admitted, _, err := loadEnvironmentCreateAdmittedGeneration(store, e.Journal.PlanSHA256, e.Journal.ArtifactSHA256)
+				if err != nil || deploymentplan.Digest(admitted) != deploymentplan.Digest(plan) {
+					return environmentCreateBlocker("deployment.create.target", "original admitted create intent changed")
+				}
+				return nil
+			}
+			return checkEnvironmentCreateAbsence(ctx, cfg, store)
+		}},
 		{"deployment.create.release", func(ctx context.Context) error { return verifyEnvironmentRelease(ctx, cfg, plan.Release) }},
 		{"deployment.create.provider", func(ctx context.Context) error {
+			if original != nil {
+				return verifyOpenBaoFirstOuterGates(ctx, cfg, store, original.Execution, original.Backend, operator)
+			}
 			return qualifyEnvironmentCreateProviders(ctx, cfg, plan.Provider, operator)
 		}},
 		{"deployment.create.bootstrap", func(ctx context.Context) error {
-			if err := qualifyEnvironmentCreateBootstrap(ctx, cfg, plan.Bootstrap, store, operator); err != nil {
+			if original != nil {
+				if err := qualifyEnvironmentCreateBootstrapCapabilities(ctx, cfg, plan.Bootstrap, store, operator); err != nil {
+					return err
+				}
+			} else if err := qualifyEnvironmentCreateBootstrap(ctx, cfg, plan.Bootstrap, store, operator); err != nil {
 				return err
 			}
 			if plan.PublicTLS == nil {
@@ -343,7 +369,7 @@ func emitEnvironmentCreateFailure(out, diagnostics io.Writer, o unifiedDeploymen
 		row.ID, row.Cause, row.Next = blocker.ID, blocker.Cause, blocker.Next
 		row.Resource = safeDeploymentDiagnosticResource(blocker.Resource)
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if blocker == nil && errors.Is(err, context.DeadlineExceeded) {
 		row.Cause = "deployment execution timeout exceeded; original stage evidence and ownership are retained"
 	}
 	if errors.Is(err, context.Canceled) {

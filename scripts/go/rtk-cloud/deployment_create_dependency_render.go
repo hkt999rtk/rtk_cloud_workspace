@@ -172,10 +172,7 @@ func qualifyEnvironmentCreateDependencyContractForOrder(ctx context.Context, cfg
 			return 0, err
 		}
 	}
-	values := appendMap(appendMap(cfg.Values, cfg.AdapterValues), cfg.AdapterResolved)
-	values = appendMap(values, deploymentLegacyLKEValues(values, cfg.Environment))
-	values = appendMap(values, cfg.DNSValues)
-	values["CLOUD_ENV_NAME"] = cfg.Environment
+	values := environmentConfigurationRenderValues(cfg)
 	allocations := 0
 	err = withEnvironmentRenderValues(store, release, snapshot, values, func(env map[string]string) error {
 		intent, err := environmentCreateDependencyOutputsForOrder(cfg, p, env, openBaoFirst)

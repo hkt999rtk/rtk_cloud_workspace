@@ -18,6 +18,7 @@ trap cleanup EXIT INT TERM
 docker run --detach --rm \
   --name "$container_name" \
   --label rtk.local-test=high-risk-postgres \
+  --tmpfs /var/lib/postgresql/data:rw,size=2g \
   --env POSTGRES_USER=postgres \
   --env POSTGRES_PASSWORD=local_test_only \
   --env POSTGRES_DB=postgres \
@@ -34,6 +35,7 @@ for attempt in $(seq 1 30); do
 done
 if [[ -z "$port" ]] || ! docker exec "$container_name" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then
   echo "temporary PostgreSQL did not become ready" >&2
+  docker logs --tail 30 "$container_name" >&2 || true
   exit 1
 fi
 

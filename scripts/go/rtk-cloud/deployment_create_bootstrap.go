@@ -142,6 +142,12 @@ func buildEnvironmentCreateBootstrapPlan(ctx context.Context, cfg deploymentConf
 	if cfg.Environment != "dev" && cfg.Environment != "staging" || store.Environment != cfg.Environment || p.Stack != "video-cloud-"+cfg.Environment || release.Environment != cfg.Environment || release.Stack != p.Stack || !immutableEnvironmentImage.MatchString(p.Image) {
 		return p, environmentCreateBootstrapBlocker("complete initial managed PKI requires an exact non-production environment and formal immutable image")
 	}
+	// Qualify the final static policy before native outputs exist. Initial
+	// bootstrap listeners retain their phase-specific worker settings.
+	values := environmentConfigurationRenderValues(cfg)
+	if _, err := environmentControllerPolicyValues(values, "Deployment/"+lkeNamespaceName(values, "video-cloud")+"/pki-controller"); err != nil {
+		return p, err
+	}
 	products, err := environmentCreateProductIdentityIntent(cfg)
 	if err != nil {
 		return p, err
@@ -357,6 +363,30 @@ func qualifyEnvironmentCreateBootstrapCapabilitiesWithMode(ctx context.Context, 
 			capabilities = append(capabilities, environmentProductCapability{image, "/app/serviceidentity-bootstrap", "serviceidentity-bootstrap", serviceIdentityBootstrapCapabilities("openbao")})
 		}
 	}
+	// The final Management role may differ from the ceremony image. Qualify
+	// its declared export profile before allocation, using recovery's native
+	// capability verifier and the exact selected environment image.
+	if operator["ACCOUNT_MANAGER_SERVICE_REGISTRATION_CRL_REFRESH_PROFILE"] == "managed-public-pem-v1" {
+		selected, err := parseEnvironmentImageSelection(cfg.Environment, operator[environmentImagesKey])
+		if err != nil {
+			return err
+		}
+		image := p.Images["LKE_PKI_MANAGEMENT_IMAGE"]
+		if explicit, ok := selected.Images["LKE_PKI_MANAGEMENT_IMAGE"]; ok {
+			image = explicit.Reference
+		}
+		if replacement := createRuntimeImageCapabilityRepair(ctx)["LKE_PKI_MANAGEMENT_IMAGE"]; replacement.Reference != "" {
+			image = replacement.Reference
+		}
+		if !immutableEnvironmentImage.MatchString(image) {
+			return environmentCreateBootstrapBlocker("selected Management export profile requires its exact immutable runtime image")
+		}
+		if err := verifyCreateRuntimeManagementCRLCapabilities(ctx, image, func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, name, args...).Output()
+		}); err != nil {
+			return err
+		}
+	}
 	for _, capability := range capabilities {
 		if !immutableEnvironmentImage.MatchString(capability.Image) {
 			return environmentCreateBootstrapBlocker("the initial authentication capability has no exact formal immutable image")
@@ -545,13 +575,36 @@ func newEnvironmentCreatePKIClient(origin string, client *http.Client, environme
 }
 
 func (c *environmentCreatePKIClient) call(ctx context.Context, method, path, key string, body any, output any) error {
-	err := c.callOnce(ctx, method, path, key, body, output)
-	// Only reads and password authentication are safe to repeat after a lost
-	// response. Never replay a PKI mutation, even with its idempotency key.
-	if ctx.Err() == nil && (method == http.MethodGet || method == http.MethodPost && path == "/v1/auth/login") && environmentCreatePKIRetryableRead(err) {
-		return c.callOnce(ctx, method, path, key, body, output)
+	// Only reads and password authentication can repeat an uncertain response.
+	// All callers keep the original request, context and execution ownership.
+	safe := method == http.MethodGet || method == http.MethodPost && path == "/v1/auth/login"
+	for attempt := 0; ; attempt++ {
+		err := c.callOnce(ctx, method, path, key, body, output)
+		if err == nil {
+			return nil
+		}
+		var beforeDispatch *environmentCreatePKIBeforeDispatchFailure
+		unexecuted := errors.As(err, &beforeDispatch) && (method == http.MethodGet || c.Execution != nil)
+		if !safe {
+			// A complete native guard response proves no handler ran. This permits
+			// one exact continuation only; an ambiguous mutation is never replayed.
+			if unexecuted {
+				if waitErr := c.waitForOriginalTrust(ctx); waitErr != nil {
+					return waitErr
+				}
+				return c.callOnce(ctx, method, path, key, body, output)
+			}
+			return err
+		}
+		if ctx.Err() != nil || attempt+1 >= deploymentReadMaxAttempts || !unexecuted && !environmentCreatePKIRetryableRead(err) {
+			return err
+		}
+		// Consecutive immediate reads cannot span the native trust refresh window.
+		// Wait for its existing cadence, without changing the original deadline.
+		if waitErr := c.waitForOriginalTrust(ctx); waitErr != nil {
+			return waitErr
+		}
 	}
-	return err
 }
 
 // Keep private transport diagnostics out of operator-facing errors while
@@ -626,7 +679,16 @@ func (c *environmentCreatePKIClient) callOnce(ctx context.Context, method, path,
 	}
 	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusCreated && response.StatusCode != http.StatusNoContent {
-		return &environmentCreatePKIHTTPFailure{response.StatusCode, environmentCreateBootstrapBlocker(fmt.Sprintf("authenticated initial ceremony was rejected with HTTP %d; inspect its original registered operation before resuming", response.StatusCode))}
+		failure := &environmentCreatePKIHTTPFailure{response.StatusCode, environmentCreateBootstrapBlocker(fmt.Sprintf("authenticated initial ceremony was rejected with HTTP %d; inspect its original registered operation before resuming", response.StatusCode))}
+		if response.StatusCode == http.StatusForbidden {
+			// A prefix, truncated read or different failure cannot prove that no
+			// handler ran. Never expose a private response in the public blocker.
+			rejection, readErr := io.ReadAll(io.LimitReader(response.Body, 128))
+			if readErr == nil && (string(rejection) == "Service identity denied\n" || string(rejection) == "management identity denied\n") {
+				return &environmentCreatePKIBeforeDispatchFailure{failure}
+			}
+		}
+		return failure
 	}
 	result, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
 	if err != nil {
@@ -958,9 +1020,31 @@ func runEnvironmentCreatePKICeremony(ctx context.Context, store secretStore, ima
 		}
 	}
 	commandArgs := []string{"run", "--rm", "--platform", "linux/amd64", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "--mount", "type=bind,src=" + store.Root + ",dst=/store", "--tmpfs", "/tmp:rw,noexec,nosuid,size=16m", "--entrypoint", "/app/pkiceremony", image}
+	// Keep native stdout/stderr private even when the process fails before it
+	// creates its ceremony output. Each attempt gets a new diagnostic directory.
+	diagnostics, err := store.safePath("deployment/diagnostics")
+	if err != nil || ensurePrivateDirectory(diagnostics) != nil {
+		return environmentCreateBootstrapBlocker("private native custody diagnostics are unavailable")
+	}
+	directory, err := os.MkdirTemp(diagnostics, "pkiceremony-")
+	if err != nil {
+		return environmentCreateBootstrapBlocker("private native custody diagnostics cannot be created")
+	}
+	stdout, err := os.OpenFile(filepath.Join(directory, "stdout.log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return environmentCreateBootstrapBlocker("private native custody stdout cannot be retained")
+	}
+	defer stdout.Close()
+	stderr, err := os.OpenFile(filepath.Join(directory, "stderr.log"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return environmentCreateBootstrapBlocker("private native custody stderr cannot be retained")
+	}
+	defer stderr.Close()
 	command := exec.CommandContext(ctx, "docker", append(commandArgs, args...)...)
+	command.Stdout, command.Stderr = stdout, stderr
 	if command.Run() != nil {
-		return environmentCreateBootstrapBlocker("native encrypted custody ceremony failed; its original private output is retained and never overwritten")
+		relative, _ := filepath.Rel(store.Root, directory)
+		return environmentCreateBootstrapBlocker("native encrypted custody ceremony failed; private diagnostics: " + filepath.ToSlash(relative) + "; original ceremony output is retained and never overwritten")
 	}
 	return ctx.Err()
 }

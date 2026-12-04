@@ -75,7 +75,7 @@ func environmentCustodyScopedJob(cfg deploymentConfig, binding *environmentCusto
 		return nil, err
 	}
 	sourceContainers := certIssuerObjectList(source["containers"])
-	if len(sourceContainers) == 0 || source["securityContext"] == nil {
+	if len(sourceContainers) == 0 {
 		return bad()
 	}
 	sourceContainer := deploymentplan.Map(sourceContainers[0])
@@ -138,6 +138,24 @@ func runEnvironmentCustodyInspection(ctx context.Context, b environmentKubernete
 		return environmentCustodyPublicState{}, environmentCreateBootstrapBlocker("native public admission proof differs from the original logical identity")
 	}
 	return result, nil
+}
+
+// Separate API failures from malformed and ambiguous responses without exposing
+// raw Kubernetes output. An empty list remains pending under the caller deadline.
+func decodeCustodyHelperPods(raw []byte, readErr error) ([]deploymentplan.Object, error) {
+	if readErr != nil {
+		return nil, secretCheckFailure(readErr, "native custody helper Pod list failed")
+	}
+	var list struct {
+		Items []deploymentplan.Object `json:"items"`
+	}
+	if json.Unmarshal(raw, &list) != nil {
+		return nil, errors.New("native custody helper Pod list returned invalid response")
+	}
+	if len(list.Items) > 1 {
+		return nil, errors.New("native custody helper has multiple original Pods")
+	}
+	return list.Items, nil
 }
 
 // Both one-shot observers and streamed public maintenance retain the same exact
@@ -230,15 +248,14 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 			return nil, blocked("native custody inspection did not complete admission")
 		}
 	}
-	var list struct {
-		Items []deploymentplan.Object `json:"items"`
-	}
+	var pods []deploymentplan.Object
 	for {
 		raw, err = b.command(bounded, nil, "--namespace", namespace, "get", "pods", "--selector", "batch.kubernetes.io/controller-uid="+uid, "-o", "json")
-		if err != nil || json.Unmarshal(raw, &list) != nil || len(list.Items) > 1 {
-			return nil, blocked("native custody helper has no unique original Pod")
+		pods, err = decodeCustodyHelperPods(raw, err)
+		if err != nil {
+			return nil, err
 		}
-		if len(list.Items) == 1 {
+		if len(pods) == 1 {
 			break
 		}
 		if !interactive {
@@ -253,7 +270,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	pod := list.Items[0]
+	pod := pods[0]
 	meta := deploymentplan.Map(pod["metadata"])
 	podName, podUID := deploymentplan.String(meta["name"]), deploymentplan.String(meta["uid"])
 	phase := "Succeeded"

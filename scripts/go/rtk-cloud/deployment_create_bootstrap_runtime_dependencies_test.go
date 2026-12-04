@@ -290,3 +290,39 @@ func TestCreateFinalIssuerDropsOnlyItsOriginalRetiredSessionSecretReferences(t *
 		t.Fatal("changed session seed was retired under another owner")
 	}
 }
+
+// Fresh bootstrap and the final target must agree on the OpenBao consumer
+// label and the configured TLS status probe; otherwise final rollout needlessly
+// replaces the already-unsealed dependency root.
+func TestCreateOpenBaoTransportMatchesFinalConsumerAndProbe(t *testing.T) {
+	cfg, plan, release, runtime, service, roots, intermediates, _ := createApplicationFinalizeFixture(t, "dev")
+	definitions, err := renderEnvironmentCreateTransportDefinitions(t.Context(), cfg, plan, runtime, service, roots, intermediates, release)
+	if err != nil {
+		t.Fatal(err)
+	}
+	created := createRecipeObject(t, definitions, "StatefulSet/"+plan.Stack+"-secrets/openbao")
+	createdPod := environmentPKIPod(created)
+	createdMain := deploymentplan.Map(certIssuerObjectList(createdPod["containers"])[0])
+	env, targetRelease, live := existingFileOpenBaoFixture("dev", true)
+	observedMain := deploymentplan.Map(certIssuerObjectList(environmentPKIPod(live[0])["containers"])[0])
+	observedMain["env"] = createdMain["env"]
+	bindings, err := observeEnvironmentBindings("dev", targetRelease, live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := renderEnvironmentOpenBao(env, bindings.Pods[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := applyEnvironmentPodBindings(target, bindings, targetRelease); err != nil {
+		t.Fatal(err)
+	}
+	targetMain := deploymentplan.Map(certIssuerObjectList(environmentPKIPod(target)["containers"])[0])
+	if deploymentplan.Digest(createdMain["readinessProbe"]) != deploymentplan.Digest(targetMain["readinessProbe"]) {
+		t.Error("bootstrap and final OpenBao TLS readiness probes differ")
+	}
+	labels := deploymentplan.Map(deploymentplan.Map(deploymentplan.Map(created["spec"])["template"])["metadata"])["labels"]
+	if deploymentplan.Map(labels)["rtk.cloud/pki-consumer"] != "true" {
+		t.Error("bootstrap OpenBao Pod lacks its final consumer label")
+	}
+}

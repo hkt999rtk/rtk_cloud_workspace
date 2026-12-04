@@ -37,6 +37,7 @@ func (c *isolatedOpenBaoFirstController) ensureIsolatedFoundationNetwork(ctx con
 			return "", "", bad
 		}
 		owner := "rtk-foundation-test-" + hex.EncodeToString(nonce[:])
+		c.t.Logf("isolated foundation owner: %s", owner)
 		raw, err := exec.CommandContext(ctx, docker, "network", "create", "--internal", "--label", "rtk.test.owner="+owner, owner).Output()
 		network := strings.TrimSpace(string(raw))
 		if err != nil || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(network) {
@@ -46,6 +47,12 @@ func (c *isolatedOpenBaoFirstController) ensureIsolatedFoundationNetwork(ctx con
 		c.t.Cleanup(func() {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
+			c.mu.Lock()
+			if c.cleanup != nil {
+				c.cleanup()
+				c.cleanup = nil
+			}
+			c.mu.Unlock()
 			_ = exec.CommandContext(cleanupCtx, docker, "network", "rm", network).Run()
 		})
 	}

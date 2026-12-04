@@ -466,11 +466,9 @@ func continueEnvironmentCreateAfterOpenBao(ctx context.Context, cfg deploymentCo
 	}
 	runtime.Custody = custody
 	ctx = withEnvironmentCreateBootstrapRuntime(ctx, runtime)
-	migrations, err := renderEnvironmentCreatePKIPhase(ctx, cfg, plan.Bootstrap, "migrate")
-	if err != nil {
-		return runtime, stop, err
-	}
-	if err := apply(ctx, "pki-migrate", migrations); err != nil {
+	if err := applyEnvironmentCreateRenderedStage(ctx, execution, "pki-migrate", func() ([]deploymentplan.Definition, error) {
+		return renderEnvironmentCreatePKIPhase(ctx, cfg, plan.Bootstrap, "migrate")
+	}, apply); err != nil {
 		return runtime, stop, err
 	}
 	return continueEnvironmentCreateAfterMigration(ctx, cfg, plan, store, operator, execution, apply, runtime, management)
@@ -478,11 +476,9 @@ func continueEnvironmentCreateAfterOpenBao(ctx context.Context, cfg deploymentCo
 
 func continueEnvironmentCreateAfterMigration(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, store secretStore, operator map[string]string, execution *environmentCreateExecution, apply environmentCreateBootstrapApply, runtime environmentCreateBootstrapRuntime, management environmentCreateTransport) (environmentCreateBootstrapRuntime, func(), error) {
 	stop := func() {}
-	grants, err := renderEnvironmentCreatePKIPhase(ctx, cfg, plan.Bootstrap, "grants")
-	if err != nil {
-		return runtime, stop, err
-	}
-	if err := apply(ctx, "pki-grants", grants); err != nil {
+	if err := applyEnvironmentCreateRenderedStage(ctx, execution, "pki-grants", func() ([]deploymentplan.Definition, error) {
+		return renderEnvironmentCreatePKIPhase(ctx, cfg, plan.Bootstrap, "grants")
+	}, apply); err != nil {
 		return runtime, stop, err
 	}
 	if err := initializeEnvironmentCreateDatabaseRoles(ctx, cfg, plan, store, execution, apply); err != nil {
@@ -493,18 +489,14 @@ func continueEnvironmentCreateAfterMigration(ctx context.Context, cfg deployment
 
 func continueEnvironmentCreateAfterDatabase(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, store secretStore, operator map[string]string, execution *environmentCreateExecution, apply environmentCreateBootstrapApply, runtime environmentCreateBootstrapRuntime, management environmentCreateTransport) (environmentCreateBootstrapRuntime, func(), error) {
 	stop := func() {}
-	migration, err := renderEnvironmentCreateAccountMigration(cfg, plan.Release)
-	if err != nil {
+	if err := applyEnvironmentCreateRenderedStage(ctx, execution, "account-migrate", func() ([]deploymentplan.Definition, error) {
+		return renderEnvironmentCreateAccountMigration(cfg, plan.Release)
+	}, apply); err != nil {
 		return runtime, stop, err
 	}
-	if err := apply(ctx, "account-migrate", migration); err != nil {
-		return runtime, stop, err
-	}
-	account, err := renderEnvironmentCreateAccountFoundationWithRuntime(cfg, plan.Release, operator, store)
-	if err != nil {
-		return runtime, stop, err
-	}
-	if err := apply(ctx, "account-bootstrap", account); err != nil {
+	if err := applyEnvironmentCreateRenderedStage(ctx, execution, "account-bootstrap", func() ([]deploymentplan.Definition, error) {
+		return renderEnvironmentCreateAccountFoundationWithRuntime(cfg, plan.Release, operator, store)
+	}, apply); err != nil {
 		return runtime, stop, err
 	}
 	return continueEnvironmentCreateAfterAccount(ctx, cfg, plan, store, operator, execution, apply, runtime, management)

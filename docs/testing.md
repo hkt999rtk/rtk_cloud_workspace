@@ -2,6 +2,17 @@
 
 Use this workspace to coordinate validation across pinned submodule commits.
 
+## Deployment lifecycle regression
+
+Use the [isolated official-script lifecycle check](deployment-operations.md#deployment-lifecycle-regression)
+when changing create, deployment or recovery orchestration. Focused checks cover
+shared readiness, original owner history, scoped initial migration and native
+capabilities. Complete-flow evidence additionally requires the maintained shell
+scripts and compiled CLI to reach a deliberate interruption, requalify and resume
+the same parent, complete it, and pass full health. NO-GO, skipped prerequisites,
+a fake CLI, or a direct Go recovery helper is not complete-flow evidence.
+This check does not run during a simple manual Dev image rollout.
+
 ## PostgreSQL Daily Backup Qualification
 
 [Daily PostgreSQL Backup and Restore](postgres-backup-restore.md) owns the

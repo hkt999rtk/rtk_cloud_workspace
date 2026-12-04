@@ -203,3 +203,21 @@ func executeEnvironmentCreateStagePlan(ctx context.Context, store secretStore, e
 	}
 	return e.CompleteEntry(key, time.Now().UTC())
 }
+
+// Render only uncompleted stages. The ordinary apply path authenticates the
+// frozen plan, original owners and recorded successors for completed stages.
+func applyEnvironmentCreateRenderedStage(ctx context.Context, e *environmentCreateExecution, stage string, render func() ([]deploymentplan.Definition, error), apply environmentCreateBootstrapApply) error {
+	if e != nil {
+		if err := e.Check(ctx); err != nil {
+			return err
+		}
+		if entry := createOpenBaoACKCompletionEntry(e.Journal, "kubernetes/"+stage); entry != nil && entry.State == "completed" {
+			return apply(ctx, stage, nil)
+		}
+	}
+	definitions, err := render()
+	if err != nil {
+		return err
+	}
+	return apply(ctx, stage, definitions)
+}

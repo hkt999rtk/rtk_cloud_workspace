@@ -119,6 +119,7 @@ func deploymentCheckScope(phase string) string {
 
 func executeDeploymentPreDeployCheck(ctx context.Context, o deploymentCheckOptions, cfg deploymentConfig, deps deploymentCheckDependencies, reporter *deploymentCheckReporter) {
 	store, storeErr := deps.store(cfg.Environment)
+	store.selectedConfig = &cfg
 	store.checkRuntime = newDeploymentCheckRuntime(ctx, cfg.Environment)
 	q := o.qualification
 	q.readOnly = true

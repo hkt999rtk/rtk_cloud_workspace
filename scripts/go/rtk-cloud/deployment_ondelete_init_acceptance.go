@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
@@ -62,6 +63,28 @@ func onDeleteInitRuntimeController(controller, pod deploymentplan.Object, live m
 // This is runtime evidence, not a new desired resource or renderer input.
 func (b environmentKubernetesBackend) TargetWorkloadInventory(ctx context.Context, plan *deploymentplan.Plan) ([]deploymentplan.Object, error) {
 	objects, err := b.Inventory(ctx, plan.Stack)
+	if err != nil {
+		return nil, err
+	}
+	return appendOnDeleteInitRevisions(ctx, plan, objects, b.Read)
+}
+
+// Create stage acceptance needs every selected namespace and its native
+// descendants, while complete environment acceptance keeps its full inventory.
+func (b environmentKubernetesBackend) TargetCreateStageWorkloadInventory(ctx context.Context, plan *deploymentplan.Plan) ([]deploymentplan.Object, error) {
+	scope := map[string]bool{}
+	for _, resource := range plan.Resources {
+		parts := strings.Split(resource.ID, "/")
+		if len(parts) != 3 {
+			return nil, errors.New("invalid scoped workload resource")
+		}
+		if parts[1] != "" {
+			scope[parts[1]] = true
+		} else if parts[0] == "Namespace" {
+			scope[parts[2]] = true
+		}
+	}
+	objects, err := b.inventory(ctx, plan.Stack, scope)
 	if err != nil {
 		return nil, err
 	}

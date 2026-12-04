@@ -42,6 +42,17 @@ func TestUnifiedRepairPublicationsUseFrozenCoreParent(t *testing.T) {
 			}
 			bootstrap.Image = refs["LKE_VIDEO_CLOUD_IMAGE"]
 		},
+		BeforeSource: func(f *acceptedCoreExecutionContract, _ *environmentCreateBootstrapRuntime) {
+			media := f.cfg.Storage.RuntimeMedia
+			observation := environmentOTAStorageObservation{
+				Version: 1, Environment: f.cfg.Environment, Provider: "linode",
+				Bucket: media.Bucket, Region: media.Region, Prefix: media.Prefix,
+				Endpoint: "https://media.isolated.example.test", EndpointType: "E1",
+			}
+			if err := retainEnvironmentCreateStorageObservation(f.store, environmentMediaObservationPath, observation, time.Now().UTC()); err != nil {
+				t.Fatal(err)
+			}
+		},
 		BeforeServiceSession: func(*acceptedCoreExecutionContract, environmentCreateBootstrapRuntime, environmentCreateServiceCeremony, []byte) {
 		},
 	}

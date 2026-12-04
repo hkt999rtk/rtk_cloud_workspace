@@ -658,6 +658,12 @@ func (b environmentKubernetesBackend) Wait(ctx context.Context, resource deploym
 }
 
 func (b environmentKubernetesBackend) Inventory(ctx context.Context, stack string) ([]deploymentplan.Object, error) {
+	return b.inventory(ctx, stack, nil)
+}
+
+// A non-nil scope limits only stage acceptance to selected namespaces.
+// Complete preflight and full environment acceptance continue to use Inventory.
+func (b environmentKubernetesBackend) inventory(ctx context.Context, stack string, scope map[string]bool) ([]deploymentplan.Object, error) {
 	raw, err := b.command(ctx, nil, "get", "namespace", "-o", "json")
 	if err != nil {
 		return nil, err
@@ -671,7 +677,7 @@ func (b environmentKubernetesBackend) Inventory(ctx context.Context, stack strin
 	var namespaces []deploymentplan.Object
 	for _, namespace := range list.Items {
 		name := deploymentplan.String(deploymentplan.Map(namespace["metadata"])["name"])
-		if !strings.HasPrefix(name, stack+"-") {
+		if !strings.HasPrefix(name, stack+"-") || scope != nil && !scope[name] {
 			continue
 		}
 		namespaces = append(namespaces, namespace)

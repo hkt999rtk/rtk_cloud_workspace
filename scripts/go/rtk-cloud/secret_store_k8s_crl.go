@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"path/filepath"
 	"regexp"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 	"strings"
 	"time"
 )
@@ -354,6 +356,37 @@ func validateMountedPKICRLManifest(raw, environment, domain string, deployment l
 
 var livePKIIssuerIDPattern = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
+func custodyCRLReadFailure(err error) error {
+	message := "current durable CRL state is unreadable"
+	var staged *custodyCRLStageError
+	if errors.As(err, &staged) {
+		switch staged.stage {
+		case "consumer-discovery", "committed-readback", "running-projection":
+			message += " at " + staged.stage
+		}
+		if staged.stage == "consumer-discovery" {
+			switch staged.detail {
+			case "deployment-owner", "pod-inventory", "multiple-consumers", "consumer-pod", "environment-scope", "original-binding", "pod-binding", "deployment-chain", "multiple-owners", "enrollment-owner", "multiple-state-paths", "cache-placement", "enrollment-purpose", "consumer-subject":
+				message += " (" + staged.detail + ")"
+			}
+		}
+	}
+	// Only these fixed internal classifications are safe to expose. Never echo
+	// arbitrary backend errors, which may include command data or credentials.
+	var blocker *deploymentplan.Blocker
+	if errors.As(err, &blocker) && blocker.ID == "deployment.pki.custody-inspection" {
+		switch blocker.Cause {
+		case "native custody helper Pod allocation exceeded selected deadline":
+			message += " (helper-allocation)"
+		case "native public custody helper did not become ready":
+			message += " (helper-not-ready)"
+		case "native custody helper returned no bounded public proof":
+			message += " (helper-operation)"
+		}
+	}
+	return secretCheckFailure(err, message)
+}
+
 // The selected durable state is checked against the registry's latest signed CRL
 // and the exact workload receipt. A valid ConfigMap alone is not acceptance.
 func verifyLivePKICRLEvidence(kubeconfig, namespace, environment, target, container string, entry livePKICRLManifestEntry, validUntil time.Time, runtimes ...*deploymentCheckRuntime) error {
@@ -375,7 +408,7 @@ func verifyLivePKICRLEvidence(kubeconfig, namespace, environment, target, contai
 		stateRaw, err = secretCheckKubectl(runtimes, false, "--kubeconfig", kubeconfig, "-n", namespace, "exec", "deployment/"+target, "-c", container, "--", "cat", entry.StatePath)
 	}
 	if err != nil || len(stateRaw) == 0 || len(stateRaw) > 1<<20 {
-		return secretCheckFailure(err, "current durable CRL state is unreadable")
+		return custodyCRLReadFailure(err)
 	}
 	var state struct {
 		IssuerFingerprint string `json:"issuer_fingerprint"`

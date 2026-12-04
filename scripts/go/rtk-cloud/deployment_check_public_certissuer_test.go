@@ -89,6 +89,31 @@ func TestDeploymentPublicCertIssuerProbeRejectsPartialSuccessAndRedacts(t *testi
 	}
 }
 
+func TestDeploymentPublicCertIssuerReportsOnlyTrustedTimeoutStage(t *testing.T) {
+	for _, tc := range []struct{ name, line, want string }{
+		{"known", "FAIL [PROBE_TIMEOUT]: managed-tls probe exceeded its time limit", "managed-tls"},
+		{"untrusted", "FAIL [PROBE_TIMEOUT]: secret-sentinel probe exceeded its time limit", "PROBE_TIMEOUT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(root, "scripts"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			script := []byte("#!/bin/sh\nprintf '%s\\n' '" + tc.line + "' >&2\nexit 1\n")
+			if err := os.WriteFile(filepath.Join(root, "scripts/check-certissuer-app-mtls.sh"), script, 0700); err != nil {
+				t.Fatal(err)
+			}
+			err := runDeploymentCertIssuerPublicProbe(context.Background(), root, "staging", filepath.Join(root, "config"), "selected-kube", "issuer.example")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected %q in %v", tc.want, err)
+			}
+			if strings.Contains(err.Error(), "secret-sentinel") {
+				t.Fatal("untrusted probe detail leaked")
+			}
+		})
+	}
+}
+
 func TestDeploymentPublicCertIssuerConfigurationAndInventoryFailClosed(t *testing.T) {
 	for _, name := range []string{"unconfigured", "invalid-host", "read-denied", "malformed", "missing-route", "valid"} {
 		t.Run(name, func(t *testing.T) {

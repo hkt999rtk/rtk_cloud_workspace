@@ -41,7 +41,7 @@ workspace; it is not necessarily a pure snapshot of those commits.
 | --- | --- |
 | Account Manager | `4341a05ec727` |
 | Billing | `ff166d4effd3` |
-| Video Cloud | `0fcd45c0e966` |
+| Video Cloud | `d451ac03f781` |
 | Cloud Admin | `18ee6ba39409` |
 | Cloud Frontend | `153b95a9583b` |
 

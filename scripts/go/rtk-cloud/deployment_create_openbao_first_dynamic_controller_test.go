@@ -27,6 +27,9 @@ import (
 // the observation is not evidence of real Kubernetes or CSI behavior.
 type isolatedOpenBaoFirstController struct {
 	t                                                                           *testing.T
+	kubeAPI                                                                     *isolatedKubernetesAPI
+	initialTokenStop                                                            func()
+	onDelete                                                                    *isolatedOpenBaoOnDelete
 	listener                                                                    net.Listener
 	capability, namespace, objects                                              string
 	cfg                                                                         deploymentConfig
@@ -79,10 +82,23 @@ func newIsolatedOpenBaoFirstController(t *testing.T, cfg deploymentConfig, store
 	t.Cleanup(func() {
 		_ = listener.Close()
 		c.mu.Lock()
-		defer c.mu.Unlock()
 		if c.cleanup != nil {
 			c.cleanup()
 			c.cleanup = nil
+		}
+		network, owner := c.foundationNetwork, c.foundationOwner
+		c.mu.Unlock()
+		if network != "" || owner != "" {
+			docker, err := exec.LookPath("docker")
+			if err != nil {
+				t.Error("isolated owner cleanup: Docker unavailable")
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			if err := cleanupIsolatedFoundationOwner(ctx, docker, network, owner); err != nil {
+				t.Error(err)
+			}
 		}
 	})
 	return c
@@ -111,6 +127,17 @@ func (c *isolatedOpenBaoFirstController) handle(conn net.Conn) {
 	defer c.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
 	defer cancel()
+	if (request.Action == "start" || request.Action == "openbao-read") && request.Script == "" && request.Input == "" && c.onDelete != nil {
+		if handled, err := c.onDelete.Observe(ctx); handled {
+			if err == nil {
+				response = isolatedOpenBaoRPCResponse{Code: 0}
+			} else {
+				c.t.Log("isolated OnDelete:", err.Error())
+			}
+			_ = json.NewEncoder(conn).Encode(response)
+			return
+		}
+	}
 	switch request.Action {
 	case "start":
 		if request.Script != "" || request.Input != "" {
@@ -131,7 +158,7 @@ func (c *isolatedOpenBaoFirstController) handle(conn net.Conn) {
 				c.t.Log("isolated OpenBao controller: stage-object-read")
 				break
 			}
-			container, owner, volumeRoot, cleanup, err := launchIsolatedOpenBaoFromOriginalStage(ctx, c.cfg, c.store, c.volumeParent, set, secret, config)
+			container, owner, volumeRoot, cleanup, err := launchIsolatedOpenBaoFromOriginalStage(ctx, c.cfg, c.store, c.volumeParent, set, secret, config, c)
 			if err != nil {
 				c.t.Log("isolated OpenBao controller:", err.Error()) // fixed test-only stage labels only
 				break
@@ -142,6 +169,9 @@ func (c *isolatedOpenBaoFirstController) handle(conn net.Conn) {
 				break
 			}
 			rpc := &isolatedOpenBaoRPC{capability: c.capability, namespace: c.namespace, owner: owner, container: container, docker: docker, allowed: isolatedOpenBaoInitializerScripts()}
+			if c.kubeAPI != nil {
+				rpc.network, rpc.networkOwner = c.foundationNetwork, c.foundationOwner
+			}
 			if !rpc.containerOwned() {
 				c.t.Log("isolated OpenBao controller: stage-container-owner")
 				cleanup()

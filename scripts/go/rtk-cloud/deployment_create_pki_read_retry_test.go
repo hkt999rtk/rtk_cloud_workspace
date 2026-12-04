@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
@@ -29,7 +30,7 @@ func TestInitialPKIRetriesOnlySafeTransientRequests(t *testing.T) {
 		{"login-unavailable", "POST", "503", true, 2, false},
 		{"read-rate-limited", "GET", "429", false, 2, false},
 		{"read-partial-response", "GET", "body-eof", false, 2, false},
-		{"read-bounded", "GET", "always-eof", false, 2, true},
+		{"read-bounded", "GET", "always-eof", false, deploymentReadMaxAttempts, true},
 		{"read-canceled", "GET", "canceled", false, 1, true},
 		{"mutation-eof", "POST", "eof", false, 1, true},
 		{"mutation-partial-response", "POST", "body-eof", false, 1, true},
@@ -122,3 +123,63 @@ func TestInitialPKIRetriesOnlySafeTransientRequests(t *testing.T) {
 type initialPKIRetryBrokenReader struct{}
 
 func (initialPKIRetryBrokenReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+// A native trust update may reject both immediate reads before its next sweep.
+// Follow the same original read across that window; never replay a mutation.
+func TestInitialPKIReadRecoveryKeepsOriginalDeadlineAndOwner(t *testing.T) {
+	for _, mode := range []string{"trust-window", "mixed-trust-window", "unavailable", "cancelled", "changed-owner"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newProductProtocolFixture(t, true)
+			ctx, cancel := context.WithTimeout(t.Context(), 35*time.Second)
+			defer cancel()
+			calls := 0
+			var available time.Time
+			client := &http.Client{Transport: initialPKIRetryTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/platform/pki/issuers/original/crl" || r.Header.Get("Authorization") != "Bearer original-token" {
+					t.Fatal("original CRL read changed")
+				}
+				if available.IsZero() {
+					available = time.Now().Add(10 * time.Second)
+				}
+				if mode == "cancelled" {
+					cancel()
+				}
+				if mode == "changed-owner" {
+					f.e.Journal.OwnerToken = "foreign-owner"
+				}
+				code, body := http.StatusServiceUnavailable, "managed service unavailable\n"
+				if mode == "mixed-trust-window" && calls == 1 {
+					code, body = http.StatusForbidden, "Service identity denied\n"
+				} else if mode != "unavailable" && (mode != "mixed-trust-window" || calls >= 3) && !time.Now().Before(available) {
+					code, body = http.StatusOK, `{}`
+				}
+				return &http.Response{StatusCode: code, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			c, err := newEnvironmentCreatePKIClient("http://127.0.0.1:18444", client, "dev", f.runtime.PKIClient.OperatorID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.Execution, c.token = f.e, "original-token"
+			err = c.call(ctx, http.MethodGet, "/v1/platform/pki/issuers/original/crl", "", nil, nil)
+			switch mode {
+			case "trust-window":
+				if err != nil || calls != 2 {
+					t.Fatal("original read did not span native trust sweep", err, calls)
+				}
+			case "mixed-trust-window":
+				if err != nil || calls != 3 {
+					t.Fatal("mixed original read recovery stopped early", err, calls)
+				}
+			case "unavailable":
+				if err == nil || calls != deploymentReadMaxAttempts {
+					t.Fatal("unavailable original read was not bounded", err, calls)
+				}
+			default:
+				if err == nil || calls != 1 {
+					t.Fatal("cancelled or foreign execution repeated read", err, calls)
+				}
+			}
+		})
+	}
+}

@@ -535,6 +535,31 @@ func renderManagedEnvironmentComponent(env map[string]string, binding environmen
 		applyManagedControllerDefaults(env, object)
 	}
 	if binding.Component == "managed-mqtt" {
+		// The broker's requests and optional memory limit belong to the
+		// selected environment; never invent a fixed limit for EMQX.
+		mqtt := deploymentplan.Map(certIssuerObjectList(environmentPKIPod(object)["containers"])[0])
+		requests, limits := map[string]any{}, map[string]any{}
+		if value := strings.TrimSpace(env["MQTT_REQUEST_CPU"]); value != "" {
+			requests["cpu"] = value
+		}
+		if value := strings.TrimSpace(env["MQTT_REQUEST_MEMORY"]); value != "" {
+			requests["memory"] = value
+		}
+		if value := strings.TrimSpace(env["MQTT_LIMIT_MEMORY"]); value != "" {
+			limits["memory"] = value
+		}
+		resources := map[string]any{}
+		if len(requests) > 0 {
+			resources["requests"] = requests
+		}
+		if len(limits) > 0 {
+			resources["limits"] = limits
+		}
+		if len(resources) > 0 {
+			mqtt["resources"] = resources
+		} else {
+			delete(mqtt, "resources")
+		}
 		if err := applyManagedBrokerDefaults(env, object); err != nil {
 			return nil, err
 		}

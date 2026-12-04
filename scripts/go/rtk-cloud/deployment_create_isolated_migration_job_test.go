@@ -25,14 +25,17 @@ import (
 // It does not fabricate Kubernetes status, parent receipts, or ACKs. The caller
 // owns the test-labeled Docker network and synthetic Secret inventory.
 type isolatedMigrationRuntime struct {
-	ContainerID string
-	ImageID     string
-	ExitCode    int
+	PodUID         string
+	ContainerID    string
+	ImageID        string
+	ExitCode       int
+	InitContainers map[string]isolatedMigrationRuntime
 }
 
 func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner string, job deploymentplan.Object, selected map[string]bool, secrets map[string]map[string]string, logPath string, observers ...func(isolatedMigrationRuntime) error) (int, error) {
+	boundary := "invocation"
 	bad := func() (int, error) {
-		return -1, errors.New("isolated migration Job is outside the supported execution envelope")
+		return -1, fmt.Errorf("isolated migration Job is outside the supported execution envelope: %s", boundary)
 	}
 	if len(observers) > 1 || !filepath.IsAbs(docker) || !filepath.IsAbs(root) || !filepath.IsAbs(logPath) || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(network) || owner == "" || job["kind"] != "Job" {
 		return bad()
@@ -50,6 +53,7 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 	if err != nil || strings.TrimSpace(string(raw)) != owner {
 		return bad()
 	}
+	boundary = "pod-shape"
 	spec := deploymentplan.Map(job["spec"])
 	pod := deploymentplan.Map(deploymentplan.Map(spec["template"])["spec"])
 	allowedPod := map[string]bool{"restartPolicy": true, "automountServiceAccountToken": true, "imagePullSecrets": true, "securityContext": true, "containers": true}
@@ -62,6 +66,7 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 	if pod["restartPolicy"] != "Never" || pod["automountServiceAccountToken"] != false || len(containers) != 1 {
 		return bad()
 	}
+	boundary = "container-shape"
 	container := deploymentplan.Map(containers[0])
 	allowedContainer := map[string]bool{"name": true, "image": true, "imagePullPolicy": true, "command": true, "args": true, "env": true, "envFrom": true, "securityContext": true, "resources": true}
 	for k := range container {
@@ -73,6 +78,7 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 	if !immutableEnvironmentImage.MatchString(image) || !selected[image] {
 		return bad()
 	}
+	boundary = "runtime-image"
 	runtimeImage := image
 	// Docker's classic store has this index pinned to an existing ARM test
 	// container. Use its verified amd64 child without replacing that container
@@ -103,6 +109,7 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 		}
 		runtimeImage = "docker.io/library/postgres@sha256:075f7ba66bc9b3ce7d6b8b635208ff61cd7cf1a67d71ec530eec5d7ae0cbe571"
 	}
+	boundary = "command"
 	command := certIssuerObjectList(container["command"])
 	if len(command) == 0 || deploymentplan.String(command[0]) == "" {
 		return bad()
@@ -115,6 +122,7 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 		}
 		program = append(program, s)
 	}
+	boundary = "environment"
 	values := map[string]string{}
 	validName := regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	put := func(name, value string) bool {
@@ -172,6 +180,7 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 			return bad()
 		}
 	}
+	boundary = "environment-file"
 	env, err := os.CreateTemp(root, "job-env-")
 	if err != nil {
 		return -1, err
@@ -214,6 +223,7 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 		}
 	}()
 	args := []string{"run", "--platform", "linux/amd64", "--pull=never", "--cidfile", cidPath, "--name", "rtk-migration-" + hex.EncodeToString(nonce[:]), "--label", "rtk.test.owner=" + owner, "--network", network, "--env-file", env.Name()}
+	boundary = "pod-security"
 	podSecurity := deploymentplan.Map(pod["securityContext"])
 	for k := range podSecurity {
 		if k != "runAsUser" && k != "runAsGroup" && k != "runAsNonRoot" && k != "fsGroup" && k != "seccompProfile" {
@@ -232,6 +242,7 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 	} else if podSecurity["runAsUser"] != nil || podSecurity["runAsGroup"] != nil || podSecurity["runAsNonRoot"] == true {
 		return bad()
 	}
+	boundary = "resources"
 	resources := deploymentplan.Map(container["resources"])
 	for name, raw := range resources {
 		if name != "limits" && name != "requests" {
@@ -278,11 +289,26 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 	}
 	// Requests affect Kubernetes scheduling, which this isolated process runner
 	// does not simulate; the actual CPU and memory limits are enforced above.
+	boundary = "container-security"
 	security := deploymentplan.Map(container["securityContext"])
 	for k := range security {
-		if k != "allowPrivilegeEscalation" && k != "capabilities" && k != "readOnlyRootFilesystem" {
+		if k != "allowPrivilegeEscalation" && k != "capabilities" && k != "readOnlyRootFilesystem" && k != "runAsNonRoot" {
 			return bad()
 		}
+	}
+	if security["runAsNonRoot"] == true {
+		// Kubernetes admits the image default only when it is numeric and
+		// non-root. Preserve that behavior; never substitute a test UID.
+		if podSecurity["runAsUser"] == nil {
+			raw, err := exec.CommandContext(ctx, docker, "image", "inspect", "--format", "{{.Config.User}}", runtimeImage).Output()
+			user, _, _ := strings.Cut(strings.TrimSpace(string(raw)), ":")
+			uid, parseErr := strconv.ParseUint(user, 10, 32)
+			if err != nil || parseErr != nil || uid == 0 {
+				return bad()
+			}
+		}
+	} else if security["runAsNonRoot"] != nil {
+		return bad()
 	}
 	if security["allowPrivilegeEscalation"] == false {
 		args = append(args, "--security-opt", "no-new-privileges")
@@ -314,6 +340,7 @@ func runIsolatedMigrationJob(ctx context.Context, docker, root, network, owner s
 		}
 		code = exit.ExitCode()
 	}
+	boundary = "runtime-observation"
 	if len(observers) == 1 {
 		idBytes, err := os.ReadFile(cidPath)
 		id := strings.TrimSpace(string(idBytes))

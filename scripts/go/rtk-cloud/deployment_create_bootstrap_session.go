@@ -136,11 +136,15 @@ func allocateEnvironmentCreateUUID() (string, error) {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", value[:4], value[4:6], value[6:8], value[8:10], value[10:]), nil
 }
 
+// Retained custody processes end through their exact owned Deployment retirement.
+// Their lifetime must cover an arbitrarily long authorized bootstrap or recovery.
+const environmentCreateCustodyHolderCommand = "exec sleep infinity"
+
 func renderEnvironmentCreateCustodyReader(cfg deploymentConfig, p environmentCreateBootstrapPlan, s environmentCreateServiceCeremony) deploymentplan.Definition {
 	labels := deploymentplan.Object{"app.kubernetes.io/name": s.CustodyReader}
 	env := environmentCreateEnv(map[string]string{"PKI_ENVIRONMENT": cfg.Environment, "PKI_BOOTSTRAP_SESSION_ID": s.BootstrapSessionID, "PKI_BOOTSTRAP_KEY_PATH": "/run/pki-bootstrap/bootstrap.key", "PKI_BOOTSTRAP_CSR_PATH": "/run/pki-bootstrap/bootstrap.csr", "PKI_BOOTSTRAP_CERT_PATH": "/run/pki-bootstrap/bootstrap.crt"})
 	env = append(env, deploymentplan.Object{"name": "PKI_DATABASE_URL", "valueFrom": deploymentplan.Object{"secretKeyRef": deploymentplan.Object{"name": "pki-migration-database", "key": "url"}}})
-	container := deploymentplan.Object{"name": "custody", "image": p.Image, "command": []any{"/bin/sh", "-ec", "exec sleep 3600"}, "env": env, "securityContext": deploymentplan.Object{"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": deploymentplan.Object{"drop": []any{"ALL"}}}, "volumeMounts": []any{deploymentplan.Object{"name": "state", "mountPath": "/run/pki-bootstrap"}}}
+	container := deploymentplan.Object{"name": "custody", "image": p.Image, "command": []any{"/bin/sh", "-ec", environmentCreateCustodyHolderCommand}, "env": env, "securityContext": deploymentplan.Object{"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true, "capabilities": deploymentplan.Object{"drop": []any{"ALL"}}}, "volumeMounts": []any{deploymentplan.Object{"name": "state", "mountPath": "/run/pki-bootstrap"}}}
 	pod := deploymentplan.Object{"automountServiceAccountToken": false, "imagePullSecrets": []any{deploymentplan.Object{"name": "ghcr-pull"}}, "securityContext": deploymentplan.Object{"runAsNonRoot": true, "runAsUser": float64(10001), "runAsGroup": float64(10001), "seccompProfile": deploymentplan.Object{"type": "RuntimeDefault"}}, "containers": []any{container}, "volumes": []any{deploymentplan.Object{"name": "state", "persistentVolumeClaim": deploymentplan.Object{"claimName": s.BootstrapClaim}}}}
 	return deploymentplan.Definition{Phase: "bootstrap", Object: deploymentplan.Object{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": deploymentplan.Object{"name": s.CustodyReader, "namespace": s.BootstrapCredentialNamespace}, "spec": deploymentplan.Object{"replicas": float64(1), "selector": deploymentplan.Object{"matchLabels": labels}, "template": deploymentplan.Object{"metadata": deploymentplan.Object{"labels": labels}, "spec": pod}}}}
 }

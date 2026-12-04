@@ -139,3 +139,16 @@ func TestCreateBackendCompletedPreparationWaitChecksOwnerAndBody(t *testing.T) {
 		})
 	}
 }
+
+// All image successors use the same readiness contract as the original workload.
+func TestCreateWorkloadSuccessorRequiresOriginalReadinessRuntime(t *testing.T) {
+	for _, stage := range []string{"workload", createWorkloadImageForwardStage, createWorkloadImageForwardStage + "-" + strings.Repeat("a", 64)} {
+		t.Run(stage, func(t *testing.T) {
+			e := &environmentCreateExecution{Journal: environmentCreateJournal{Entries: []environmentCreateJournalEntry{{Key: "product-identities/fresh", State: "completed"}}}}
+			_, err := newEnvironmentCreateStageReadinessBackend(t.Context(), deploymentConfig{}, secretStore{}, e, stage, &deploymentplan.Plan{}, environmentKubernetesBackend{}, nil)
+			if err == nil {
+				t.Fatal("workload successor bypassed original preparation readiness runtime")
+			}
+		})
+	}
+}

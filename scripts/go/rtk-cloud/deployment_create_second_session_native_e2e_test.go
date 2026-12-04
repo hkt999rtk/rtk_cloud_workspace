@@ -56,7 +56,17 @@ func runSecondSessionCandidateNativeJournal(t *testing.T, unified bool, currentC
 		if joined != nil {
 			parent = newUnifiedOpenBaoParentFixtureWithAdmission(t, image, nil, func(cfg *deploymentConfig) { currentCoreMaintainedWrapperPolicy(t, cfg) }, &joined.admission, true)
 		} else if len(currentCore) == 1 {
-			parent = newUnifiedOpenBaoParentFixtureWithConfiguration(t, image, nil, func(cfg *deploymentConfig) { currentCoreMaintainedWrapperPolicy(t, cfg) }, true)
+			parent = newUnifiedOpenBaoParentFixtureWithConfiguration(t, image, nil, func(cfg *deploymentConfig) {
+				// The final stage re-reads the maintained inputs frozen at admission.
+				workspace := writeDeploymentFixture(t, cfg.Environment, cfg.Adapter)
+				architecture := filepath.Join(workspace, "cloud_deploy/architectures/kubernetes/architecture.env")
+				appendFile(t, architecture, "DEPLOYMENT_PROTECTION_PROFILE=standard\n")
+				resolved, err := resolveDeploymentConfig(workspace, cfg.Environment, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				*cfg = resolved
+			}, true)
 		} else {
 			parent = newUnifiedOpenBaoParentFixture(t, image, true)
 		}
@@ -791,7 +801,7 @@ func runSecondSessionCandidateNativeJournal(t *testing.T, unified bool, currentC
 	thirdLeaf := *leafTemplate
 	thirdLeaf.SerialNumber = big.NewInt(102)
 	if joined != nil {
-		thirdLeaf.NotAfter = time.Now().UTC().Add(5 * time.Minute).Truncate(time.Second)
+		thirdLeaf.NotAfter = time.Now().UTC().Add(joined.initialTTL).Truncate(time.Second)
 	}
 	thirdDER, err := x509.CreateCertificate(rand.Reader, &thirdLeaf, issuer, &key.PublicKey, signer)
 	if err != nil {

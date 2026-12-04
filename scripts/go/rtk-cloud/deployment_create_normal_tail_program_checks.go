@@ -67,6 +67,7 @@ func createNormalTailProgramChecks(ctx context.Context, cfg deploymentConfig, h 
 				return err
 			}
 			store := c.Store
+			store.selectedConfig = &c.Configuration
 			store.checkRuntime = c.newCheckRuntime(ctx)
 			store.checkRuntime.preflightPlan = preview
 			if err := verifySecretStoreK8SBindings(store); err != nil {
@@ -90,6 +91,7 @@ func createNormalTailProgramChecks(ctx context.Context, cfg deploymentConfig, h 
 		},
 		"deployment.compatibility": func(ctx context.Context) error {
 			store := c.Store
+			store.selectedConfig = &c.Configuration
 			store.checkRuntime = c.newCheckRuntime(ctx)
 			if err := verifyEnvironmentReleaseSchemasForPlan(ctx, cfg, store, p.Release, preview, c.Backend.Read); err != nil {
 				return environmentSchemaQualificationError(err)

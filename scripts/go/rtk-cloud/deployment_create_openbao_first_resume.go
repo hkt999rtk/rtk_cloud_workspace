@@ -17,7 +17,7 @@ func resumeOpenBaoFirstInitialized(ctx context.Context, cfg deploymentConfig, st
 	bad := func() (environmentCreateBootstrapRuntime, func(), error) {
 		return runtime, stop, createProviderRecoveryBlock("original completed OpenBao-first material or recovery qualification is unavailable or changed")
 	}
-	if e == nil || out == nil || cfg.Environment != "dev" {
+	if e == nil || out == nil || !openBaoFirstRecoverySupportedEnvironment(cfg.Environment) {
 		return bad()
 	}
 	proof, err := loadOpenBaoFirstCheckpointProof(ctx, cfg, store, e, b, operator, proofSHA)
@@ -56,15 +56,13 @@ func resumeOpenBaoFirstInitialized(ctx context.Context, cfg deploymentConfig, st
 	if err != nil {
 		return bad()
 	}
-	definitions, err := renderEnvironmentCreateFoundationServices(cfg, &plan, store, operator, raw, management, transport, signer)
-	if err != nil {
-		return runtime, stop, err
-	}
 	runtime = environmentCreateBootstrapRuntime{ExecutionSHA256: e.Journal.PlanSHA256, Execution: e, Backend: b, OpenBao: bao}
 	apply := func(ctx context.Context, stage string, definitions []deploymentplan.Definition) error {
 		return applyEnvironmentCreateStage(ctx, cfg, store, &plan, e, stage, definitions, out)
 	}
-	if err := apply(withEnvironmentCreateBootstrapRuntime(ctx, runtime), "foundation-services", definitions); err != nil {
+	if err := applyEnvironmentCreateRenderedStage(withEnvironmentCreateBootstrapRuntime(ctx, runtime), e, "foundation-services", func() ([]deploymentplan.Definition, error) {
+		return renderEnvironmentCreateFoundationServices(cfg, &plan, store, operator, raw, management, transport, signer)
+	}, apply); err != nil {
 		return runtime, stop, err
 	}
 	return continueEnvironmentCreateAfterOpenBao(ctx, cfg, &plan, store, operator, e, apply, runtime, management)

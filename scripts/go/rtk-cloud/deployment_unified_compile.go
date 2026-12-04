@@ -59,6 +59,9 @@ func (s environmentDeploymentSnapshot) Digest(cfg deploymentConfig) string {
 // never invokes catalog initialization, imports live credentials or writes files.
 func withEnvironmentRenderInputs(cfg deploymentConfig, store secretStore, release environmentRelease, snapshot environmentDeploymentSnapshot, render func(map[string]string) error) error {
 	values := environmentConfigurationRenderValues(cfg)
+	if err := projectCoreMediaRenderInputs(cfg, snapshot.MediaStorage, values); err != nil {
+		return err
+	}
 	if err := projectAccountRegistrationCRLRefreshInputs(cfg.Environment, snapshot.Operator, values); err != nil {
 		return err
 	}
@@ -78,6 +81,7 @@ func environmentConfigurationRenderValues(cfg deploymentConfig) map[string]strin
 	values = appendMap(values, deploymentLegacyLKEValues(values, cfg.Environment))
 	values = appendMap(values, cfg.DNSValues)
 	values["CLOUD_ENV_NAME"] = cfg.Environment
+	projectConfiguredCoreMediaInputs(cfg, values)
 	return values
 }
 
@@ -186,6 +190,7 @@ func environmentDeploymentSnapshotDigest(ctx context.Context, cfg deploymentConf
 }
 
 func readEnvironmentDeploymentSnapshot(cfg deploymentConfig, store secretStore) (environmentDeploymentSnapshot, error) {
+	store.selectedConfig = &cfg
 	var snapshot environmentDeploymentSnapshot
 	if err := verifySecretStorePermissionsOnly(store); err != nil {
 		return snapshot, err
@@ -230,7 +235,7 @@ func readEnvironmentDeploymentSnapshot(cfg deploymentConfig, store secretStore) 
 	}
 	var otaStorage environmentOTAStorageObservation
 	var mediaStorage environmentOTAStorageObservation
-	if cfg.Values["VIDEO_STORAGE_SERVICE_REGISTRATION_ENABLED"] == "true" {
+	if environmentNeedsMediaStorage(cfg) {
 		mediaStorage, err = readMediaStorageObservation(cfg, store)
 		if err != nil {
 			return snapshot, err
@@ -360,7 +365,7 @@ func renderEnvironmentDeploymentTarget(ctx context.Context, cfg deploymentConfig
 			return nil, err
 		}
 	}
-	if cfg.Values["VIDEO_STORAGE_SERVICE_REGISTRATION_ENABLED"] == "true" {
+	if environmentNeedsMediaStorage(cfg) {
 		nextStep("deployment.inputs.media-storage")
 		snapshot.MediaStorage, err = observeMediaStorageForRender(ctx, cfg, store, snapshot.Operator, defaultDeploymentCredentialChecker())
 		if err != nil {
@@ -460,6 +465,17 @@ func compileRenderedEnvironmentDeploymentTarget(ctx context.Context, cfg deploym
 	var err error
 	definitions, runtimeDependencies, live := rendered.Definitions, rendered.RuntimeDependencies, rendered.Live
 	bindings, backend, store := rendered.Bindings, rendered.Backend, rendered.Store
+	if handoff, ok := createNormalTailHandoffFromContext(ctx); operation == "create" && ok {
+		original := handoff.Execution.Store
+		if store.ConfigRoot != original.ConfigRoot || store.Environment != original.Environment || store.Root != original.Root {
+			return nil, environmentCreateBlocker("deployment.create.target", "the rendered target uses a different environment store from the original execution")
+		}
+		// Recovery readers compare against the original execution's store.
+		// Individual snapshot reads bind cfg on their own local store copy.
+		store = original
+	} else {
+		store.selectedConfig = &cfg
+	}
 	release := rendered.Release
 	if operation == "upgrade" {
 		release, err = bindEnvironmentRetainedDevImages(store, release, live)
@@ -540,6 +556,7 @@ func compileRenderedEnvironmentDeploymentTarget(ctx context.Context, cfg deploym
 	if err != nil || fresh != configurationDigest {
 		return nil, &deploymentplan.Blocker{ID: "deployment.inputs.changed", Cause: "configuration or credential inputs changed or became unavailable during rendering", Next: "restore stable maintained settings and environment credentials, then repeat full preflight before deployment"}
 	}
+	definitions = bindEnvironmentWorkloadDependencies(definitions, cfg.Values["CLOUD_STACK_NAME"])
 	input := deploymentplan.Inputs{Environment: cfg.Environment, Stack: cfg.Values["CLOUD_STACK_NAME"], Operation: operation, ConfigurationSHA256: configurationDigest, ReleaseSHA256: deploymentplan.Digest(release), BindingsSHA256: deploymentplan.Digest(bindings)}
 	nextStep("deployment.plan.compile")
 	plan, err := deploymentplan.Compile(input, definitions, live, bindings.Owners)

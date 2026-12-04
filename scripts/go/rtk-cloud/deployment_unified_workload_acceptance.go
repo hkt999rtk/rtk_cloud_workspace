@@ -23,13 +23,82 @@ func (b environmentKubernetesBackend) CheckTargetWorkloads(ctx context.Context, 
 	if plan == nil || plan.Environment != b.Store.Environment || plan.Operation == "scoped" {
 		return targetWorkloadBlocker("", "complete selected environment plan required")
 	}
-	objects, err := b.TargetWorkloadInventory(ctx, plan)
-	if err != nil {
-		return targetWorkloadBlocker("", "complete native workload inventory is unavailable")
-	}
-	return verifyEnvironmentTargetWorkloads(ctx, plan, objects, func(ctx context.Context, image string) (map[string]bool, error) {
-		return environmentRuntimeImageDigests(ctx, b.Store, image)
+	return waitTargetWorkloadReadiness(ctx, b.RolloutTimeout, time.Second, func(ctx context.Context) error {
+		objects, err := b.TargetWorkloadInventory(ctx, plan)
+		if err != nil {
+			return targetWorkloadBlocker("", "complete native workload inventory is unavailable")
+		}
+		return verifyEnvironmentTargetWorkloads(ctx, plan, objects, func(ctx context.Context, image string) (map[string]bool, error) {
+			return environmentRuntimeImageDigests(ctx, b.Store, image)
+		})
 	})
+}
+
+// The rollout may become unready between its wait and this inventory read.
+// Re-read actual inventory within the selected rollout deadline; never accept
+// a failed probe, changed owner, image mismatch or unavailable evidence.
+func waitTargetWorkloadReadiness(ctx context.Context, timeout, interval time.Duration, check func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if timeout <= 0 || interval <= 0 {
+		return check(ctx)
+	}
+	bounded, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var last error
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if bounded.Err() != nil {
+			if last != nil {
+				return last
+			}
+			return bounded.Err()
+		}
+		observed := check(bounded)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// A final inventory request can expire with the shared deadline. Keep
+		// the previous actual readiness observation instead of replacing it
+		// with a generic failure caused by that same deadline.
+		if bounded.Err() != nil && last != nil && targetWorkloadDeadlineObscuresFailure(observed) {
+			return last
+		}
+		last = observed
+		if last == nil {
+			return bounded.Err()
+		}
+		var blocker *deploymentplan.Blocker
+		if !errors.As(last, &blocker) || blocker.ID != "deployment.post-deploy.workloads" || blocker.Resource == "" || blocker.Cause != "owned Pod startup and approved immutable runtime image evidence could not be verified: container not running and ready" {
+			return last
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-bounded.Done():
+			timer.Stop()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return last
+		case <-timer.C:
+		}
+	}
+}
+
+// Only replace errors known to be an inventory request ending at the deadline.
+// A later concrete identity or image failure must always remain visible.
+func targetWorkloadDeadlineObscuresFailure(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var blocker *deploymentplan.Blocker
+	if !errors.As(err, &blocker) || blocker.ID != "deployment.post-deploy.workloads" || blocker.Resource != "" {
+		return false
+	}
+	return blocker.Cause == "selected native stage inventory is unavailable" || blocker.Cause == "complete native workload inventory is unavailable"
 }
 
 func targetWorkloadBlocker(resource, cause string) error {
@@ -244,6 +313,9 @@ func verifyEnvironmentTargetWorkloads(ctx context.Context, plan *deploymentplan.
 				continue
 			}
 			if err := verifyEnvironmentPodContainers(ctx, job, pod, cache, imageDigests); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return err
+				}
 				return targetWorkloadBlocker(owner, "completed Job startup and immutable image evidence could not be verified: "+environmentPodEvidenceFailureCause(err))
 			}
 			verifiedJobs[owner] = true
@@ -260,6 +332,9 @@ func verifyEnvironmentTargetWorkloads(ctx context.Context, plan *deploymentplan.
 			return targetWorkloadBlocker(owner, err.Error())
 		}
 		if err := verifyEnvironmentPodContainers(ctx, runtimeController, pod, cache, imageDigests); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
 			return targetWorkloadBlocker(owner, "owned Pod startup and approved immutable runtime image evidence could not be verified: "+environmentPodEvidenceFailureCause(err))
 		}
 		counts[owner]++
@@ -460,6 +535,14 @@ func verifyEnvironmentPodContainers(ctx context.Context, controller, pod deploym
 			}
 			if cache[image] == nil {
 				accepted, err := imageDigests(ctx, image)
+				// Keep canonical cancellation separate from private OCI failures.
+				// The readiness waiter can then retain its last actual observation.
+				if errors.Is(err, context.Canceled) {
+					return context.Canceled
+				}
+				if errors.Is(err, context.DeadlineExceeded) {
+					return context.DeadlineExceeded
+				}
 				if err != nil || len(accepted) == 0 {
 					message := ""
 					if err != nil {
@@ -566,6 +649,9 @@ func environmentRuntimeImageDigests(ctx context.Context, store secretStore, imag
 // Metadata clients may create Docker/Buildx state. Isolate both alongside the
 // frozen Kubernetes client and supply only canonical environment credentials.
 func environmentPrivateImageAccess(ctx context.Context, store secretStore) (string, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
 	if !filepath.IsAbs(store.Root) || !secretEnvironmentPattern.MatchString(store.Environment) {
 		return "", nil, errors.New("selected private environment store required")
 	}
@@ -596,6 +682,10 @@ func environmentPrivateImageAccess(ctx context.Context, store secretStore) (stri
 	toolCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	metadata, err := exec.CommandContext(toolCtx, "docker", "info", "--format", "{{json .ClientInfo.Plugins}}").Output()
 	cancel()
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return "", nil, err
+	}
 	var plugins []struct {
 		Name string
 		Path string

@@ -244,9 +244,6 @@ func createEnvironmentRetainStorageClass(ctx context.Context, cfg deploymentConf
 }
 
 func applyEnvironmentCreateStage(ctx context.Context, cfg deploymentConfig, store secretStore, parent *environmentCreatePlan, execution *environmentCreateExecution, stage string, definitions []deploymentplan.Definition, out io.Writer) error {
-	if len(definitions) == 0 {
-		return environmentCreateBlocker("deployment.create.stage", "an enabled Kubernetes stage has no concrete exact resource bodies: "+stage)
-	}
 	plan, err := readEnvironmentCreateStageInput(store, execution, stage)
 	if err != nil {
 		return err
@@ -257,14 +254,6 @@ func applyEnvironmentCreateStage(ctx context.Context, cfg deploymentConfig, stor
 		if err != nil {
 			return err
 		}
-	}
-	qualifiedOwners, err := environmentCreateQualifiedStageOwners(ctx, execution, stage, definitions)
-	if err != nil {
-		return err
-	}
-	definitions, err = projectEnvironmentCreateCustodyStage(ctx, cfg, store, parent, execution, definitions, plan)
-	if err != nil {
-		return err
 	}
 	raw, err := readBoundedEnvironmentFile(store.KubeconfigPath(), true)
 	if err != nil {
@@ -285,6 +274,23 @@ func applyEnvironmentCreateStage(ctx context.Context, cfg deploymentConfig, stor
 			}
 			return unsealEnvironmentCreateOpenBaoRestart(ctx, cfg, store, runtime, pod)
 		}
+	}
+	if entry != nil && entry.State == "completed" {
+		// Completed stages are authenticated historical inputs, not templates to
+		// render with a later session. The common executor rechecks maintained
+		// inputs, original owners and every recorded successor without new writes.
+		return executeCompiledEnvironmentCreateStage(ctx, cfg, store, parent, execution, stage, plan, native, out)
+	}
+	if len(definitions) == 0 {
+		return environmentCreateBlocker("deployment.create.stage", "an enabled Kubernetes stage has no concrete exact resource bodies: "+stage)
+	}
+	qualifiedOwners, err := environmentCreateQualifiedStageOwners(ctx, execution, stage, definitions)
+	if err != nil {
+		return err
+	}
+	definitions, err = projectEnvironmentCreateCustodyStage(ctx, cfg, store, parent, execution, definitions, plan)
+	if err != nil {
+		return err
 	}
 	var live []deploymentplan.Object
 	if plan == nil {
@@ -344,11 +350,16 @@ func executeCompiledEnvironmentCreateStage(ctx context.Context, cfg deploymentCo
 	}
 	var backend environmentCreateKubernetesBackend
 	var err error
-	if stage == "workload" || stage == createWorkloadImageForwardStage {
+	entry := createOpenBaoACKCompletionEntry(execution.Journal, "kubernetes/"+stage)
+	if entry != nil && entry.State == "completed" {
+		// Historical owner verification needs neither temporary producer readiness
+		// nor an active bootstrap runtime. Ordinary fence/history checks still run.
+		backend = environmentCreateKubernetesBackend{environmentKubernetesBackend: native, execution: execution, cfg: cfg, store: store, stagePlanSHA256: plan.SHA256()}
+	} else if environmentCreateWorkloadStage(stage) {
 		err = runEnvironmentProgress(ctx, out, "deployment.create.preparations.completion", func(ctx context.Context) error {
 			objects, err := native.Inventory(ctx, plan.Stack)
 			if err != nil {
-				return err
+				return environmentFenceFailure(err, "deployment.inventory", "current Kubernetes inventory could not be read or decoded")
 			}
 			backend, err = newEnvironmentCreateStageReadinessBackend(ctx, cfg, store, execution, stage, plan, native, objects)
 			return err
@@ -396,10 +407,6 @@ func executeCompiledEnvironmentCreateStage(ctx context.Context, cfg deploymentCo
 				return err
 			}
 		}
-		objects, err := native.TargetWorkloadInventory(ctx, p)
-		if err != nil {
-			return targetWorkloadBlocker("", "selected native stage inventory is unavailable")
-		}
 		var ownerProof []map[string]string
 		if stage == "normal-redis-durable-target" {
 			owners, err := environmentRedisTargetPodOwners(store, p)
@@ -408,41 +415,19 @@ func executeCompiledEnvironmentCreateStage(ctx context.Context, cfg deploymentCo
 			}
 			ownerProof = []map[string]string{owners}
 		}
-		runtimePlan, err := freshPreparationRuntimePlan(p, backend.completedPreparations)
-		if err != nil {
-			return err
-		}
-		// Original resources remain native verified. Only runtime health and its
-		// descendants use the authenticated application workload view.
-		for _, resource := range p.Resources {
-			uid := backend.completedPreparations[resource.ID]
-			if uid == "" {
-				continue
-			}
-			var actual deploymentplan.Object
-			for _, object := range objects {
-				if deploymentplan.ID(object) == resource.ID {
-					actual = object
-					break
-				}
-			}
-			if actual == nil || deploymentplan.Map(actual["metadata"])["uid"] != uid || !deploymentplan.Matches(resource.Desired, actual) {
-				return environmentCreateBootstrapBlocker("completed preparation owner or body changed before workload acceptance: " + resource.ID)
-			}
-		}
-		return verifyEnvironmentTargetWorkloads(ctx, runtimePlan, environmentCreateStageInventory(runtimePlan, objects), func(ctx context.Context, image string) (map[string]bool, error) {
+		return acceptEnvironmentCreateStageWorkloads(ctx, native.RolloutTimeout, time.Second, p, backend.completedPreparations, ownerProof, native.TargetCreateStageWorkloadInventory, func(ctx context.Context, image string) (map[string]bool, error) {
 			return environmentRuntimeImageDigests(ctx, store, image)
-		}, ownerProof...)
+		})
 	}
 	var phaseFences []deploymentplan.PhaseFence
-	if stage == "workload" || stage == createWorkloadImageForwardStage {
+	if environmentCreateWorkloadStage(stage) {
 		phaseFences = append(phaseFences, func(ctx context.Context, p *deploymentplan.Plan) (map[string]deploymentplan.Object, error) {
 			if err := fence(ctx, p); err != nil {
 				return nil, err
 			}
 			objects, err := native.Inventory(ctx, p.Stack)
 			if err != nil {
-				return nil, err
+				return nil, environmentFenceFailure(err, "deployment.inventory", "current Kubernetes inventory could not be read or decoded")
 			}
 			observed := make(map[string]deploymentplan.Object, len(objects))
 			for _, object := range objects {
@@ -473,6 +458,39 @@ func environmentCreateStageBindingsSHA(stage string, definitions []deploymentpla
 
 // Stage acceptance verifies planned controllers and their actual descendants.
 // It cannot certify the whole environment; full acceptance follows bootstrap.
+// Re-read actual stage inventory when a Pod is still starting, using the same
+// environment-defined deadline and strict acceptance as the unified upgrade.
+func acceptEnvironmentCreateStageWorkloads(ctx context.Context, timeout, interval time.Duration, plan *deploymentplan.Plan, completed map[string]string, ownerProof []map[string]string, inventory func(context.Context, *deploymentplan.Plan) ([]deploymentplan.Object, error), images func(context.Context, string) (map[string]bool, error)) error {
+	runtimePlan, err := freshPreparationRuntimePlan(plan, completed)
+	if err != nil {
+		return err
+	}
+	return waitTargetWorkloadReadiness(ctx, timeout, interval, func(ctx context.Context) error {
+		objects, err := inventory(ctx, plan)
+		if err != nil {
+			return targetWorkloadBlocker("", "selected native stage inventory is unavailable")
+		}
+		// Completed enrollment owners must still be original on every observation.
+		for _, resource := range plan.Resources {
+			uid := completed[resource.ID]
+			if uid == "" {
+				continue
+			}
+			var actual deploymentplan.Object
+			for _, object := range objects {
+				if deploymentplan.ID(object) == resource.ID {
+					actual = object
+					break
+				}
+			}
+			if actual == nil || deploymentplan.Map(actual["metadata"])["uid"] != uid || !deploymentplan.Matches(resource.Desired, actual) {
+				return environmentCreateBootstrapBlocker("completed preparation owner or body changed before workload acceptance: " + resource.ID)
+			}
+		}
+		return verifyEnvironmentTargetWorkloads(ctx, runtimePlan, environmentCreateStageInventory(runtimePlan, objects), images, ownerProof...)
+	})
+}
+
 func environmentCreateStageInventory(plan *deploymentplan.Plan, objects []deploymentplan.Object) []deploymentplan.Object {
 	selected := map[string]bool{}
 	live := map[string]deploymentplan.Object{}

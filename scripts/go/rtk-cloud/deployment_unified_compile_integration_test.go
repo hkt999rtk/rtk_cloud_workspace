@@ -22,6 +22,9 @@ func TestCompleteCompilerUsesMaintainedCatalogAndFencesNativeSnapshot(t *testing
 			settings, _, _ := completeEnvironmentRenderFixture(environment)
 			settings["MQTT_FOUNDATION_REGISTRATION_ENABLED"], settings["ACCOUNT_MANAGER_SERVICE_REGISTRATION_ENABLED"] = "true", "true"
 			settings["SHADOW_WORKER_REGISTRATION_ENABLED"] = "true"
+			// Supply the same explicit email origins and private credential shapes
+			// as the maintained runtime-dependency fixture, before resolving cfg.
+			appendFile(t, filepath.Join(cfg.EnvironmentRoot, "environment.env"), "AUTH_TOKEN_BASE_URL=https://admin."+environment+".example.test\nSENDMAIL_HTTP_BASE_URL=https://sm.realtekconnect.com\n")
 			profile := "standard"
 			if environment == "prod" {
 				profile = "production"
@@ -114,8 +117,13 @@ func TestCompleteCompilerUsesMaintainedCatalogAndFencesNativeSnapshot(t *testing
 					t.Fatal(err)
 				}
 			}
-			for _, key := range []string{"GHCR_PULL_USERNAME", "GHCR_PULL_TOKEN"} {
+			for _, key := range []string{"GHCR_PULL_USERNAME", "GHCR_PULL_TOKEN", "SENDMAIL_HTTP_BEARER_TOKEN"} {
 				if err := store.write("operator/env/"+key, []byte("isolated-registry-fixture"), true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, id := range []string{"email-outbox-encryption", "payment-reference-encryption"} {
+				if err := store.write("runtime/"+id, []byte(base64.StdEncoding.EncodeToString([]byte(strings.Repeat("a", 32)))), true); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -126,6 +134,23 @@ func TestCompleteCompilerUsesMaintainedCatalogAndFencesNativeSnapshot(t *testing
 				if strings.HasPrefix(key, "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_") {
 					delete(deploymentplan.Map(secret["data"]), key)
 				}
+			}
+			// Core clip upload consumes the selected allocated media target even
+			// when the independent VideoStorage role is disabled. Observe that
+			// exact target through the read-only synthetic provider, and keep the
+			// same provider available for the full compiler's fresh metadata GET.
+			endpoint, missing := "isolated-media-"+environment+".example.invalid", false
+			provider, checker := mediaTestProvider(t, cfg, &endpoint, &missing)
+			t.Setenv("RTK_CLOUD_LINODE_API_ROOT", provider.URL)
+			if err := store.write("operator/env/LINODE_TOKEN", []byte("isolated-original-media-provider"), true); err != nil {
+				t.Fatal(err)
+			}
+			operator, err := store.readOperator()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := observeMediaStorageForRender(t.Context(), cfg, store, operator, checker); err != nil {
+				t.Fatal("selected maintained media observation unavailable", err)
 			}
 			snapshot, err := readEnvironmentDeploymentSnapshot(cfg, store)
 			if err != nil {

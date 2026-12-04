@@ -39,6 +39,37 @@ failure classes and numeric run/artifact IDs remain publication diagnostics and
 must not be relabelled as environment-setting drift. No alternate credential,
 source revision, artifact or image version is selected.
 
+The native ceremony HTTP boundary distinguishes proven non-execution from an
+ambiguous operation result. Only the exact complete403 listener guard responses
+`Service identity denied` and `management identity denied` precede handler
+dispatch. One10-second trust-sweep wait under the original deadline and a fresh
+original-owner check may repeat that exact unexecuted request. Other mutation
+failures are not covered by this transport policy. Native finalizer403 recovery
+instead reads the original registry: same sealed/genuinely-expired session,
+full installations, original issuer/root, and the original operator's exact
+bootstrap-leaf revocation with the native finalization reason. A current signed
+CRL covering that serial and its full consumer ACKs permit the existing single
+same-session continuation. Missing, foreign or uncertain evidence still stops.
+
+In the isolated official-script harness, the native Account HTTP transport
+writes bounded failed-response copies to its private migration-controller root
+`account-http/response-*.log`. The existing native failure retainer copies them
+into the isolated evidence directory as `native-diagnostic-*.log`. An HTTP-only
+selector also retains recovered failures as `native-account-http-response-*.log`
+when the full flow passes, without Docker inspection or unrelated logs. It preserves
+upstream status, headers, complete body and request count; records no request
+headers, query or body; and creates no identity, ACK or completion evidence.
+Directories use0700 and files0600. Real environments use their canonical stores.
+
+The same isolated Kubernetes model publishes `kube-root-ca.crt` from its original
+API CA when a Namespace is actually created. Private controller configuration
+and original Namespace/ConfigMap UID bindings live in
+`<isolated Kubernetes inventory>/.namespace-ca.json`; projected token volumes
+read that exact inventory ConfigMap. Binding the API, dry-run, GET and replace
+never create or restore the ConfigMap. Missing or changed ownership/CA bytes
+fail projection. This models a Kubernetes control-plane output; it generates no
+RTK Root, permanent service identity, ACK or deployment completion receipt.
+
 The separate `deployment.execution.surge-capacity` prerequisite covers changed
 singleton Deployment templates using RollingUpdate with zero effective
 `maxUnavailable` and positive `maxSurge`. Fresh native Node and all-namespace Pod
@@ -118,10 +149,18 @@ fresh inventory must confirm creation. Failed inventory, permission, creation or
 readback is NO-GO. This bounded provisioning step does not migrate objects,
 replace credentials or create cutover receipts. Other provider probes remain
 read-only. Explicit cutover configurations retain their separate lifecycle gates.
-An existing-environment `upgrade` with enabled independent VideoStorage instead
-requires its original selected media allocation. Its compiler records a read-only
-provider observation; missing or changed allocation is NO-GO and cannot trigger
-replacement bucket creation. The original `create` preparation path is retained.
+An existing-environment `upgrade` that consumes media through Core direct clip
+upload or independent VideoStorage requires its original selected allocation.
+The shared compiler records a read-only provider observation; missing or changed
+allocation is NO-GO and cannot trigger replacement bucket creation. The original
+`create` preparation path is retained. Core bucket, region and prefix are derived
+from the selected structured storage target in the common render context; the
+executable endpoint comes from the validated same-target observation. Fresh
+preallocation carries known intent without inventing an endpoint or evidence of
+allocation. Creation records actual provider metadata before application rendering,
+and recovery reads that original canonical observation. Typed rendering does not
+read a materialized `stack.env`; feature flags, credentials and identity stay fixed.
+Unselected media consumers acquire no new allocation prerequisite.
 
 ### Local configuration and deployment state ownership
 
@@ -289,6 +328,13 @@ absence proceeds to exact-source formal CI resolution and staged create
 qualification. The create plan freezes provider requests and native bootstrap
 recipes; future Kubernetes UIDs and generated identity are excluded from preflight.
 Neither mode restores archived identity or switches operations automatically.
+
+Fresh-create planning validates the final Controller's maintained process
+policy through the same pure validator as ordinary target rendering, before
+native templates or runtime outputs are consumed. This checks configured CRL
+workers, trust domains, consumer rosters and authentication policy without
+requiring future identities or ACKs and without changing environment settings.
+Initial bootstrap listeners retain their phase-specific worker settings.
 
 Fresh-create planning also validates the complete maintained consumer catalog
 before native allocation. It renders the same workload, support and runtime
@@ -541,6 +587,27 @@ CA; cluster-scoped ingress objects carry the stack label for native discovery.
 Missing recorded material, conflicting owners or changed identity stop the stage.
 
 Producer/consumer paths beneath the canonical selected environment store are:
+The native ceremony process producer also creates
+`deployment/diagnostics/pkiceremony-*/stdout.log` and `stderr.log` before each
+invocation. Operator troubleshooting and isolated failure-evidence retention
+consume these private0700/0600 files. Each attempt has its own directory; original
+ceremony outputs and earlier logs are never overwritten. Public failures name
+only the relative diagnostic directory. Diagnostic bytes do not constitute a
+ceremony, authorization, signing receipt or deployment completion.
+
+
+Initialized OpenBao-first continuation uses the same six create qualification
+requirements and the same ordinary active create artifact. Its target/provider
+evidence verifies the original allocated owners instead of requiring their
+absence. Source-only evidence at
+`deployment/create/openbao-first-checkpoint/<proof-sha256>/proof.json`, selected
+by the adjacent `active.json`, is produced by complete preflight and consumed by
+the original create executor through the ordinary artifact's bootstrap gate.
+It never authorizes execution by itself. Dev, staging and prod select the same
+modern flow from their maintained settings; legacy checkpoint profiles retain
+their explicit compatibility boundaries. All paths are relative to the selected
+canonical environment store with 0700 directories and 0600 files.
+
 `deployment/create/preflight/<plan-sha256>/qualification-*/artifact.json` for
 preflight's immutable plan, formal publication provenance and expiring gates;
 `deployment/create/executions/<plan-sha256>/execution-*/journal.json` for admitted
@@ -554,6 +621,18 @@ issuer lineage to `pki/<domain>/issuer.json` and keeps encrypted root custody in
 the domain's declared private paths. `operator/ssh/id_ed25519` and its `.pub`
 companion are explicitly supplied initial deployment identity for edge/TURN
 management, not generated by preflight. Every directory is 0700 and file 0600.
+Original-plan consumers for completion and image continuation use the shared
+admitted-generation reader: it authenticates the journal's exact artifact digest
+against either the immutable fresh-create artifact above or its explicitly
+admitted provider-recovery qualification. A newer active preflight pointer or
+expired qualification does not replace the original execution's provenance.
+These reads neither manufacture a recovery artifact nor authorize a new run.
+Retained bootstrap custody, server-export custody and post-enrollment product
+holders use indefinite quiescent sleep after any real initialization. Their exact
+owned retirement ends the process; an unrelated one-hour exit cannot truncate
+an authorized bootstrap/recovery. Historical readers still accept the exact old
+holder recipe. Native execution diagnostics preserve a matching owner's failure
+and fall through to another actor adapter only when no original owner matched.
 Fresh worker naming persists its native instance/class/ordinal bindings at
 `deployment/adapters/lke/worker-labels.json` before the fenced executor changes
 display labels. Naming recovery consumes those original bindings and genuine

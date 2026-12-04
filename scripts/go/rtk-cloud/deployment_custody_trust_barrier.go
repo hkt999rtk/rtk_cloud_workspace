@@ -107,15 +107,25 @@ func publishAndWaitEnvironmentCreateCustodyTrust(ctx context.Context, cfg deploy
 	defer timer.Stop()
 	for {
 		if err := runtime.Execution.Check(bounded); err != nil {
-			return err
+			return environmentCustodyProjectionWaitError(ctx, bounded, err)
 		}
 		if err := checkEnvironmentCustodyTransportProjection(bounded, runtime.Custody, snapshot, runtime.Backend.command); err == nil {
 			return nil
 		}
 		select {
 		case <-bounded.Done():
-			return environmentCreateBootstrapBlocker("published OpenBao transport snapshot has not reached original running clients within the selected rollout deadline")
+			return environmentCustodyProjectionWaitError(ctx, bounded, bounded.Err())
 		case <-timer.C:
 		}
 	}
+}
+
+func environmentCustodyProjectionWaitError(parent, bounded context.Context, err error) error {
+	if parent.Err() != nil {
+		return parent.Err()
+	}
+	if bounded.Err() != nil {
+		return environmentCreateBootstrapBlocker("published OpenBao transport snapshot has not reached original running clients within the selected rollout deadline")
+	}
+	return err
 }

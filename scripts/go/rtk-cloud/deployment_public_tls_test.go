@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
@@ -88,6 +89,8 @@ type publicTLSACMEServer struct {
 	afterAccept                 func(int)
 	accepts                     map[int]int
 	drift                       bool
+	accountThumbprint           string
+	verifyDNS01                 func(map[string]string) error
 }
 
 func newPublicTLSACMEServer(t *testing.T, dns *publicTLSFakeDNS, hosts []string) *publicTLSACMEServer {
@@ -144,6 +147,19 @@ func (s *publicTLSACMEServer) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case r.URL.Path == "/account":
+		if s.verifyDNS01 != nil {
+			protected, decodeErr := base64.RawURLEncoding.DecodeString(envelope.Protected)
+			var header struct {
+				JWK map[string]string `json:"jwk"`
+			}
+			if decodeErr != nil || json.Unmarshal(protected, &header) != nil || len(header.JWK) != 4 || header.JWK["kty"] != "EC" || header.JWK["crv"] != "P-256" || header.JWK["x"] == "" || header.JWK["y"] == "" {
+				w.WriteHeader(400)
+				return
+			}
+			canonical, _ := json.Marshal(header.JWK)
+			thumbprint := sha256.Sum256(canonical)
+			s.accountThumbprint = base64.RawURLEncoding.EncodeToString(thumbprint[:])
+		}
 		s.accounts++
 		w.Header().Set("Location", s.server.URL+"/account/1")
 		w.WriteHeader(http.StatusCreated)
@@ -207,9 +223,26 @@ func (s *publicTLSACMEServer) serve(w http.ResponseWriter, r *http.Request) {
 			s.accepts = map[int]int{}
 		}
 		s.accepts[i]++
-		for _, h := range s.hosts {
-			if len(s.dns.values[h]) < 2 {
-				s.t.Error("challenge accepted before complete genuine TXT batch publication")
+		if s.verifyDNS01 != nil {
+			expected := map[string]string{}
+			for index, host := range s.hosts {
+				token := fmt.Sprint("token-", index)
+				if s.orders > 1 {
+					token += fmt.Sprintf("-attempt-%d", s.orders)
+				}
+				digest := sha256.Sum256([]byte(token + "." + s.accountThumbprint))
+				expected[host] = base64.RawURLEncoding.EncodeToString(digest[:])
+			}
+			if s.accountThumbprint == "" || s.verifyDNS01(expected) != nil {
+				w.WriteHeader(400)
+				_, _ = io.WriteString(w, `{"type":"urn:ietf:params:acme:error:unauthorized","detail":"actual DNS-01 batch is not published"}`)
+				return
+			}
+		} else {
+			for _, h := range s.hosts {
+				if len(s.dns.values[h]) < 2 {
+					s.t.Error("challenge accepted before complete genuine TXT batch publication")
+				}
 			}
 		}
 		if s.failValidation {
@@ -266,7 +299,7 @@ func (s *publicTLSACMEServer) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func publicTLSProtocolFixture(t *testing.T) (deploymentConfig, secretStore, *environmentCreateExecution, []deploymentplan.Definition, *environmentPublicTLSPlan, environmentPublicTLSOps, *publicTLSACMEServer, *normalTailE2EBackend, func(context.Context, deploymentplan.Definition) (string, error)) {
+func publicTLSProtocolFixture(t *testing.T, selected ...deploymentConfig) (deploymentConfig, secretStore, *environmentCreateExecution, []deploymentplan.Definition, *environmentPublicTLSPlan, environmentPublicTLSOps, *publicTLSACMEServer, *normalTailE2EBackend, func(context.Context, deploymentplan.Definition) (string, error)) {
 	t.Helper()
 	cfg, store, operator, a := createStateFixture(t, "dev")
 	e, err := startEnvironmentCreateExecution(t.Context(), cfg, a, operator, time.Now().UTC())
@@ -286,6 +319,26 @@ func publicTLSProtocolFixture(t *testing.T) (deploymentConfig, secretStore, *env
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(selected) == 1 {
+		cfg = selected[0]
+		operator, readErr := store.readOperator()
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		err = withEnvironmentRenderValues(store, environmentRelease{}, environmentDeploymentSnapshot{Operator: operator}, environmentConfigurationRenderValues(cfg), func(values map[string]string) error {
+			routes := lkePublicHTTPSBaseRoutes(values)
+			if logger := lkeCloudLoggerPlannedRoute(values); logger.Host != "" {
+				routes = append(routes, logger)
+			}
+			var renderErr error
+			defs, renderErr = decodeEnvironmentCreateManifests(lkePublicHTTPSIngressManifests(values, routes)...)
+			return renderErr
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	bindings := environmentIdentityBindings{Environment: "dev", Stack: e.Journal.Stack, Owners: map[string]string{}}
 	p, err := prepareEnvironmentPublicTLS(t.Context(), cfg, store, defs, nil, bindings)
 	if err != nil {
