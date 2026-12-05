@@ -320,11 +320,8 @@ func checkEnvironmentCoreMQTTTransport(ctx context.Context, p *deploymentplan.Pl
 						return coreMQTTTransportBlocker(deploymentplan.ID(d.Object), "Service client CRL manifest is empty or malformed")
 					}
 					for _, entry := range entries {
-						if !coreMQTTIdentityFile(d.Object, c, entry.StatePath) {
-							return coreMQTTTransportBlocker(deploymentplan.ID(d.Object), "Service client CRL state is outside the original writable identity PVC")
-						}
-						if !coreCRLParentPrepared(d.Object, c, entry.StatePath) {
-							return coreIdentityPermissionBlocker(d.Object, "Service CRL persistence parent is not covered by the reviewed directory permission initializer")
+						if err := validateCoreServiceCRLState(d.Object, c, entry.StatePath); err != nil {
+							return err
 						}
 					}
 				}
