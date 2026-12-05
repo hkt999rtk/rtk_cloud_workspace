@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -155,6 +156,40 @@ func TestCreateRecoveryPreflightDispatchPreservesOriginalIdentityAndFullEvidence
 			}
 			if mode == "native-failure" && !strings.Contains(out.String(), "original executor is running") {
 				t.Fatal("native ownership diagnostic lost")
+			}
+			assertRecoveryOriginalFiles(t, store, files)
+		})
+	}
+}
+
+func TestCreateRecoveryPreflightReportsNativeBlocker(t *testing.T) {
+	for _, tc := range []struct{ id, resource, cause, publicResource string }{
+		{"deployment.create.dns", "DNS/api.dev.example.test/A", "DNS provider read failed", "DNS/api.dev.example.test/A"},
+		{"deployment.compatibility.schema", "Database/rtk_billing", "required schema version missing", "Database/rtk_billing"},
+		{"deployment.rollout.timeout", "/private/operator/state", "readiness deadline exceeded", ""},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			cfg, store, _, o, files := recoveryPreflightFixture(t)
+			var out bytes.Buffer
+			report := unifiedDeploymentReport{Environment: "dev"}
+			err := runCreateRecoveryPreflightWithRunner(t.Context(), cfg, o, &report, &out, &out, func(context.Context, []string, io.Writer, io.Writer) error {
+				return fmt.Errorf("private-adapter-detail: %w", &deploymentplan.Blocker{ID: tc.id, Resource: tc.resource, Cause: tc.cause, Next: "inspect original evidence"})
+			})
+			var saved unifiedDeploymentReport
+			if err == nil || readExecutionJSON(filepath.Join(store.Root, "deployment/reports/create-recovery-preflight.json"), &saved) != nil || saved.Decision != "NO-GO" || len(saved.Gates) != 1 {
+				t.Fatal("missing stored NO-GO report", err)
+			}
+			row := saved.Gates[0]
+			if row.ID != "deployment.create.recovery.preflight" || row.CheckID != tc.id || row.Resource != tc.publicResource || row.Cause != tc.cause || row.Next != "inspect original evidence" || row.Status != "BLOCKED" || !row.Required {
+				t.Errorf("unexpected stored gate: %+v", row)
+			}
+			for _, want := range []string{row.ID, tc.id, tc.cause, tc.publicResource} {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("output missing %q", want)
+				}
+			}
+			if strings.Contains(out.String(), "private-adapter-detail") || strings.Contains(out.String(), "/private/operator/state") {
+				t.Fatal("private details in diagnostic")
 			}
 			assertRecoveryOriginalFiles(t, store, files)
 		})

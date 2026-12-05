@@ -761,6 +761,9 @@ func emitUnifiedDeploymentReport(out, diagnostics io.Writer, path string, report
 			fmt.Fprintf(out, "  %s rollout health pending: %s\n", row.ID, strings.Join(row.PendingRolloutHealth, ", "))
 		}
 		if row.Status != "PASS" {
+			if row.CheckID != "" && row.CheckID != row.ID {
+				fmt.Fprintf(out, "  check: %s\n", row.CheckID)
+			}
 			if resource := safeDeploymentDiagnosticResource(row.Resource); resource != "" {
 				fmt.Fprintf(out, "  resource: %s\n", resource)
 			}

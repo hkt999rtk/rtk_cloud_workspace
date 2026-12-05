@@ -164,7 +164,17 @@ func verifyIsolatedCompleteScriptLifecycle(t *testing.T, store secretStore, cfg 
 		}
 		args := append([]string{"create"}, common...)
 		args = append(args, "--confirm", cfg.Values["CLOUD_STACK_NAME"], "--plan-sha256", active.PlanSHA256, "--timeout", isolatedLifecycleExecutionTimeout)
+		started := time.Now()
 		output, runErr = runIsolatedLifecycleScript(t, root, profile, env, "deploy-environment.sh", args...)
+		finished := time.Now()
+		var observed environmentCreateJournal
+		if err := readEnvironmentPreflightJSON(journalPath, &observed); err == nil && observed.OwnerToken == original.OwnerToken && observed.PlanSHA256 == original.PlanSHA256 {
+			var timing strings.Builder
+			writeIsolatedResumeTiming(&timing, observed.Entries, started, finished)
+			t.Log(timing.String())
+		} else {
+			t.Log("isolated resume timing unavailable: cannot attribute entries to original journal")
+		}
 	}
 	if err := isolatedLifecycleCreateDecision(output, runErr); err != nil {
 		t.Fatal(err)

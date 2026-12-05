@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -416,6 +417,16 @@ func TestOriginalCreateDNSQualificationPreservesExactKnownPublication(t *testing
 			want := mode == "unstarted" || mode == "completed" || mode == "allocated" || mode == "outside-owned-free"
 			if (err == nil) != want {
 				t.Fatal("unexpected original DNS qualification", mode, err)
+			}
+			if mode == "changed-address" || mode == "denied" {
+				wantCause := "recorded DNS target changed"
+				if mode == "denied" {
+					wantCause = "cannot read authoritative DNS record"
+				}
+				var b *deploymentplan.Blocker
+				if !errors.As(err, &b) || b.Resource != "DNS/"+first.Name+"/"+first.Type || !strings.Contains(b.Cause, wantCause) {
+					t.Fatalf("missing DNS diagnostic for %s: %v", mode, err)
+				}
 			}
 			if f.puts != puts || !reflect.DeepEqual(before, createBootstrapStateSnapshot(t, f.store.Root)) {
 				t.Fatal("qualification changed original DNS or receipt state")

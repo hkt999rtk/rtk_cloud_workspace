@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -38,8 +39,15 @@ func TestConfiguredContinuationReadsCompletedSchemaWithoutReplayingJob(t *testin
 					t.Fatal(err)
 				}
 				resource := deploymentplan.Resource{ID: deploymentplan.ID(f.job.Object), Desired: f.job.Object, Action: "retain", Phase: "migration", UID: uid}
-				if err := backend.Wait(t.Context(), resource); (err == nil) != (mode == "complete") {
+				err = backend.Wait(t.Context(), resource)
+				if (err == nil) != (mode == "complete") {
 					t.Fatal("retained completed schema readback", err)
+				}
+				if mode == "missing-version" {
+					var blocker *deploymentplan.Blocker
+					if !errors.As(err, &blocker) || blocker.ID != "deployment.compatibility.schema" || blocker.Resource != "Database/rtk_billing" || blocker.Cause != "selected image requires 1 unapplied owner migration(s)" {
+						t.Fatalf("missing schema diagnostic: %v", err)
+					}
 				}
 			})
 		}

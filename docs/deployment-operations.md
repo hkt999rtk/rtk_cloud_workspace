@@ -74,6 +74,49 @@ image build and CI duration are separate from the rollout duration.
 
 ## Deployment lifecycle regression
 
+### Diagnose a failed recovery check locally
+
+Read the failed gate in the selected environment's report. When the recovery
+preflight wraps a native blocker, its gate keeps `id=deployment.create.recovery.preflight`
+and reports the native ID in `check_id`. A create or enrollment path that emits
+the native gate directly puts that ID in `id`. Match the ID, cause and public
+resource when present. Several ownership checks share `deployment.create.recovery`.
+
+Run the relevant isolated Go test from `scripts/go`.
+
+```sh
+GOWORK=off go test ./rtk-cloud -count=1 -v -run '^TestOriginalCreateDNSQualificationPreservesExactKnownPublication$'
+```
+
+Substitute the exact test name from the table. Verify a named PASS and the
+expected subtests in the output. A skipped test or empty selection supplies
+no evidence. Use the selected service submodules at their pinned revisions.
+
+| Failure condition | Focused Go test | Read-only evidence for a live discrepancy |
+| --- | --- | --- |
+| Original DNS address, ownership or authoritative read | `TestOriginalCreateDNSQualificationPreservesExactKnownPublication` | Compare original routing intent/receipt and the provider's A, AAAA and CNAME readback. A provider error leaves ownership unknown. |
+| Completed schema migration | `TestConfiguredContinuationReadsCompletedSchemaWithoutReplayingJob` | Compare the original Job UID, selected migration source and committed versions in the original database. |
+| Completed MQTT preparation still waiting for Ready | `TestCreateCompletedPreparationReadinessUsesOriginalEnrollmentProof` | Verify the recorded producer UID, admitted body and completed enrollment evidence. Check current application readiness separately. |
+| Retired bootstrap Secret copy | `TestAcceptedStageHistoryRecognizesOnlyCompletedOriginalBootstrapCopyRetirement` | Verify the original UID and completed retirement receipt, then check that no replacement occupies the name. |
+| Ownership verification replays an accepted rollout | `TestAcceptedHistoryUsesOneFreshInventoryWithoutReplayingRollout` | Compare the accepted owner and authenticated successors with current inventory. |
+| Finalized PKI still demands temporary credentials | `TestFinalizedFreshContinuationUsesPermanentStateAfterCredentialAndPreparationRetirement` | Verify original finalization, retirement, acknowledgments and permanent output identities. |
+
+After a NO-GO, record the changed condition and its focused test or live
+readback. If the failure can only be observed end-to-end, record the new
+observation that will distinguish its possible causes. Group related verified
+fixes for candidate CI and the complete isolated lifecycle. The selected
+environment still requires its formal complete preflight before deployment.
+
+### Run the complete isolated lifecycle
+
+For a timed original-plan resume, the test event stream includes an
+`isolated resume wall=` summary. It ranks the three parent-journal phases
+with the most wall time, counts their completed entries in the resume window
+and reports time outside those entries. Intervals are clipped to the command
+window. Overlap is counted once within each phase and once for total coverage;
+the phase rows can overlap each other. A failed or open entry has no measured
+completion interval. Use the private progress log to investigate those gaps.
+
 The strict isolated lifecycle test driver is `scripts/test-deployment-lifecycle.sh
 --fixtures /absolute/path/to/native-fixtures`. The fixture directory contains
 `image-manifest.json`, a clean `source/` checkout matching that published Video

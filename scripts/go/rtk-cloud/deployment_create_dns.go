@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
 func environmentCreateDNSAdapter(cfg deploymentConfig, operator map[string]string) (dnsAdapter, dnsAdapterContext, error) {
@@ -102,21 +104,28 @@ func qualifyEnvironmentCreateDNSWithOriginal(ctx context.Context, cfg deployment
 		seen[record.Name] = true
 		for _, kind := range []string{"A", "AAAA", "CNAME"} {
 			current, err := adapter.GetRecordSet(ctx, local, zone, record.Name, kind)
-			if execution != nil {
-				if original, ok := known[record.Name]; ok && kind == original.Type {
-					if err != nil || !sameDNSValues(current.Values, original.Values) {
-						return createProviderRecoveryBlock("recorded DNS target changed: " + record.Name)
-					}
-					continue
+			blocker := func(cause string) error {
+				id := "deployment.create.dns"
+				if execution != nil {
+					id = "deployment.create.recovery"
 				}
-				if err != nil {
-					return err
+				return &deploymentplan.Blocker{ID: id, Resource: "DNS/" + record.Name + "/" + kind, Cause: cause,
+					Next: "compare the selected endpoint's routing intent, original receipt if present, and authoritative record set before repeating full preflight"}
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
 				}
-				if len(current.Values) != 0 {
-					return createProviderRecoveryBlock("unrecorded DNS owner is occupied: " + record.Name + "/" + kind)
+				return blocker("cannot read authoritative DNS record")
+			}
+			if original, ok := known[record.Name]; ok && kind == original.Type {
+				if !sameDNSValues(current.Values, original.Values) {
+					return blocker("recorded DNS target changed")
 				}
-			} else if err != nil || len(current.Values) != 0 {
-				return environmentCreateBlocker("deployment.create.dns", "a maintained or previously owned endpoint is occupied or cannot be read: "+record.Name+"/"+kind)
+				continue
+			}
+			if len(current.Values) != 0 {
+				return blocker("unrecorded DNS owner is occupied")
 			}
 		}
 	}
