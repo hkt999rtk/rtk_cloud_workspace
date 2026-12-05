@@ -247,6 +247,29 @@ func TestApplicationCRLInitializationAgainstFinalRenderedWorkloads(t *testing.T)
 			if err != nil {
 				t.Fatal("project workload fixture:", err)
 			}
+			logObject := createRecipeObject(t, projectedWorkloads, "Deployment/"+p.Stack+"-video-cloud/video-cloud-logingester")
+			logContainer := managedNamedField(environmentPKIPod(logObject)["containers"], "app")
+			for _, tc := range []struct{ domain, config, stateRole, otherRole string }{
+				{"mqtt", "pki-create-mqtt-consumer-trust", "mqtt-bundle-state", "service-state"},
+				{"service", "pki-create-service-consumer-crls", "service-state", "mqtt-bundle-state"},
+			} {
+				t.Run("upgrade-"+tc.domain, func(t *testing.T) {
+					cm := createRecipeObject(t, final, "ConfigMap/"+p.Stack+"-video-cloud/"+tc.config)
+					raw := deploymentplan.String(deploymentplan.Map(cm["data"])["crls.json"])
+					if err := validateEnvironmentLogCRLManifest(logObject, logContainer, raw, environment, tc.domain); err != nil {
+						t.Fatal("upgrade rejected the create manifest", err)
+					}
+					mounts := logContainer["volumeMounts"]
+					base := deploymentplan.String(managedNamedField(mounts, tc.stateRole)["mountPath"])
+					for _, wrongRole := range []string{tc.otherRole, "mqtt-pki-state"} {
+						wrongBase := deploymentplan.String(managedNamedField(mounts, wrongRole)["mountPath"])
+						wrong := strings.ReplaceAll(raw, base+"/", wrongBase+"/")
+						if wrong == raw || validateEnvironmentLogCRLManifest(logObject, logContainer, wrong, environment, tc.domain) == nil {
+							t.Fatalf("upgrade did not reject CRL paths on %s", wrongRole)
+						}
+					}
+				})
+			}
 			recoveryJobs, err := renderEnvironmentCreateApplicationCRLInitialization(t.Context(), cfg, p, runtime, service, projectedWorkloads, allowed)
 			if err != nil {
 				t.Fatal("recover projected workload manifests:", err)
