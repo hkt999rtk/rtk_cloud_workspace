@@ -35,7 +35,8 @@ Validation and results
 Provider access
   - Checks the configured media bucket; may create it if missing and
     no storage cutover is required.
-  - Other provider probes are read-only.
+  - Dev full upgrade renews CRLs only when they cannot cover its upgrade window.
+  - Use --read-only to skip CRL maintenance. Other provider probes are read-only.
   - No data migration or credential replacement.
 
 Required inputs

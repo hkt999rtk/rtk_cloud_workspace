@@ -33,6 +33,7 @@ type crlMaintenanceInventory struct {
 type crlMaintenanceOptions struct {
 	Environment, ClusterSHA string
 	Execute, Recover        bool
+	RenewBefore             time.Time
 	Now                     func() time.Time
 }
 type crlMaintenanceDependencies struct {
@@ -43,6 +44,7 @@ type crlMaintenanceDependencies struct {
 	Converge func(context.Context, crlMaintenanceInventory, map[string]createRootCRLRecord) error
 }
 type crlMaintenanceStatus struct {
+	UnconfirmedLease   *deploymentplan.LeaseOwner          `json:"unconfirmed_lease,omitempty"`
 	Environment        string                              `json:"environment"`
 	CheckedAt          time.Time                           `json:"checked_at"`
 	NextExpiry         time.Time                           `json:"next_expiry"`
@@ -128,6 +130,10 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 		o.Now = time.Now
 	}
 	now := o.Now().UTC().Truncate(time.Second)
+	renewBefore := o.RenewBefore
+	if renewBefore.IsZero() {
+		renewBefore = now.Add(crlMaintenanceLead)
+	}
 	status = crlMaintenanceStatus{Environment: o.Environment, CheckedAt: now}
 	var last crlMaintenanceStatus
 	if maintenanceRead(store, crlMaintenanceBase+"/status.json", &last) == nil && last.Environment == o.Environment {
@@ -176,7 +182,7 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 			status.NextExpiry = prior.NextUpdate
 		}
 		offline := issuer.Kind == "root" && issuer.Document["signer_provider"] == "offline"
-		due := !prior.NextUpdate.After(now.Add(crlMaintenanceLead))
+		due := !prior.NextUpdate.After(renewBefore)
 		if offline && due {
 			status.Due = true
 		}
@@ -186,7 +192,7 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 		if !prior.NextUpdate.After(now) && !o.Recover {
 			return status, errors.New("expired CRL requires explicit --recover")
 		}
-		if !offline {
+		if !offline || !o.RenewBefore.IsZero() && !due {
 			continue
 		}
 		relative := crlMaintenanceBase + "/issuers/" + issuer.ID + "/current.json"

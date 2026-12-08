@@ -62,11 +62,11 @@ if args[0]=='delete':
  body=json.load(sys.stdin)
  if body.get('preconditions')!={'uid':'original-cli-lease','resourceVersion':'1'}:sys.exit(76)
  event('lease-release')
- if fixture['mode']=='cleanup-failure':sys.exit(77)
+ if fixture['mode'] in ('cleanup-failure','query-and-cleanup-failure'):sys.exit(77)
  lease.unlink();emit({'status':'Success'});sys.exit(0)
 if args[0]=='exec':
  if 'json_agg(document' in joined:
-  if fixture['mode']=='query-failure':sys.exit(78)
+  if fixture['mode'] in ('query-failure','query-and-cleanup-failure'):sys.exit(78)
   emit([fixture['issuer']]);sys.exit(0)
  if "json_build_object('prior'" in joined:emit(fixture['snapshot']);sys.exit(0)
  if 'SELECT EXISTS' in joined:
@@ -104,7 +104,7 @@ func (w *maintenanceLockedStatusWriter) Write(raw []byte) (int, error) {
 }
 
 func TestCRLMaintenanceCLIOrchestratesLeaseStatusAndCleanup(t *testing.T) {
-	for _, mode := range []string{"read-only", "healthy", "healthy-long-window", "query-failure", "missing-ack", "cleanup-failure"} {
+	for _, mode := range []string{"read-only", "healthy", "healthy-long-window", "query-failure", "missing-ack", "cleanup-failure", "query-and-cleanup-failure"} {
 		t.Run(mode, func(t *testing.T) {
 			healthy := mode == "healthy" || mode == "healthy-long-window"
 			workspace := writeDeploymentFixture(t, "staging", "lke")
@@ -219,7 +219,13 @@ func TestCRLMaintenanceCLIOrchestratesLeaseStatusAndCleanup(t *testing.T) {
 				_ = lock.Close()
 			}
 			_, leaseErr := os.Stat(filepath.Join(dir, "lease.json"))
-			if mode == "cleanup-failure" {
+			if mode == "cleanup-failure" || mode == "query-and-cleanup-failure" {
+				if status.UnconfirmedLease == nil || status.UnconfirmedLease.UID != "original-cli-lease" || status.UnconfirmedLease.Holder == "" || !strings.Contains(status.Failure, "lease release unconfirmed") {
+					t.Fatal("missing exact lease evidence after release failed")
+				}
+				if mode == "query-and-cleanup-failure" && !strings.Contains(status.Failure, "selected native registry read failed") {
+					t.Fatal("lost the maintenance error when lease cleanup also failed")
+				}
 				if leaseErr != nil {
 					t.Fatal("failed cleanup erased original lease")
 				}

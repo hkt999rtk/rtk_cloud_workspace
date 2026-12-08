@@ -183,6 +183,7 @@ func environmentProgressStageTask(stage string) string {
 		"deployment.pki.observation": "Inspect original runtime identity", "deployment.renderer.support": "Render support service resources",
 		"deployment.renderer.target": "Render target service resources", "deployment.ownership": "Verify original resource ownership",
 		"deployment.dependencies": "Resolve retained resource dependencies", "deployment.plan.compile": "Order the exact resource plan",
+		"deployment.crl.preflight":   "Check CRL coverage for the dev upgrade window",
 		"deployment.release.resolve": "Resolve pinned images and CI artifacts", "deployment.release.sources": "Check source revision pins",
 		"deployment.release.sources.recheck": "Recheck source revisions after CI artifact selection",
 		"deployment.crl.inspect":             "Inspect original CRL issuers and consumer storage",

@@ -26,6 +26,7 @@ type deploymentCheckOptions struct {
 	parentPlanSHA256, emailKeyRepairProof           string
 	timeout                                         time.Duration
 	requireMigration, requireProduct                bool
+	readOnlyRequested                               bool
 	qualification                                   deploymentCredentialCheckOptions
 }
 
@@ -125,6 +126,7 @@ func parseDeploymentCheckOptions(args []string, out io.Writer) (deploymentCheckO
 	}
 	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	o.readOnlyRequested = visited["read-only"]
 	if o.operation == "create" {
 		if o.phase != deploymentCheckPreDeploy {
 			return o, errors.New("create qualification is preflight only")
@@ -663,6 +665,12 @@ func runDeploymentCheck(args []string) error {
 			return exitCode(2)
 		}
 		forward := []string{"--environment", o.environment, "--timeout", o.timeout.String()}
+		if o.readOnlyRequested {
+			forward = append(forward, "--read-only")
+		}
+		if o.environment == "dev" && o.operation == "full-deployment" && !o.readOnlyRequested {
+			forward = append(forward, "--maintain-crls")
+		}
 		if o.operation == "create" {
 			forward = append(forward, "--operation", o.operation)
 		}

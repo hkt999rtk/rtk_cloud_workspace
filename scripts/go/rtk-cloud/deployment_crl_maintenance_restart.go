@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 	"strings"
 )
@@ -70,14 +71,14 @@ func (r *maintenanceRuntime) restartExpiredConsumers(ctx context.Context, invent
 			patch, _ := json.Marshal([]map[string]any{{"op": "test", "path": "/metadata/uid", "value": meta["uid"]}, {"op": "test", "path": "/metadata/resourceVersion", "value": meta["resourceVersion"]}, {"op": "add", "path": "/spec/template/metadata/annotations", "value": next}})
 			parts := strings.Split(id, "/")
 			if _, err := r.command(ctx, nil, "--namespace", parts[1], "patch", strings.ToLower(parts[0]), parts[2], "--type=json", "--patch", string(patch)); err != nil {
-				return errors.New("CRL recovery workload restart rejected")
+				return fmt.Errorf("CRL recovery workload restart rejected for %s", id)
 			}
 		}
 	}
 	for id := range owners {
 		parts := strings.Split(id, "/")
 		if _, err := r.command(ctx, nil, "--namespace", parts[1], "rollout", "status", strings.ToLower(parts[0])+"/"+parts[2], "--timeout=180s"); err != nil {
-			return errors.New("CRL consumer restart did not become ready; preserve renewed state and inspect original startup")
+			return fmt.Errorf("CRL consumer restart did not become ready for %s; preserve renewed state and inspect original startup", id)
 		}
 	}
 	return nil

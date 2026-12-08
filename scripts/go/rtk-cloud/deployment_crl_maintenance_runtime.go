@@ -23,6 +23,7 @@ type maintenanceRuntime struct {
 	lease               deploymentplan.ExecutionLease
 	commandOverride     func(context.Context, []byte, ...string) ([]byte, error)
 	readOverride        func(context.Context, string) (deploymentplan.Object, error)
+	renewBefore         time.Time
 	ensureImage         func(context.Context) (string, error)
 	trustBinary         []byte
 	deferredWriters     map[string]maintenanceWriterRepair

@@ -385,7 +385,7 @@ OpenBao or generate permanent identities.
 
 | Entry | Dispatch and responsibility |
 | --- | --- |
-| [`check-deployment-preflight.sh`](../scripts/check-deployment-preflight.sh) | Calls [`check-deployment-credentials.sh`](../scripts/check-deployment-credentials.sh) with fixed `pre-deploy`/read-only settings. `deployment check` dispatches the complete update to the shared v2 `preflight` CLI. Qualifies one exact plan and publishes immutable proof plus an atomic GO/NO-GO pointer. |
+| [`check-deployment-preflight.sh`](../scripts/check-deployment-preflight.sh) | Calls [`check-deployment-credentials.sh`](../scripts/check-deployment-credentials.sh) with fixed `pre-deploy` settings. The default dev complete upgrade prepares CRLs when necessary. `deployment check` dispatches the complete update to the shared v2 `preflight` CLI. Qualifies one exact plan and publishes immutable proof plus an atomic GO/NO-GO pointer. |
 | [`deploy-environment.sh upgrade`](../scripts/deploy-environment.sh) | Builds and runs the native `deployment upgrade` CLI. Loads the approved proof and frozen plan, verifies evidence validity before execution starts and current execution conditions, executes its resources within `--timeout`, and runs mandatory final verification and health acceptance before reporting completion. |
 | [`check-deployment-health.sh`](../scripts/check-deployment-health.sh) | Uses the common check wrapper with fixed `post-deploy`/read-only settings. Checks the current environment independently; it does not approve a future plan or finish an earlier deployment. |
 
@@ -593,7 +593,7 @@ owns admission, writes, final verification, journaling and fence cleanup.
 | --- | --- | --- |
 | Check tracked configuration | `deployment plan --operation upgrade` | No |
 | Check an existing-workload image upgrade | `scripts/check-deployment-preflight.sh --environment NAME --operation image-upgrade --manifest PLAN.json --image GHCR_DIGEST` | No cloud writes; validates exact candidate, CI, schema, startup and retained identity/configuration |
-| Check whether the desired deployment can proceed | `scripts/check-deployment-preflight.sh --environment NAME` | Only the documented missing-media-bucket preparation; remaining provider probes are read-only |
+| Check whether the desired deployment can proceed | `scripts/check-deployment-preflight.sh --environment NAME` | Dev complete upgrades prepare CRLs that cannot cover the upgrade window. The configured media bucket may be prepared as documented. Use `--read-only` to skip CRL maintenance. |
 | Check the health of an existing deployment | `scripts/check-deployment-health.sh --environment NAME` | No; read-only live environment checks |
 | Create a new environment | `deployment plan --operation create` -> complete preflight -> `deployment create --plan-sha256 SHA256` | Provision does |
 | Upgrade persistent staging | Reviewed plan and CI image provenance -> `deployment upgrade` (or a scoped existing-workload rollout) | Updates selected resources; never implies reset |
@@ -4261,6 +4261,29 @@ recorded UIDs and mount before rendering, without reopening the old ceremony.
 
 ## Environment CRL maintenance
 
+A complete dev upgrade uses one entry point:
+
+```sh
+scripts/check-deployment-preflight.sh --environment dev
+```
+
+After verifying that no deployment holds the execution lease, it reads the
+latest CRL expiry for each active or retiring issuer in a single read-only
+query to the existing PostgreSQL registry. A CRL whose `nextUpdate` is at or
+before the end of `DEPLOYMENT_UPGRADE_WINDOW_SECONDS` triggers one maintenance
+attempt using the selected checkout's formal CI helper. Maintenance rechecks
+expiry under its execution lease and only renews issuers that cannot cover the
+window. After convergence and lease release, preflight reads the current expiry
+again and proceeds into one complete qualification. A failed check, incomplete
+maintenance or insufficient readback stops before compilation and records
+`deployment.crl.preflight` with the failure cause. The call's timeout covers
+both phases. Standalone inspection and scheduled maintenance retain their
+existing renewal leads.
+
+Use `--read-only` for qualification without automatic CRL maintenance. The
+integrated mode applies to complete dev upgrades. Existing creation and
+image-upgrade entry points use their established qualification paths.
+
 `scripts/renew-environment-crls.sh --environment dev|staging|prod` is the
 maintained inspection entry for existing environments. Execution adds
 `--execute --recover --confirm <CLOUD_STACK_NAME> --image <CI_IMAGE@sha256:DIGEST>
@@ -4295,6 +4318,12 @@ an interrupted rotation, and never repeats a successful rotation just because
 its publication response was lost. The temporary online helper receives only
 the original database reference, public CA projection and audience-restricted
 Kubernetes authentication token; offline Root keys remain on the operator host.
+
+CRL maintenance releases its Kubernetes Lease with a separate timeout after
+helper cleanup. If release cannot be confirmed, the final status records the
+maintenance error and the Lease release error together. The
+`unconfirmed_lease` field identifies the original resource, UID and holder for
+reconciliation on the original controller.
 
 An unfinished original create may need CRL maintenance before final
 `bootstrap/bindings.json` exists. In that case the reader acquires the original

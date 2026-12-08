@@ -482,6 +482,12 @@ business workflows require their own acceptance checks.
 
 ### Results, artifacts and implementation boundaries
 
+- Full dev upgrade preflight checks the existing registry's CRL expirations
+  against the configured upgrade window before compilation. Insufficient
+  coverage triggers one qualified maintenance attempt. A failure or insufficient
+  post-maintenance coverage stops before the six formal gates as
+  `deployment.crl.preflight`. With `--read-only`, the normal PKI gate evaluates
+  CRLs without automatic maintenance.
 - The final required gate IDs are the six IDs above. Internal typed blockers
   supply safe resource/cause/next details; compiler blockers can appear before
   qualification. A nested blocker ID is not necessarily a separate final gate.

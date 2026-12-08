@@ -132,34 +132,50 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	if *execute && *confirm != cfg.Values["CLOUD_STACK_NAME"] {
 		return errors.New("--execute requires --confirm with the exact selected stack")
 	}
-	store, err := newSecretStore("", *environment)
+	r, err := openCRLMaintenanceRuntime(cfg, *timeout)
 	if err != nil {
 		return err
+	}
+	return runConfiguredCRLMaintenance(parent, r, *execute, *recoverExpired, *image, *helperRevision, 0, out, diagnostics)
+}
+
+func openCRLMaintenanceRuntime(cfg deploymentConfig, timeout time.Duration) (*maintenanceRuntime, error) {
+	store, err := newSecretStore("", cfg.Environment)
+	if err != nil {
+		return nil, err
 	}
 	path, err := maintenancePath(store, "kube/kubeconfig.yaml")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	kube, err := readBoundedEnvironmentFile(path, true)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	backend, err := newEnvironmentKubernetesBackend(string(kube), *environment)
+	backend, err := newEnvironmentKubernetesBackend(string(kube), cfg.Environment)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	backend.Store = store
-	backend.RolloutTimeout = *timeout
+	backend.RolloutTimeout = timeout
+	return &maintenanceRuntime{cfg: cfg, store: store, backend: backend, kubeconfig: path, sourceKubeconfigSHA: environmentPreflightBytesSHA256(kube)}, nil
+}
+
+func runConfiguredCRLMaintenance(parent context.Context, r *maintenanceRuntime, execute, recoverExpired bool, image, helperRevision string, window time.Duration, out, diagnostics io.Writer) (resultErr error) {
+	cfg, store, backend := r.cfg, r.store, r.backend
 	signals, stop := signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	ctx, cancel := context.WithTimeout(signals, *timeout)
+	ctx, cancel := context.WithTimeout(signals, backend.RolloutTimeout)
 	defer cancel()
-	r := &maintenanceRuntime{cfg: cfg, store: store, backend: backend, kubeconfig: path, sourceKubeconfigSHA: environmentPreflightBytesSHA256(kube)}
 	r.backend.custodyJobs = &environmentCustodyJobPool{}
 	// Register host-lock release first so it remains held through cleanup and
 	// the final persisted/emitted status, including every early-return path.
 	var hostLock *os.File
+	var removeFrozen func()
 	defer func() {
+		if removeFrozen != nil {
+			removeFrozen()
+		}
 		if r.createExecution != nil {
 			_ = r.createExecution.Close()
 		}
@@ -172,10 +188,30 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	_ = maintenanceRead(store, crlMaintenanceBase+"/status.json", &previousStatus)
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		resultErr = errors.Join(resultErr, r.backend.custodyJobs.Close(cleanup))
-		if err := r.closeLocalRecovery(cleanup); resultErr == nil && err != nil {
-			resultErr = err
+		resultErr = errors.Join(resultErr, r.backend.custodyJobs.Close(cleanup), r.closeLocalRecovery(cleanup))
+		if r.helper != nil {
+			resultErr = errors.Join(resultErr, r.helper.Close(cleanup))
+		}
+		cancel()
+		if len(r.localRecovery) > 0 {
+			retry, stopRetry := context.WithTimeout(context.Background(), 30*time.Second)
+			resultErr = errors.Join(resultErr, r.closeLocalRecovery(retry))
+			stopRetry()
+		}
+		if r.lease != nil {
+			// Helper cleanup can consume its entire timeout. The original owner
+			// must still get a fresh window to release and read back its Lease.
+			release, stopRelease := context.WithTimeout(context.Background(), 30*time.Second)
+			err := r.lease.Release(release)
+			stopRelease()
+			if err != nil {
+				owner := r.lease.Owner()
+				resultErr = errors.Join(resultErr, fmt.Errorf("CRL maintenance lease release unconfirmed (UID %s): %w", owner.UID, err))
+				if finalStatus == nil {
+					finalStatus = &crlMaintenanceStatus{Environment: cfg.Environment, CheckedAt: time.Now().UTC()}
+				}
+				finalStatus.UnconfirmedLease = &owner
+			}
 		}
 		if finalStatus == nil {
 			return
@@ -188,7 +224,7 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 			finalStatus.Failure = resultErr.Error()
 			finalStatus.LastSuccess = previousStatus.LastSuccess
 		}
-		if *execute {
+		if execute {
 			if e := maintenanceWrite(store, crlMaintenanceBase+"/status.json", finalStatus); resultErr == nil && e != nil {
 				resultErr = e
 			}
@@ -198,7 +234,7 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 		}
 	}()
 
-	if *execute {
+	if execute {
 		// All normal deployments share this Kubernetes lease. The host flock also
 		// prevents scheduler/manual races before any local signing files are written.
 		directory := filepath.Join(store.Root, crlMaintenanceBase)
@@ -218,35 +254,26 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 		if err := r.acquireMaintenanceExecution(ctx, plan); err != nil {
 			return err
 		}
-		frozen, removeFrozen, frozenErr := backend.privateKubeconfig()
-		if frozenErr != nil {
-			cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			_ = r.lease.Release(cleanup)
-			return frozenErr
+		frozen, remove, err := backend.privateKubeconfig()
+		if err != nil {
+			return err
 		}
-		r.kubeconfig = frozen
-		defer removeFrozen()
-		defer func() {
-			cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			resultErr = errors.Join(resultErr, r.backend.custodyJobs.Close(cleanup))
-			if e := r.closeLocalRecovery(cleanup); resultErr == nil && e != nil {
-				resultErr = e
+		r.kubeconfig, removeFrozen = frozen, remove
+		if window > 0 {
+			// A scheduled maintainer or issuer may have published after the
+			// first read. Recheck under the original execution locks.
+			r.renewBefore = time.Now().UTC().Add(window)
+			due, err := r.crlsExpiringBy(ctx, r.renewBefore)
+			if err != nil {
+				return fmt.Errorf("CRL window recheck under the maintenance lease failed: %w", err)
 			}
-			if r.helper != nil {
-				if e := r.helper.Close(cleanup); resultErr == nil && e != nil {
-					resultErr = e
-				}
+			if len(due) == 0 {
+				return nil
 			}
-			if e := r.lease.Release(cleanup); resultErr == nil && e != nil {
-				resultErr = e
-			}
-		}()
-
+		}
 	}
-	r.ensureImage = func(ctx context.Context) (string, error) { return maintenanceImage(ctx, cfg, *image, *helperRevision) }
-	options := crlMaintenanceOptions{Environment: *environment, Execute: *execute, Recover: *recoverExpired, ClusterSHA: environmentPreflightBytesSHA256(backend.KubeconfigContent), Now: time.Now}
+	r.ensureImage = func(ctx context.Context) (string, error) { return maintenanceImage(ctx, cfg, image, helperRevision) }
+	options := crlMaintenanceOptions{Environment: cfg.Environment, Execute: execute, Recover: recoverExpired, RenewBefore: r.renewBefore, ClusterSHA: environmentPreflightBytesSHA256(backend.KubeconfigContent), Now: time.Now}
 	deps := crlMaintenanceDependencies{Observe: func(ctx context.Context) (inventory crlMaintenanceInventory, result error) {
 		result = runEnvironmentProgress(ctx, diagnostics, "deployment.crl.inspect", func(ctx context.Context) error {
 			var err error
@@ -291,7 +318,7 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	if err != nil && ctx.Err() != nil {
 		// A resource read stopped by the caller deadline is not evidence that
 		// the original resource disappeared. Keep the actual cancellation cause.
-		err = fmt.Errorf("CRL maintenance stopped before complete consumer verification: %w", ctx.Err())
+		err = fmt.Errorf("CRL maintenance stopped before complete consumer verification: %w", errors.Join(ctx.Err(), err))
 	}
 	finalStatus = &status
 	if err != nil {

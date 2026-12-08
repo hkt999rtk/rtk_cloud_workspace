@@ -22,6 +22,7 @@ type unifiedDeploymentOptions struct {
 	ParentPlanSHA256, EmailKeyRepairProof                                                   string
 	PostCleanupHelperImage, PostCleanupControllerImage                                      string
 	Timeout, TotalTimeout                                                                   time.Duration
+	MaintainCRLs                                                                            bool
 }
 
 // Complete qualification includes every image, resource admission and phase fence.
@@ -40,6 +41,7 @@ type unifiedDeploymentDependencies struct {
 	RequireBindings         func(*compiledEnvironmentDeployment) error
 	CheckExecutionAvailable func(context.Context, deploymentConfig, string) error
 	PrepareStorage          func(context.Context, deploymentConfig, io.Writer) error
+	PrepareCRLs             func(context.Context, deploymentConfig, io.Writer) error
 	Resolve                 func(string, string, string) (deploymentConfig, error)
 	Compile                 func(context.Context, deploymentConfig, string) (*compiledEnvironmentDeployment, error)
 	Checks                  func(*compiledEnvironmentDeployment) map[string]deploymentplan.GateCheck
@@ -82,6 +84,7 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 			return verifyEnvironmentPreflightBindings(c)
 		},
 		PrepareStorage: prepareDeploymentMediaBucket,
+		PrepareCRLs:    prepareDevUpgradeCRLs,
 		Resolve:        resolveDeploymentConfig, Compile: compileEnvironmentDeployment,
 		Guard: recoveryMutationGuard,
 		Checks: func(c *compiledEnvironmentDeployment) map[string]deploymentplan.GateCheck {
@@ -402,6 +405,7 @@ func parseUnifiedDeploymentOptions(action string, args []string, out io.Writer) 
 	fs.StringVar(&o.Report, "report", "", "sanitized JSON report (0600)")
 	fs.DurationVar(&o.Timeout, "timeout", o.Timeout, "complete operation timeout; execution is independent of preflight evidence expiry after admission")
 	fs.DurationVar(&o.TotalTimeout, "total-timeout", 0, "explicit admitted-program total window anchored to its original admission")
+	fs.BoolVar(&o.MaintainCRLs, "maintain-crls", false, "dev upgrade preflight only: renew CRLs that cannot cover the upgrade window")
 	var readOnly bool
 	fs.BoolVar(&readOnly, "read-only", false, "other preflight probes are read-only; a missing configured media bucket may be created")
 	if err := fs.Parse(args); err != nil {
@@ -427,6 +431,9 @@ func parseUnifiedDeploymentOptions(action string, args []string, out io.Writer) 
 	}
 	if o.Operation != "create" && o.Operation != "upgrade" {
 		return o, errors.New("--operation must be create or upgrade")
+	}
+	if o.MaintainCRLs && (action != "preflight" || o.Operation != "upgrade" || o.Environment != "dev" || readOnly) {
+		return o, errors.New("--maintain-crls applies only to dev upgrade preflight and conflicts with --read-only")
 	}
 	if o.ParentPlanSHA256 != "" || o.EmailKeyRepairProof != "" {
 		if action != "preflight" || o.Operation != "create" || o.ParentPlanSHA256 != "" && !environmentPreflightDigest.MatchString(o.ParentPlanSHA256) {
@@ -617,6 +624,24 @@ func runUnifiedCompiledEnvironmentDeployment(ctx context.Context, cfg deployment
 				row.Recheck = "repeat explicit create qualification after the target and complete provider/bootstrap stages can be qualified"
 			}
 			report.Gates = []deploymentplan.GateResult{row}
+			return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))
+		}
+	}
+	if o.MaintainCRLs {
+		const stage = "deployment.crl.preflight"
+		err := runEnvironmentProgress(ctx, out, stage, func(progressCtx context.Context) error {
+			if deps.PrepareCRLs == nil {
+				return errors.New("dev CRL maintenance adapter is unavailable")
+			}
+			return deps.PrepareCRLs(progressCtx, cfg, out)
+		})
+		if err != nil {
+			report.Gates = []deploymentplan.GateResult{{
+				ID: stage, Status: "FAIL", Required: true, Cause: err.Error(),
+				Next:    "review the named CRL failure and the canonical deployment/crl-maintenance status before repeating preflight",
+				Impact:  "preflight stopped before plan compilation and complete qualification",
+				Recheck: "verify the affected issuer, consumer or execution lease after the failure is corrected",
+			}}
 			return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))
 		}
 	}
