@@ -62,6 +62,89 @@ func completePreflightProofFixture(t *testing.T, environment string) (*compiledE
 	return c, qualification, qualifiedAt
 }
 
+func TestUpgradeProofCapturesRecordedCIPublication(t *testing.T) {
+	for _, mode := range []string{"exact", "digest", "manifest", "attempt", "branch", "workflow", "expired"} {
+		t.Run(mode, func(t *testing.T) {
+			c, qualification, _ := completePreflightProofFixture(t, "dev")
+			const role = "LKE_ACCOUNT_MANAGER_IMAGE"
+			const repo = "hkt999rtk/rtk_account_manager"
+			const repository = "ghcr.io/" + repo + "/account-manager"
+			const runPath = "repos/" + repo + "/actions/runs/77"
+			revision := strings.Repeat("b", 40)
+			digest := "sha256:" + strings.Repeat("c", 64)
+			manifest, err := json.Marshal(map[string]string{
+				"schema": "rtk-service-image/v1", "repository": repo, "source_commit": revision,
+				"run_id": "77", "run_attempt": "2", "image": repository, "digest": digest,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			publication := &createVersionPublication{Repository: repo, Branch: "main", RunID: 77, Attempt: 2, ManifestSHA: environmentPreflightBytesSHA256(manifest)}
+			image := environmentReleaseImage{Reference: repository + "@" + digest, SourceRevision: revision, Publication: publication}
+			source := map[string]any{"id": 77, "head_sha": revision, "head_branch": "main", "path": ".github/workflows/release.yml", "event": "push", "status": "completed", "conclusion": "success", "run_attempt": 2}
+			switch mode {
+			case "digest":
+				image.Reference = repository + "@sha256:" + strings.Repeat("d", 64)
+			case "manifest":
+				publication.ManifestSHA = strings.Repeat("e", 64)
+			case "attempt":
+				source["run_attempt"] = 3
+			case "branch":
+				publication.Branch = "another-branch"
+			case "workflow":
+				source["path"] = ".github/workflows/other.yml"
+			}
+			archive := publicationZIP(t, "image-manifest.json", manifest)
+			downloads := 0
+			run := func(_ context.Context, command string, args ...string) ([]byte, error) {
+				if command != "gh" || len(args) != 2 || args[0] != "api" {
+					t.Fatalf("unexpected CI command: %s %v", command, args)
+				}
+				switch args[1] {
+				case runPath:
+					return json.Marshal(source)
+				case runPath + "/artifacts?per_page=100":
+					return json.Marshal(map[string]any{"total_count": 1, "artifacts": []map[string]any{{"id": 99, "name": "image-manifest", "size_in_bytes": len(archive), "expired": mode == "expired"}}})
+				case "repos/" + repo + "/actions/artifacts/99/zip":
+					downloads++
+					return archive, nil
+				default:
+					t.Fatalf("unexpected CI request: %v", args)
+					return nil, nil
+				}
+			}
+			c.Release.Images = map[string]environmentReleaseImage{role: image}
+			c.Plan.ReleaseSHA256 = deploymentplan.Digest(c.Release)
+			qualification.PlanSHA256 = c.Plan.SHA256()
+			ctx := newEnvironmentReleaseProofCapture(t.Context())
+			proofs, err := captureUpgradeReleaseProofs(ctx, c.Release, run)
+			if mode != "exact" {
+				var blocker *deploymentplan.Blocker
+				if !errors.As(err, &blocker) || blocker.Resource != role || !strings.Contains(blocker.Cause, "run 77 attempt 2") {
+					t.Fatalf("expected release blocker for exact selected run, got %v", err)
+				}
+				return
+			}
+			if err != nil || downloads != 1 || len(proofs) != 1 || !bytes.Equal(proofs[0].Manifest, manifest) {
+				t.Fatalf("exact original manifest was not captured once: %v", err)
+			}
+			c.ReleaseProofs = proofs
+			if err := publishEnvironmentPreflightBindings(c.Configuration, c, "NO-GO"); err != nil {
+				t.Fatal(err)
+			}
+			at := time.Now().UTC()
+			proof, err := saveEnvironmentPreflightProof(c, qualification, at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			artifact, err := loadEnvironmentPreflightProof(c.Configuration, c.Store, "upgrade", c.Plan.SHA256(), at)
+			if err != nil || artifact.Proof.SHA256() != proof.SHA256() || artifact.Proof.ReleaseProofs[0].RunID != publication.RunID {
+				t.Fatalf("published proof did not retain the exact CI run: %v", err)
+			}
+		})
+	}
+}
+
 func TestPreflightProofRoundTripKeepsExactFrozenArtifactAndRawCIManifest(t *testing.T) {
 	for _, environment := range []string{"dev", "staging", "prod"} {
 		t.Run(environment, func(t *testing.T) {

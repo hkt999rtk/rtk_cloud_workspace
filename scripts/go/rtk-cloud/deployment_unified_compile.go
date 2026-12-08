@@ -265,7 +265,18 @@ func compileEnvironmentDeployment(ctx context.Context, cfg deploymentConfig, ope
 	if err != nil {
 		return nil, environmentCompilationError(err, "deployment.release.resolve", "formal CI image selection could not be completed", "verify selected service revisions, CI publication and registry access, then repeat preflight")
 	}
-	return compileEnvironmentDeploymentWithImages(ctx, cfg, operation, release, run)
+	compiled, err := compileEnvironmentDeploymentWithImages(ctx, cfg, operation, release, run)
+	if err != nil {
+		return nil, err
+	}
+	const stage = "deployment.release.proof"
+	environmentDeploymentProgress(ctx, stage)
+	compiled.ReleaseProofs, err = captureUpgradeReleaseProofs(ctx, compiled.Release, run)
+	environmentDeploymentProgressDone(ctx, stage, err)
+	if err != nil {
+		return nil, err
+	}
+	return compiled, nil
 }
 
 // Keep expected public blockers intact. Unknown provider/tool errors are not

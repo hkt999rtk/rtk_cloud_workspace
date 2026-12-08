@@ -767,7 +767,20 @@ func runUnifiedCompiledEnvironmentDeployment(ctx context.Context, cfg deployment
 	if err := deps.PublishProof(ctx, c, qualification); err != nil || c.Proof == nil || ctx.Err() != nil {
 		_ = revokeEnvironmentPreflightProof(cfg, preflightGeneration)
 		report.Decision = "NO-GO"
-		report.Gates = append(report.Gates, preflightExecutionProofRow("complete qualified execution evidence could not be saved privately"))
+		row := preflightExecutionProofRow("complete qualified execution evidence could not be saved privately")
+		var blocker *deploymentplan.Blocker
+		switch {
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+			row.Cause = "qualification deadline exceeded while publishing the execution proof"
+		case errors.Is(err, context.Canceled) || ctx.Err() != nil:
+			row.Cause = "qualification canceled while publishing the execution proof"
+		case errors.As(err, &blocker):
+			row.Cause, row.Next = blocker.Cause, blocker.Next
+			if blocker.Resource != "" {
+				row.Cause += " (" + blocker.Resource + ")"
+			}
+		}
+		report.Gates = append(report.Gates, row)
 		return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))
 	}
 	setUnifiedPreflightEvidenceReport(report, c.Proof, false)

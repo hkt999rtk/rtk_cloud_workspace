@@ -491,6 +491,12 @@ business workflows require their own acceptance checks.
 - The final required gate IDs are the six IDs above. Internal typed blockers
   supply safe resource/cause/next details; compiler blockers can appear before
   qualification. A nested blocker ID is not necessarily a separate final gate.
+- Existing upgrades capture each selected image's exact formal CI artifact
+  before qualification. An image selected from completed CI rollout state or
+  an explicit version selection uses the recorded run and attempt. The checker
+  verifies the source, image digest and recorded manifest hash, then passes the
+  artifact to proof publication. Missing or differing evidence blocks compilation
+  with the affected image role.
 - GO requires every required gate to PASS with valid evidence for the unchanged
   plan. FAIL, ERROR, BLOCKED, required SKIPPED or missing evidence is NO-GO.
   Pre-deploy rejects `--fast` for every operation. Exit `0` means the requested
