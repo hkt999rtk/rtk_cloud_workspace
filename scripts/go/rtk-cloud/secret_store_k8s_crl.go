@@ -181,8 +181,16 @@ func verifyMountedPKICRLManifestsAt(kubeconfig, namespace, environment string, d
 								entry.Backend = setting.Value
 							}
 						}
-						if err := verifyLivePKICRLEvidence(kubeconfig, namespace, environment, target, spec.container, entry, validUntil, runtimes...); err != nil {
-							return fmt.Errorf("%s issuer %s: %w", spec.setting, entry.Issuer.ID, err)
+						check := func() error {
+							if err := verifyLivePKICRLEvidence(kubeconfig, namespace, environment, target, spec.container, entry, validUntil, runtimes...); err != nil {
+								return fmt.Errorf("%s issuer %s: %w", spec.setting, entry.Issuer.ID, err)
+							}
+							return nil
+						}
+						if entry.Backend == "openbao" && len(runtimes) > 0 && runtimes[0] != nil && runtimes[0].devHealth != nil {
+							runtimes[0].devHealth.submit(runtimes[0].ctx, check)
+						} else if err := check(); err != nil {
+							return err
 						}
 					}
 				}

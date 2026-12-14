@@ -395,6 +395,22 @@ calls the maintained Go health checker with `--phase post-deploy --read-only`.
 It does not launch `check-deployment-health.sh` as a child script. The standalone
 health wrapper remains useful for later rechecks and diagnosis.
 
+In dev post-deploy health, MQTT Foundation, Shadow Worker, OTA, Video Storage
+and WebRTC can still mount a compatibility Secret while using the OpenBao
+registration client. The checker excludes only the expired `client.crt` of
+that mount when the original enrollment, writable memory volume, pinned
+trust settings, workload and controller UIDs agree. An additional consumer or ambiguous reference keeps
+the expiry check active. Key-pair validation and the independent committed
+custody check remain required. This decision neither removes the Secret nor
+changes upgrade qualification.
+
+Dev health shares initial Pod and controller discovery for one invocation and
+runs at most six concurrent CRL checks. Each distinct committed read still
+checks live ownership before and after inspection, verifies the running
+projection where applicable, and checks signed content and Registry
+acknowledgment. `CHECK_TIMEOUT` identifies an exhausted overall health budget.
+`KUBE_TIMEOUT` identifies an individual Kubernetes timeout.
+
 ### Flow chart
 
 Solid arrows show the successful execution path. Dotted arrows show the

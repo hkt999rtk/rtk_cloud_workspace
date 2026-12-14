@@ -475,6 +475,10 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 	} else {
 		store.checkRuntime = newEnvironmentCheckRuntime(ctx, cfg, store, nil, "")
 	}
+	if o.phase == deploymentCheckPostDeploy && cfg.Environment == "dev" && cfg.Values["PKI_STATE_BACKEND"] == "openbao" &&
+		store.checkRuntime.custodyRequired && store.checkRuntime.custodyReader != nil && store.checkRuntime.preflightPlan == nil {
+		store.checkRuntime.devHealth = &devHealthChecks{slots: make(chan struct{}, 6)}
+	}
 	type task struct {
 		id           string
 		required     bool

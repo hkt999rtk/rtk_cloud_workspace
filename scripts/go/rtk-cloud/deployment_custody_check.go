@@ -95,6 +95,10 @@ func custodyConsumerDiscoveryFailure(detail string, cause error) error {
 // Find this exact original workload without asking its failed container to boot.
 // No image-version equality or unrelated workload health is required here.
 func (r *maintenanceRuntime) checkConsumerCRL(ctx context.Context, namespace, target, container string, entry livePKICRLManifestEntry) (environmentCustodyCRLState, string, error) {
+	return r.checkConsumerCRLUsing(ctx, namespace, target, container, entry, r)
+}
+
+func (r *maintenanceRuntime) checkConsumerCRLUsing(ctx context.Context, namespace, target, container string, entry livePKICRLManifestEntry, reader *maintenanceRuntime) (environmentCustodyCRLState, string, error) {
 	var empty environmentCustodyCRLState
 	bad := func(detail string) (environmentCustodyCRLState, string, error) {
 		return empty, "", custodyConsumerDiscoveryFailure(detail, errors.New("CRL check lacks its original unique workload, custody scope or issuer"))
@@ -140,7 +144,9 @@ func (r *maintenanceRuntime) checkConsumerCRL(ctx context.Context, namespace, ta
 		return bad("consumer-pod")
 	}
 	issuer := environmentCreateRegisteredIssuer{ID: entry.Issuer.ID, Environment: entry.Issuer.Environment, Domain: entry.Issuer.Domain, Status: entry.Issuer.Status, Certificate: entry.Issuer.Certificate, RootFingerprint: entry.Issuer.Fingerprint, Document: map[string]any{"certificate_fingerprint_sha256": entry.Issuer.Fingerprint}}
-	state, err := r.installedCRL(ctx, *selected, issuer)
+	// A discovery snapshot can be shared. Re-read the actual Pod and full
+	// owner chain around each independent committed-state inspection.
+	state, err := reader.installedCRL(ctx, *selected, issuer)
 	if err != nil {
 		var staged *custodyCRLStageError
 		if !errors.As(err, &staged) {
@@ -166,7 +172,11 @@ func (r *deploymentCheckRuntime) committedCRLState(namespace, environment, targe
 	// each caller still independently validates its requested expiration cutoff.
 	key, _ := json.Marshal([]string{"custody-crl", namespace, target, container, entry.StatePath, entry.Issuer.ID, entry.Issuer.Fingerprint})
 	raw, err := r.cached(string(key), func() ([]byte, error) {
-		state, consumer, err := r.custodyReader.checkConsumerCRL(r.ctx, namespace, target, container, entry)
+		reader := r.custodyReader
+		if r.devHealth != nil {
+			reader = r.healthDiscoveryReader()
+		}
+		state, consumer, err := reader.checkConsumerCRLUsing(r.ctx, namespace, target, container, entry, r.custodyReader)
 		if err != nil {
 			var staged *custodyCRLStageError
 			if !errors.As(err, &staged) {
