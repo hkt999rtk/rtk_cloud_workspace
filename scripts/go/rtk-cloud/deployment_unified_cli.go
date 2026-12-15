@@ -41,7 +41,8 @@ type unifiedDeploymentDependencies struct {
 	RequireBindings         func(*compiledEnvironmentDeployment) error
 	CheckExecutionAvailable func(context.Context, deploymentConfig, string) error
 	PrepareStorage          func(context.Context, deploymentConfig, io.Writer) error
-	PrepareCRLs             func(context.Context, deploymentConfig, io.Writer) error
+	PrepareCRLs             devCRLPreparation
+	CheckPKI                func(context.Context, deploymentConfig, io.Writer, devCRLPreparation) error
 	Resolve                 func(string, string, string) (deploymentConfig, error)
 	Compile                 func(context.Context, deploymentConfig, string) (*compiledEnvironmentDeployment, error)
 	Checks                  func(*compiledEnvironmentDeployment) map[string]deploymentplan.GateCheck
@@ -85,6 +86,7 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 		},
 		PrepareStorage: prepareDeploymentMediaBucket,
 		PrepareCRLs:    prepareDevUpgradeCRLs,
+		CheckPKI:       checkDevPKI,
 		Resolve:        resolveDeploymentConfig, Compile: compileEnvironmentDeployment,
 		Guard: recoveryMutationGuard,
 		Checks: func(c *compiledEnvironmentDeployment) map[string]deploymentplan.GateCheck {
@@ -641,21 +643,29 @@ func runUnifiedCompiledEnvironmentDeployment(ctx context.Context, cfg deployment
 			return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))
 		}
 	}
-	if o.MaintainCRLs {
-		const stage = "deployment.crl.preflight"
+	if action == "preflight" && o.Operation == "upgrade" && cfg.Environment == "dev" {
+		stage := "deployment.pki.doctor"
 		err := runEnvironmentProgress(ctx, out, stage, func(progressCtx context.Context) error {
-			if deps.PrepareCRLs == nil {
-				return errors.New("dev CRL maintenance adapter is unavailable")
+			if deps.CheckPKI == nil {
+				return errors.New("dev PKI Doctor is unavailable")
 			}
-			return deps.PrepareCRLs(progressCtx, cfg, out)
+			var prepare devCRLPreparation
+			if o.MaintainCRLs {
+				if deps.PrepareCRLs == nil {
+					return errors.New("dev CRL maintenance adapter is unavailable")
+				}
+				prepare = deps.PrepareCRLs
+			}
+			return deps.CheckPKI(progressCtx, cfg, out, prepare)
 		})
 		if err != nil {
-			report.Gates = []deploymentplan.GateResult{{
-				ID: stage, Status: "FAIL", Required: true, Cause: err.Error(),
-				Next:    "review the named CRL failure and the canonical deployment/crl-maintenance status before repeating preflight",
+			if strings.HasPrefix(err.Error(), "deployment.crl.preflight:") {
+				stage = "deployment.crl.preflight"
+			}
+			report.Gates = []deploymentplan.GateResult{{ID: stage, Status: "FAIL", Required: true, Cause: err.Error(),
+				Next:    "inspect the listed service, lease, renewal route or issuer; run the standalone dev PKI Doctor after correction",
 				Impact:  "preflight stopped before plan compilation and complete qualification",
-				Recheck: "verify the affected issuer, consumer or execution lease after the failure is corrected",
-			}}
+				Recheck: "confirm the failed condition has changed before repeating full preflight"}}
 			return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))
 		}
 	}

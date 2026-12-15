@@ -488,6 +488,19 @@ Preflight performs these steps:
    SHA-256 and qualification validity, with
    `completed=false` because preflight has not deployed anything.
 
+For native PKI custody inspection, the report retains the first failing workload,
+its original helper Job, and the available Kubernetes error code. Other
+inspections stop and finish UID-fenced cleanup before the gate reports its result.
+
+In dev, when a Service TLS mount holds a replacement while the original OpenBao
+server record still holds an expired leaf, the server adoption command can
+reconcile the two copies. It takes the exact original and replacement
+fingerprints and the public chain. The original key, DNS policy, native
+registry, and current revocation policy must all admit the replacement.
+The update uses the original workload Lease and a version-checked OpenBao write,
+then verifies the committed public certificate. This operation is separate from
+the six preflight gates.
+
 Deployment repeats input validation, also requiring `--confirm` and the reviewed
 `--plan-sha256`. It loads the exact immutable plan, release, bindings and proof
 named by the active GO pointer and verifies their hashes, checker/policy identity,
@@ -621,7 +634,7 @@ owns admission, writes, final verification, journaling and fence cleanup.
 | --- | --- | --- |
 | Check tracked configuration | `deployment plan --operation upgrade` | No |
 | Check an existing-workload image upgrade | `scripts/check-deployment-preflight.sh --environment NAME --operation image-upgrade --manifest PLAN.json --image GHCR_DIGEST` | No cloud writes; validates exact candidate, CI, schema, startup and retained identity/configuration |
-| Check whether the desired deployment can proceed | `scripts/check-deployment-preflight.sh --environment NAME` | Dev complete upgrades prepare CRLs that cannot cover the upgrade window. The configured media bucket may be prepared as documented. Use `--read-only` to skip CRL maintenance. |
+| Check whether the desired deployment can proceed | `scripts/check-deployment-preflight.sh --environment NAME` | Dev complete upgrades prepare CRLs that cannot cover the upgrade window. The configured media bucket may be prepared as documented. Use `--read-only` to skip audit rotation and CRL maintenance. |
 | Check the health of an existing deployment | `scripts/check-deployment-health.sh --environment NAME` | No; read-only live environment checks |
 | Create a new environment | `deployment plan --operation create` -> complete preflight -> `deployment create --plan-sha256 SHA256` | Provision does |
 | Upgrade persistent staging | Reviewed plan and CI image provenance -> `deployment upgrade` (or a scoped existing-workload rollout) | Updates selected resources; never implies reset |
@@ -4288,6 +4301,42 @@ history; its presence does not select the target's active cleanup binding. The
 normal reader verifies the original namespace, Controller, immutable record,
 recorded UIDs and mount before rendering, without reopening the old ceremony.
 
+## Dev upgrade PKI Doctor
+
+Run `scripts/check-dev-pki.sh` to diagnose the existing dev generation independently.
+It leaves GO evidence untouched. A complete dev upgrade runs the same checks
+after invalidating prior GO evidence and checking the execution fence, before
+compiling the plan. The six formal gates and proof readback still apply.
+
+1. Check the original OpenBao Pod owner, initialization, seal and audit writer.
+   Automatic maintenance runs the normal bounded audit rotation policy once
+   and verifies the result. A shared dependency failure stops the check.
+2. Check CRL coverage and unfinished journals as described below. Standalone
+   and `--read-only` checks report issues without audit rotation or CRL maintenance.
+3. Use the generation binding to check the running owners, Pod-scoped leases,
+   committed client and server chains and Registry admission. From each enabled
+   MQTT Foundation, Shadow Worker, OTA, Video Storage and WebRTC owner, verify
+   the CertIssuer server certificate and hostname on TCP 18445. This probe
+   sends no renewal request. Confirm actual issuance separately after rollout.
+   The broker and EMQX containers share one MQTT Pod UID. Each committed
+   identity still requires its own active lease. The two API HTTPS listeners
+   serve exported Secrets. Check the released server writer lease and match
+   the read-only mount and the leaf served on 8443 to the same admitted
+   fingerprint. Their client identities still require active owner leases.
+4. Review all independent owner failures together. New helper images distinguish
+   expiry, short coverage and Registry denial. Older images can return a
+   generic admission failure. If every finding is a still-valid short client
+   certificate on those five routes, automatic mode allows one normal owner
+   cycle (80 seconds) and checks only affected owners again. Expired credentials,
+   broken leases or denied identities require separate recovery using the
+   original binding. The Doctor never bootstraps or reissues a service identity.
+
+A failed Doctor returns NO-GO before compilation. Correct the reported cause
+and run the standalone check before repeating full qualification. Reinstall the
+dev CRL schedule to enable a diagnostic after the first successful scheduled
+maintenance run each UTC day. Review its latest result in
+`~/.config/rtk_cloud/dev/deployment/crl/schedule/pki-doctor.log`.
+
 ## Environment CRL maintenance
 
 A complete dev upgrade uses one entry point:
@@ -4297,19 +4346,20 @@ scripts/check-deployment-preflight.sh --environment dev
 ```
 
 After verifying that no deployment holds the execution lease, it reads the
-latest CRL expiry for each active or retiring issuer in a single read-only
-query to the existing PostgreSQL registry. A CRL whose `nextUpdate` is at or
-before the end of `DEPLOYMENT_UPGRADE_WINDOW_SECONDS` triggers one maintenance
-attempt using the selected checkout's formal CI helper. Maintenance rechecks
-expiry under its execution lease and only renews issuers that cannot cover the
-window. After convergence and lease release, preflight reads the current expiry
-again and proceeds into one complete qualification. A failed check, incomplete
-maintenance or insufficient readback stops before compilation and records
-`deployment.crl.preflight` with the failure cause. The call's timeout covers
-both phases. Standalone inspection and scheduled maintenance retain their
-existing renewal leads.
+latest CRL expiry and digest for each active or retiring issuer in one read-only
+PostgreSQL query and checks the issuer's local maintenance journal. A CRL whose
+`nextUpdate` is at or before the end of `DEPLOYMENT_UPGRADE_WINDOW_SECONDS` or a
+published CRL with an unfinished journal triggers one maintenance attempt.
+Maintenance rechecks both conditions under its execution lease and reuses an
+already published CRL that covers the upgrade window. The journal completes
+after the original consumers load and acknowledge that CRL. After convergence
+and lease release, preflight rechecks expiry and journal completion before
+running the six gates. A failed check stops before compilation and records
+`deployment.crl.preflight`. Consumer failures include the service, issuer and
+safe error code. The call's timeout covers both phases. Standalone inspection
+and scheduled maintenance retain their existing renewal leads.
 
-Use `--read-only` for qualification without automatic CRL maintenance. The
+Use `--read-only` for qualification without automatic audit or CRL maintenance. The
 integrated mode applies to complete dev upgrades. Existing creation and
 image-upgrade entry points use their established qualification paths.
 
@@ -4317,6 +4367,18 @@ image-upgrade entry points use their established qualification paths.
 maintained inspection entry for existing environments. Execution adds
 `--execute --recover --confirm <CLOUD_STACK_NAME> --image <CI_IMAGE@sha256:DIGEST>
 --helper-revision <FULL_SOURCE_COMMIT>`.
+To finish dev installation and acknowledgment for already-published journals,
+run `scripts/renew-environment-crls.sh --environment dev --execute
+--resume-published <CRL_NUMBER> --confirm video-cloud-dev`. Each pending journal
+must match its current signed registry CRL and the requested number. This
+operation has no signing or import step. After installing the published records,
+resume reads the actual acknowledgment rows as a batch before starting native
+readbacks. This lets the existing recovery restart act on overdue consumers.
+Completion still requires native readback of the selected CRLs and any public
+projections and managed transport proofs. Add `--verify-installed` when a prior
+run already applied the CRLs and fresh service acknowledgments are present.
+This completes the journals only after the readbacks pass. It skips service
+installation, projection writes, and restart.
 Use the canonical CI helper image for the selected release; a mutable tag does
 not establish the protected native execution provenance. The environment and
 stack are explicit, including for production. This maintenance does not replay
@@ -4327,8 +4389,10 @@ For a larger environment an operator may explicitly select, for example,
 `--timeout 60m`; the script does not impose a separate hard-coded 30-minute cap.
 The parent context can shorten this window, and original deployment admission
 history is retained. UID-bound helper cleanup remains separately bounded.
-If the window expires during a resource read, the final error identifies the
-caller deadline rather than implying that the original resource is missing.
+Consumer readback, acknowledgment queries, and the reads before a recovery
+restart distinguish the caller deadline from a missing resource or changed UID.
+Consumer diagnostics include the service, Pod, issuer, operation, and error code.
+If restart fails, the report retains the outstanding verification failures.
 
 Offline Root CRLs use a six-day validity and become due 48 hours before expiry,
 within the existing seven-day verifier ceiling. The original encrypted Root
@@ -4376,8 +4440,12 @@ serving certificates remain failures.
 If a PVC-backed consumer is faulted, the script inspects its original claims
 through a bounded helper on the original node. Inspection is read-only; execution
 uses the maintenance fence and retains original keys and ownership. OpenBao's
-signed startup trust is refreshed after local Root installation and before any
-online signer or KV cache is used. The original Pod and provider process must
+signed startup trust is refreshed after local Root installation. If explicit expired-trust
+recovery finds the running original host cannot validate its unique expired
+OpenBao TLS intermediate, it qualifies and renews only that issuer through the
+original provider’s independently pinned native recovery channel. It verifies the
+same provider process and reruns startup validation before remaining online
+signers or KV caches are used. The original Pod and provider process must
 remain in place. The helper is removed with its original UID before completion.
 An executing original OpenBao container uses the native host executable from
 its retained Pod command. The separate CI helper uses its own packaged native

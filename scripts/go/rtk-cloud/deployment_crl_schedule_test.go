@@ -248,3 +248,40 @@ func TestCRLScheduleRejectsImplicitEnvironmentAndMissingDependencies(t *testing.
 		t.Fatalf("missing tool not identified: %v", err)
 	}
 }
+
+func TestPKIDoctorScheduledOnceDailyWithoutReplayingCRLs(t *testing.T) {
+	root := t.TempDir()
+	store, err := newSecretStore(filepath.Join(root, "config"), "dev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(store.Root, "deployment/crl/schedule")
+	for _, p := range []string{dir, filepath.Join(root, "scripts")} {
+		if err := os.MkdirAll(p, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(name, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(root, "scripts/renew-environment-crls.sh"), "echo crl >> \"$RTK_CLOUD_CONFIG_ROOT/calls\"")
+	write(filepath.Join(root, "scripts/check-dev-pki.sh"), "echo doctor >> \"$RTK_CLOUD_CONFIG_ROOT/calls\"; exit 1")
+	runner := filepath.Join(dir, "run.sh")
+	write(runner, renderCRLScheduleRunner(crlScheduleOptions{workspace: root, environment: "dev"}, store, os.Getenv("PATH")))
+	for range 2 {
+		if err := exec.Command("/bin/bash", runner).Run(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	calls, err := os.ReadFile(filepath.Join(store.ConfigRoot, "calls"))
+	if err != nil || string(calls) != "crl\ndoctor\ncrl\n" {
+		t.Fatal(string(calls), err)
+	}
+	log, err := os.ReadFile(filepath.Join(dir, "pki-doctor.log"))
+	if err != nil || !bytes.Contains(log, []byte("exit_code=1")) {
+		t.Fatal("daily failure disappeared", err)
+	}
+}

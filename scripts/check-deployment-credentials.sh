@@ -35,8 +35,10 @@ Validation and results
 Provider access
   - Checks the configured media bucket; may create it if missing and
     no storage cutover is required.
-  - Dev full upgrade renews CRLs only when they cannot cover its upgrade window.
-  - Use --read-only to skip CRL maintenance. Other provider probes are read-only.
+  - Dev upgrade runs PKI Doctor before compilation. It checks custody, leases
+    and CertIssuer routes, maintains the audit log and resumes published CRLs.
+    Renewal is limited to CRLs that cannot cover the upgrade window.
+  - Use --read-only to skip PKI maintenance, or scripts/check-dev-pki.sh for diagnostics only.
   - No data migration or credential replacement.
 
 Required inputs

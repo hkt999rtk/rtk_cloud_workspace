@@ -487,8 +487,11 @@ business workflows require their own acceptance checks.
   against the configured upgrade window before compilation. Insufficient
   coverage triggers one qualified maintenance attempt. A failure or insufficient
   post-maintenance coverage stops before the six formal gates as
-  `deployment.crl.preflight`. With `--read-only`, the normal PKI gate evaluates
-  CRLs without automatic maintenance.
+  `deployment.crl.preflight`. The dev PKI Doctor also checks OpenBao audit
+  health, original owner leases, renewal routes and credential admission.
+  Failures stop compilation under `deployment.pki.doctor`. With `--read-only`,
+  the Doctor checks coverage without automatic audit or CRL maintenance.
+  Diagnostic success does not count toward the six formal gates.
 - The final required gate IDs are the six IDs above. Internal typed blockers
   supply safe resource/cause/next details; compiler blockers can appear before
   qualification. A nested blocker ID is not necessarily a separate final gate.

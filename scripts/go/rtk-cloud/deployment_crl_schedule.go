@@ -272,6 +272,25 @@ func renderCRLScheduleRunner(o crlScheduleOptions, store secretStore, path strin
 	dir := filepath.Join(store.Root, "deployment/crl/schedule")
 	// The engine owns the per-environment lock. Both schedulers serialize this
 	// one service, and manual runs enter the same engine lock.
+	daily := ""
+	if o.environment == "dev" {
+		// Keep the CRL scheduler's status and exit code independent. A failed
+		// diagnostic must not replay maintenance or qualify a release.
+		daily = `rc=$?
+day=$(/bin/date -u +%Y-%m-%d)
+last=
+if [[ -f "$state/pki-doctor-day" ]]; then read -r last < "$state/pki-doctor-day"; fi
+if [[ "$day" != "$last" && "$rc" -eq 0 ]]; then
+  /bin/bash ` + shellSingleQuote(filepath.Join(o.workspace, "scripts/check-dev-pki.sh")) + ` >"$state/pki-doctor.log.tmp.$$" 2>&1
+  result=$?
+  printf 'PKI Doctor exit_code=%s day=%s\n' "$result" "$day" >>"$state/pki-doctor.log.tmp.$$"
+  /bin/mv "$state/pki-doctor.log.tmp.$$" "$state/pki-doctor.log" &&
+    printf '%s\n' "$day" >"$state/pki-doctor-day"
+  if [[ "$result" -ne 0 ]]; then printf 'PKI Doctor failed; see pki-doctor.log\n' >&2; fi
+fi
+exit "$rc"
+`
+	}
 	return "#!/bin/bash\nset -u\numask 077\nexport PATH=" + shellSingleQuote(path) + "\nexport RTK_CLOUD_CONFIG_ROOT=" + shellSingleQuote(store.ConfigRoot) + "\nstate=" + shellSingleQuote(dir) + "\n" + `exec >>"$state/stdout.log" 2>>"$state/stderr.log"
 finish() {
   code=$?
@@ -290,7 +309,7 @@ trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 /bin/date -u +%Y-%m-%dT%H:%M:%SZ > "$state/last-started.txt"
-` + "/bin/bash " + shellSingleQuote(filepath.Join(o.workspace, "scripts/renew-environment-crls.sh")) + " --environment " + shellSingleQuote(o.environment) + " --execute --recover --confirm " + shellSingleQuote(o.confirm) + " --image " + shellSingleQuote(o.image) + " --helper-revision " + shellSingleQuote(o.helperRevision) + "\n"
+` + "/bin/bash " + shellSingleQuote(filepath.Join(o.workspace, "scripts/renew-environment-crls.sh")) + " --environment " + shellSingleQuote(o.environment) + " --execute --recover --confirm " + shellSingleQuote(o.confirm) + " --image " + shellSingleQuote(o.image) + " --helper-revision " + shellSingleQuote(o.helperRevision) + "\n" + daily
 }
 
 func renderCRLScheduleNative(platform, home string, store secretStore) (map[string]string, error) {
