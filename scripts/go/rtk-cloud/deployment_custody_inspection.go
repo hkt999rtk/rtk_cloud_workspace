@@ -168,8 +168,10 @@ func runEnvironmentCustodyJob(ctx context.Context, b environmentKubernetesBacken
 }
 
 func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBackend, job deploymentplan.Object, namespace string, arguments []string, input []byte, retain func(*environmentCustodyJobHandle)) (result []byte, resultErr error) {
-	blocked := func(cause string) error {
-		return &deploymentplan.Blocker{ID: "deployment.pki.custody-inspection", Cause: cause, Next: "verify original selected OpenBao scope, registry admission and public transport; preserve identities and repeat qualification"}
+	const custodyNext = "verify original selected OpenBao scope, registry admission and public transport; preserve identities and repeat qualification"
+	var id string
+	blocked := func(cause string) *deploymentplan.Blocker {
+		return &deploymentplan.Blocker{ID: "deployment.pki.custody-inspection", Resource: id, Cause: cause, Next: custodyNext}
 	}
 	if b.Store.Environment == "" || !strings.HasPrefix(namespace, "video-cloud-"+b.Store.Environment+"-") || job["kind"] != "Job" || deploymentplan.Map(job["metadata"])["namespace"] != namespace || b.RolloutTimeout <= 0 {
 		return nil, blocked("original environment and bounded custody helper are required")
@@ -185,7 +187,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	}
 	name := "pki-custody-inspect-" + hex.EncodeToString(nonce)
 	deploymentplan.Map(job["metadata"])["name"] = name
-	id := "Job/" + namespace + "/" + name
+	id = "Job/" + namespace + "/" + name
 	body, err := json.Marshal(job)
 	if err != nil {
 		return nil, err
@@ -235,8 +237,19 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	}()
 	verifyJob := func(checkCtx context.Context) error {
 		observed, err := b.Read(checkCtx, id)
-		if err != nil || observed == nil || deploymentplan.Map(observed["metadata"])["uid"] != uid || deploymentplan.Map(observed["metadata"])["deletionTimestamp"] != nil || !deploymentplan.Matches(job, observed) {
-			return blocked("original custody helper Job changed")
+		if err != nil {
+			return err
+		}
+		metadata := deploymentplan.Map(observed["metadata"])
+		switch {
+		case observed == nil:
+			return blocked("original custody helper Job is missing [PKI_CUSTODY_JOB_MISSING]")
+		case metadata["uid"] != uid:
+			return blocked("original custody helper Job UID changed [PKI_CUSTODY_JOB_UID_CHANGED]")
+		case metadata["deletionTimestamp"] != nil:
+			return blocked("original custody helper Job is being deleted [PKI_CUSTODY_JOB_DELETING]")
+		case !deploymentplan.Matches(job, observed):
+			return blocked("original custody helper Job manifest changed [PKI_CUSTODY_JOB_MANIFEST_CHANGED]")
 		}
 		return nil
 	}
@@ -245,7 +258,11 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	}
 	if !interactive {
 		if err := b.Wait(bounded, deploymentplan.Resource{ID: id, UID: uid, Phase: "bootstrap", Action: "create", Desired: job}); err != nil {
-			return nil, blocked("native custody inspection did not complete admission")
+			var failure *deploymentplan.Blocker
+			if errors.As(err, &failure) {
+				return nil, &deploymentplan.Blocker{ID: failure.ID, Resource: id, Cause: failure.Cause + " [" + failure.ID + "]", Next: custodyNext}
+			}
+			return nil, blocked("native custody inspection did not complete admission [PKI_CUSTODY_JOB_WAIT_FAILED]")
 		}
 	}
 	var pods []deploymentplan.Object
@@ -313,8 +330,8 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 			command = append(command, "Pod/"+podName, "--container", "inspect", "--", "/app/serviceidentity-bootstrap")
 			command = append(command, callArgs...)
 			output, err := b.command(callCtx, callInput, command...)
-			if err != nil || len(output) > 2<<20 {
-				return nil, blocked("native custody helper returned no bounded public proof")
+			if err := custodyHelperProofError(callCtx, len(output), err); err != nil {
+				return nil, err
 			}
 			if err := verifyJob(callCtx); err != nil {
 				return nil, err
@@ -339,8 +356,8 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		return nil, err
 	}
 	result, err = b.command(bounded, nil, "--namespace", namespace, "logs", "Pod/"+podName, "--container", "inspect", "--limit-bytes=65536")
-	if err != nil || len(result) > 2<<20 {
-		return nil, blocked("native custody helper returned no bounded public proof")
+	if err := custodyHelperProofError(bounded, len(result), err); err != nil {
+		return nil, err
 	}
 	if err := verifyJob(bounded); err != nil {
 		return nil, err
@@ -353,6 +370,23 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		return nil, err
 	}
 	return result, nil
+}
+
+func custodyHelperProofError(ctx context.Context, size int, err error) error {
+	switch {
+	case err != nil:
+		var classified *deploymentRuntimeError
+		if !errors.As(err, &classified) {
+			classified = classifyDeploymentRuntimeError(ctx, nil, err, false)
+		}
+		return &deploymentRuntimeError{classified.code, "native custody helper command failed"}
+	case size == 0:
+		return &deploymentRuntimeError{"PKI_CUSTODY_PROOF_EMPTY", "native custody helper returned no public proof"}
+	case size > 2<<20:
+		return &deploymentRuntimeError{"PKI_CUSTODY_PROOF_TOO_LARGE", "native custody helper public proof exceeded the size limit"}
+	default:
+		return nil
+	}
 }
 
 func inspectEnvironmentCustodyIdentity(ctx context.Context, cfg deploymentConfig, b environmentKubernetesBackend, binding *environmentCustodyBinding, ref *environmentCustodyStateReference, source deploymentplan.Object, image, domain, subject string, names []string) (environmentCustodyPublicState, error) {

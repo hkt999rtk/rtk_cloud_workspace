@@ -105,6 +105,8 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	workspace := fs.String("workspace", "", "workspace checkout")
 	execute := fs.Bool("execute", false, "renew due original offline Roots and converge actual consumers")
 	recoverExpired := fs.Bool("recover", false, "allow recovery of expired prior CRLs through native Kubernetes transport")
+	resumePublished := fs.String("resume-published", "", "converge incomplete dev journals using the specified published CRL number")
+	verifyInstalled := fs.Bool("verify-installed", false, "complete published journals using installation and ACK readback only")
 	confirm := fs.String("confirm", "", "exact selected stack required for execution")
 	image := fs.String("image", "", "optional exact formal CI helper image digest")
 	helperRevision := fs.String("helper-revision", "", "pinned native helper source commit, independent of checkout updates")
@@ -125,6 +127,12 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	if !*execute && *confirm != "" {
 		return errors.New("--confirm requires --execute")
 	}
+	if *resumePublished != "" && (!*execute || *environment != "dev" || *recoverExpired) {
+		return errors.New("--resume-published requires dev --execute and cannot be combined with --recover")
+	}
+	if *verifyInstalled && *resumePublished == "" {
+		return errors.New("--verify-installed requires --resume-published")
+	}
 	cfg, err := resolveDeploymentConfig(*workspace, *environment, "")
 	if err != nil {
 		return err
@@ -136,6 +144,8 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	if err != nil {
 		return err
 	}
+	r.resumePublished = *resumePublished
+	r.verifyInstalled = *verifyInstalled
 	return runConfiguredCRLMaintenance(parent, r, *execute, *recoverExpired, *image, *helperRevision, 0, out, diagnostics)
 }
 
@@ -167,6 +177,7 @@ func runConfiguredCRLMaintenance(parent context.Context, r *maintenanceRuntime, 
 	defer stop()
 	ctx, cancel := context.WithTimeout(signals, backend.RolloutTimeout)
 	defer cancel()
+	r.recoverExpired = execute && recoverExpired
 	r.backend.custodyJobs = &environmentCustodyJobPool{}
 	// Register host-lock release first so it remains held through cleanup and
 	// the final persisted/emitted status, including every early-return path.
@@ -261,9 +272,9 @@ func runConfiguredCRLMaintenance(parent context.Context, r *maintenanceRuntime, 
 		r.kubeconfig, removeFrozen = frozen, remove
 		if window > 0 {
 			// A scheduled maintainer or issuer may have published after the
-			// first read. Recheck under the original execution locks.
+			// first read. Recheck expiry and pending journals under the locks.
 			r.renewBefore = time.Now().UTC().Add(window)
-			due, err := r.crlsExpiringBy(ctx, r.renewBefore)
+			due, err := r.crlsNeedingMaintenance(ctx, r.renewBefore)
 			if err != nil {
 				return fmt.Errorf("CRL window recheck under the maintenance lease failed: %w", err)
 			}
@@ -273,7 +284,7 @@ func runConfiguredCRLMaintenance(parent context.Context, r *maintenanceRuntime, 
 		}
 	}
 	r.ensureImage = func(ctx context.Context) (string, error) { return maintenanceImage(ctx, cfg, image, helperRevision) }
-	options := crlMaintenanceOptions{Environment: cfg.Environment, Execute: execute, Recover: recoverExpired, RenewBefore: r.renewBefore, ClusterSHA: environmentPreflightBytesSHA256(backend.KubeconfigContent), Now: time.Now}
+	options := crlMaintenanceOptions{Environment: cfg.Environment, Execute: execute, Recover: recoverExpired, ResumePublished: r.resumePublished, RenewBefore: r.renewBefore, ClusterSHA: environmentPreflightBytesSHA256(backend.KubeconfigContent), Now: time.Now}
 	deps := crlMaintenanceDependencies{Observe: func(ctx context.Context) (inventory crlMaintenanceInventory, result error) {
 		result = runEnvironmentProgress(ctx, diagnostics, "deployment.crl.inspect", func(ctx context.Context) error {
 			var err error
@@ -314,6 +325,9 @@ func runConfiguredCRLMaintenance(parent context.Context, r *maintenanceRuntime, 
 	}, Converge: func(ctx context.Context, inventory crlMaintenanceInventory, records map[string]createRootCRLRecord) error {
 		return runEnvironmentProgress(ctx, diagnostics, "deployment.crl.converge", func(ctx context.Context) error { return r.converge(ctx, inventory, records) })
 	}}
+	if r.resumePublished != "" {
+		deps.Sign, deps.Import = nil, nil
+	}
 	status, err := executeCRLMaintenance(ctx, store, options, deps)
 	if err != nil && ctx.Err() != nil {
 		// A resource read stopped by the caller deadline is not evidence that

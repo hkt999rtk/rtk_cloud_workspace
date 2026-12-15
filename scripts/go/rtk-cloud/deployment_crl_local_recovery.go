@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -219,7 +220,7 @@ func (r *maintenanceRuntime) closeLocalRecovery(ctx context.Context) error {
 
 // The root transport's retained signed startup snapshot must advance before
 // any online signer or KV reader depends on OpenBao becoming available.
-func (r *maintenanceRuntime) refreshOpenBaoStartup(ctx context.Context, inventory crlMaintenanceInventory) error {
+func (r *maintenanceRuntime) refreshOpenBaoStartup(ctx context.Context, inventory crlMaintenanceInventory, records map[string]createRootCRLRecord) error {
 	seen := map[string]bool{}
 	for _, c := range inventory.Consumers {
 		key := c.Namespace + "/" + c.PodUID + "/" + c.Container
@@ -261,8 +262,40 @@ func (r *maintenanceRuntime) refreshOpenBaoStartup(ctx context.Context, inventor
 				return errors.New("original OpenBao host startup command is invalid")
 			}
 		}
-		if _, err := r.localConsumerCommand(ctx, c, pod, nil, binary, "prepare-startup"); err != nil {
-			return secretCheckFailure(err, "original OpenBao signed startup trust could not be refreshed from the current registry")
+		prepare := func() error {
+			_, err := r.localConsumerCommand(ctx, c, pod, nil, binary, "prepare-startup")
+			return err
+		}
+		if err := prepare(); err != nil {
+			// Ordinary trust remains fail-closed. Only the native, independently
+			// pinned recovery channel can renew the expired transport issuer.
+			var failure *deploymentRuntimeError
+
+			if !r.recoverExpired || provider["ready"] != true || r.localConsumerUsesHelper(c, pod) ||
+				!errors.As(err, &failure) || failure.code != "OPENBAO_STARTUP_CRL_INVALID" {
+				return secretCheckFailure(err, "original OpenBao signed startup trust could not be refreshed from the current registry")
+			}
+			// The host binds its transport chain in its retained public startup
+			// snapshot. Its ordinary mounted CRL manifest is for service clients.
+			raw, readErr := r.localConsumerCommand(ctx, c, pod, nil, "head", "-c", "1048577", startup)
+			issuer, expired := expiredStartupIssuer(inventory, raw, r.cfg.Environment, mqttFoundationEnv(source, "OPENBAO_PKI_HOST_ROOT_SHA256"), time.Now())
+			if readErr != nil || !expired {
+				return secretCheckFailure(err, "original OpenBao startup trust does not identify a matching expired transport intermediate")
+			}
+			// Publication only. Cache installation follows successful startup validation.
+			transport := crlMaintenanceInventory{Issuers: []crlMaintenanceIssuer{issuer}}
+			if err := r.recoverOnline(ctx, transport, records); err != nil {
+				return fmt.Errorf("restore original OpenBao TLS intermediate before startup trust: %w", err)
+			}
+			current, err := r.read(ctx, "Pod/"+c.Namespace+"/"+c.Pod)
+			main := managedNamedField(deploymentplan.Map(current["status"])["containerStatuses"], "openbao")
+			if err != nil || deploymentplan.Map(current["metadata"])["uid"] != c.PodUID ||
+				deploymentplan.Digest(current["spec"]) != deploymentplan.Digest(spec) || main["containerID"] != providerID || main["ready"] != true || r.lease.Check(ctx) != nil {
+				return errors.New("original OpenBao provider changed during transport issuer renewal")
+			}
+			if err := prepare(); err != nil {
+				return secretCheckFailure(err, "original OpenBao signed startup trust failed validation after transport issuer renewal")
+			}
 		}
 		// Restoring the same process is maintenance, not a workload rollout.
 		// Its caller deadline also covers native kubelet restart backoff.
@@ -296,4 +329,49 @@ func (r *maintenanceRuntime) refreshOpenBaoStartup(ctx context.Context, inventor
 		}
 	}
 	return nil
+}
+
+// Select the expired intermediate from the original host's retained public
+// trust. Verify its authority and exact predecessor against the live registry.
+func expiredStartupIssuer(inventory crlMaintenanceInventory, raw []byte, environment, rootPin string, now time.Time) (crlMaintenanceIssuer, bool) {
+	var trust struct {
+		Schema      string `json:"schema"`
+		Environment string `json:"environment"`
+		Root        string `json:"root_sha256"`
+		Authorities []struct {
+			Issuer map[string]any      `json:"issuer"`
+			CRL    createRootCRLRecord `json:"crl"`
+		} `json:"authorities"`
+	}
+	if len(raw) > 1<<20 || json.Unmarshal(raw, &trust) != nil || trust.Schema != "rtk.openbao.startup-trust/v1" || trust.Environment != environment || !environmentPreflightDigest.MatchString(rootPin) || trust.Root != rootPin || len(trust.Authorities) != 2 {
+		return crlMaintenanceIssuer{}, false
+	}
+	var candidate crlMaintenanceIssuer
+	var rootID string
+	for _, a := range trust.Authorities {
+		doc := a.Issuer
+		if doc["environment"] != environment || doc["trust_domain"] != "openbao_tls" {
+			return crlMaintenanceIssuer{}, false
+		}
+		for _, item := range inventory.Issuers {
+			i := item.Issuer
+			if i.ID != doc["issuer_id"] || i.Kind != doc["kind"] || i.Environment != environment || i.Domain != "openbao_tls" ||
+				deploymentplan.String(i.Document["certificate_fingerprint_sha256"]) != deploymentplan.String(doc["certificate_fingerprint_sha256"]) {
+				continue
+			}
+			switch i.Kind {
+			case "root":
+				if doc["certificate_fingerprint_sha256"] == rootPin {
+					rootID = i.ID
+				}
+			case "intermediate":
+				if i.Document["signer_provider"] == "openbao" && deploymentplan.String(doc["parent_issuer_id"]) == deploymentplan.String(i.Document["parent_issuer_id"]) &&
+					item.Snapshot.Prior.IssuerID == i.ID && item.Snapshot.Prior.Digest != "" && deploymentplan.Digest(a.CRL) == deploymentplan.Digest(item.Snapshot.Prior) &&
+					!a.CRL.NextUpdate.IsZero() && !a.CRL.NextUpdate.After(now) {
+					candidate = item
+				}
+			}
+		}
+	}
+	return candidate, rootID != "" && candidate.Issuer.ID != "" && deploymentplan.String(candidate.Issuer.Document["parent_issuer_id"]) == rootID
 }

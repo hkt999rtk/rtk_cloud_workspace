@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -99,21 +100,23 @@ func TestDevPreflightCRLMaintenanceOptionIsScopedToDevUpgrade(t *testing.T) {
 
 func TestDevPreflightCRLRegistryWindowUsesOneQuery(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	r := &maintenanceRuntime{}
+	r := &maintenanceRuntime{store: makeIsolatedTestSecretStore(t, "dev")}
 	calls := 0
 	r.commandOverride = func(_ context.Context, _ []byte, args ...string) ([]byte, error) {
 		calls++
 		query := args[len(args)-1]
-		for _, required := range []string{"default_transaction_read_only=on", "i.environment='dev'", "ORDER BY number DESC LIMIT 1", "LEFT JOIN LATERAL"} {
+		for _, required := range []string{"default_transaction_read_only=on", "i.environment='dev'", "ORDER BY number DESC LIMIT 1", "LEFT JOIN LATERAL", "'digest',c.digest"} {
 			if !strings.Contains(strings.Join(args, " "), required) {
 				t.Fatalf("missing query qualification %q from %q", required, query)
 			}
 		}
-		return []byte(`[{"issuer_id":"11111111-1111-4111-8111-111111111111","next_update":"` + now.Add(time.Hour).Format(time.RFC3339) +
-			`"},{"issuer_id":"22222222-2222-4222-8222-222222222222","next_update":"` + now.Add(2*time.Hour).Format(time.RFC3339) + `"}]`), nil
+		return json.Marshal([]preflightCRLExpiry{
+			{Issuer: "11111111-1111-4111-8111-111111111111", NextUpdate: now.Add(time.Hour), Digest: strings.Repeat("a", 64)},
+			{Issuer: "22222222-2222-4222-8222-222222222222", NextUpdate: now.Add(2 * time.Hour), Digest: strings.Repeat("b", 64)},
+		})
 	}
 	r.cfg = deploymentConfig{Environment: "dev", Values: map[string]string{"CLOUD_STACK_NAME": "video-cloud-dev"}}
-	due, err := r.crlsExpiringBy(t.Context(), now.Add(time.Hour))
+	due, err := r.crlsNeedingMaintenance(t.Context(), now.Add(time.Hour))
 	if err != nil || calls != 1 || len(due) != 1 || due[0].Issuer != "11111111-1111-4111-8111-111111111111" {
 		t.Fatalf("due=%v queries=%d error=%v", due, calls, err)
 	}
@@ -153,5 +156,107 @@ func TestDevPreflightCRLCutoffDoesNotUseScheduledRootRenewalLead(t *testing.T) {
 	options.RenewBefore = now.Add(2 * time.Hour)
 	if _, err := executeCRLMaintenance(t.Context(), store, options, deps); err != nil || signs != 1 || imports != 1 {
 		t.Fatalf("CRL at the window boundary was not renewed once: signs=%d imports=%d err=%v", signs, imports, err)
+	}
+}
+
+func TestDevPreflightResumesPublishedCRLBeforeQualification(t *testing.T) {
+	store := makeIsolatedTestSecretStore(t, "dev")
+	expiry := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	root, key, now := maintenanceFixture(t, "dev", expiry)
+	root.Snapshot.Prior = maintenanceSign(t, root.Issuer, key, createRootCRLRequest{
+		IssuerID: root.Issuer.ID, Fingerprint: root.Issuer.RootFingerprint, Number: "3",
+		ThisUpdate: expiry.Add(-6 * 24 * time.Hour), NextUpdate: expiry,
+	})
+	request, err := buildMaintenanceCRLRequest("dev", root, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := maintenanceSign(t, root.Issuer, key, request)
+	path := crlMaintenanceBase + "/issuers/" + root.Issuer.ID + "/current.json"
+	journal := crlMaintenanceJournal{
+		Schema: "rtk-crl-maintenance/v1", Environment: "dev", ClusterSHA: "isolated",
+		Original: root, Request: request, Signed: published,
+	}
+	if err := maintenanceWrite(store, path, journal); err != nil {
+		t.Fatal(err)
+	}
+
+	current := root
+	current.Snapshot.Prior = published
+	runtime := &maintenanceRuntime{store: store, cfg: deploymentConfig{Environment: "dev", Values: map[string]string{"CLOUD_STACK_NAME": "video-cloud-dev"}}}
+	reads := 0
+	runtime.commandOverride = func(context.Context, []byte, ...string) ([]byte, error) {
+		reads++
+		return json.Marshal([]preflightCRLExpiry{{Issuer: root.Issuer.ID, NextUpdate: published.NextUpdate, Digest: published.Digest}})
+	}
+	convergences := 0
+	deps := crlMaintenanceDependencies{
+		Observe: func(context.Context) (crlMaintenanceInventory, error) {
+			return crlMaintenanceInventory{Issuers: []crlMaintenanceIssuer{current}}, nil
+		},
+		Converge: func(_ context.Context, inventory crlMaintenanceInventory, records map[string]createRootCRLRecord) error {
+			convergences++
+			if !inventory.Restart || records[root.Issuer.ID] != published || published.Number != "4" {
+				t.Fatal("did not recover consumers with the exact published successor")
+			}
+			if convergences == 1 {
+				return errors.New("consumer has not acknowledged v4")
+			}
+			return nil
+		},
+	}
+	run := func(ctx context.Context, window time.Duration) error {
+		// The executor rechecks under the lock in the real CLI.
+		pending, err := runtime.crlsNeedingMaintenance(ctx, now.Add(window))
+		if err != nil || len(pending) != 1 {
+			t.Fatalf("locked recheck missed the published journal: %v", err)
+		}
+		_, err = executeCRLMaintenance(ctx, store, crlMaintenanceOptions{
+			Environment: "dev", ClusterSHA: "isolated", Execute: true, Recover: true,
+			RenewBefore: now.Add(window), Now: func() time.Time { return now },
+		}, deps)
+		return err
+	}
+	for attempt := 1; attempt <= 2; attempt++ {
+		err := ensureDevPreflightCRLCoverage(t.Context(), time.Hour, runtime.crlsNeedingMaintenance, run, io.Discard)
+		if attempt == 1 && (err == nil || !strings.Contains(err.Error(), "has not acknowledged v4")) || attempt == 2 && err != nil {
+			t.Fatalf("attempt %d produced the wrong qualification outcome: %v", attempt, err)
+		}
+		if err := maintenanceRead(store, path, &journal); err != nil || journal.Completed != (attempt == 2) || journal.Signed != published {
+			t.Fatalf("attempt %d changed the journal before consumer convergence: %v", attempt, err)
+		}
+	}
+	if err := ensureDevPreflightCRLCoverage(t.Context(), time.Hour, runtime.crlsNeedingMaintenance, run, io.Discard); err != nil || reads != 6 || convergences != 2 {
+		t.Fatalf("completed journal should use the one-query path: reads=%d convergences=%d err=%v", reads, convergences, err)
+	}
+
+	opts := crlMaintenanceOptions{
+		Environment: "dev", ClusterSHA: "isolated", Execute: true,
+		ResumePublished: "4", Now: func() time.Time { return now },
+	}
+	deps.Converge = func(_ context.Context, inventory crlMaintenanceInventory, records map[string]createRootCRLRecord) error {
+		convergences++
+		if len(inventory.ResumeIssuers) != 1 || !inventory.includesIssuer(root.Issuer.ID) || records[root.Issuer.ID] != published {
+			t.Fatal("resume converged a different scope or CRL")
+		}
+		return nil
+	}
+	journal.Completed = false
+	journal.Signed.Digest = strings.Repeat("a", 64)
+	if err := maintenanceWrite(store, path, journal); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executeCRLMaintenance(t.Context(), store, opts, deps); err == nil || !strings.Contains(err.Error(), "CRL_RESUME_NOT_PUBLISHED") || convergences != 2 {
+		t.Fatalf("mismatched journal did not stop before convergence: %v", err)
+	}
+	journal.Signed = published
+	if err := maintenanceWrite(store, path, journal); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := executeCRLMaintenance(t.Context(), store, opts, deps); err != nil || !status.Completed || convergences != 3 {
+		t.Fatalf("published-only resume failed: %v", err)
+	}
+	if err := maintenanceRead(store, path, &journal); err != nil || !journal.Completed || journal.Signed != published {
+		t.Fatalf("published-only resume changed v4 or failed to mark it complete: %v", err)
 	}
 }

@@ -154,3 +154,46 @@ func TestCRLRecoveryRefreshesOpenBaoStartupBeforeRemoteCaches(t *testing.T) {
 		t.Fatalf("provider recovery must precede remote consumers without changing its original owner: startup=%v remote=%v installs=%d err=%v", startup, remoteSeen, f.installs, err)
 	}
 }
+
+func TestExpiredStartupIssuerIsScopedToTheOriginalHost(t *testing.T) {
+	now := time.Now().UTC()
+	rootPin := strings.Repeat("a", 64)
+	root := environmentCreateRegisteredIssuer{ID: "root", Environment: "dev", Domain: "openbao_tls", Kind: "root", Document: map[string]any{"issuer_id": "root", "environment": "dev", "trust_domain": "openbao_tls", "kind": "root", "certificate_fingerprint_sha256": rootPin}}
+	inter := environmentCreateRegisteredIssuer{ID: "inter", Environment: "dev", Domain: "openbao_tls", Kind: "intermediate", Document: map[string]any{"issuer_id": "inter", "environment": "dev", "trust_domain": "openbao_tls", "kind": "intermediate", "certificate_fingerprint_sha256": strings.Repeat("b", 64), "signer_provider": "openbao", "parent_issuer_id": "root"}}
+	old := createRootCRLRecord{IssuerID: "inter", Digest: strings.Repeat("c", 64), NextUpdate: now.Add(-time.Minute)}
+	item := crlMaintenanceIssuer{Issuer: inter}
+	item.Snapshot.Prior = old
+	inventory := crlMaintenanceInventory{Issuers: []crlMaintenanceIssuer{{Issuer: root}, item}}
+	snapshot := func(prior createRootCRLRecord) []byte {
+		b, err := json.Marshal(map[string]any{"schema": "rtk.openbao.startup-trust/v1", "environment": "dev", "root_sha256": rootPin, "authorities": []any{map[string]any{"issuer": root.Document}, map[string]any{"issuer": inter.Document, "crl": prior}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	raw := snapshot(old)
+	selected, ok := expiredStartupIssuer(inventory, raw, "dev", rootPin, now)
+	if !ok || selected.Issuer.ID != "inter" {
+		t.Fatal("failed to select original signed predecessor")
+	}
+	changed := old
+	changed.Digest = strings.Repeat("d", 64)
+	for _, tc := range []struct {
+		name     string
+		raw      []byte
+		env, pin string
+		at       time.Time
+	}{
+		{"different predecessor", snapshot(changed), "dev", rootPin, now},
+		{"valid predecessor", raw, "dev", rootPin, old.NextUpdate.Add(-time.Second)},
+		{"other environment", raw, "staging", rootPin, now},
+		{"other root", raw, "dev", strings.Repeat("e", 64), now},
+		{"missing snapshot", nil, "dev", rootPin, now},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, ok := expiredStartupIssuer(inventory, tc.raw, tc.env, tc.pin, tc.at); ok {
+				t.Fatal("foreign or valid trust selected")
+			}
+		})
+	}
+}

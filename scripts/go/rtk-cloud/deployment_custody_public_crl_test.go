@@ -475,6 +475,25 @@ func TestCustodyMaintenanceInstallUsesCommittedKVWithoutReadingFaultedApplicatio
 	if err != nil || string(createsAfter) != string(createsBefore) {
 		t.Fatal("now/window checks repeated an identical native inspection Job", err)
 	}
+	for _, tc := range []struct{ mode, code string }{
+		{"forbidden", "KUBE_FORBIDDEN"},
+		{"oversized", "PKI_CUSTODY_PROOF_TOO_LARGE"},
+		{"empty", "PKI_CUSTODY_PROOF_EMPTY"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			flag := filepath.Join(fixture, "fail-public-exec")
+			if err := os.WriteFile(flag, []byte(tc.mode), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Remove(flag) })
+			err := r.install(t.Context(), consumer, item.Issuer, item.Snapshot.Prior)
+			if err == nil || !strings.Contains(err.Error(), "["+tc.code+"]") ||
+				!strings.Contains(err.Error(), identity) || !strings.Contains(err.Error(), item.Issuer.ID) ||
+				strings.Contains(err.Error(), "private-error-marker") {
+				t.Fatalf("failed CRL helper lost safe details: %v", err)
+			}
+		})
+	}
 	// Missing configured context must not fall back to cat of a memory mirror.
 	if err := verifyLivePKICRLEvidence("selected", ns, "dev", "api", "app", entry, time.Now().UTC(), newDeploymentCheckRuntime(t.Context(), "dev")); err == nil {
 		t.Fatal("remote readiness accepted missing selected custody context")

@@ -6,18 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"time"
 )
 
 type preflightCRLExpiry struct {
 	Issuer     string    `json:"issuer_id"`
 	NextUpdate time.Time `json:"next_update"`
+	Digest     string    `json:"digest"`
+	Pending    bool      `json:"-"`
 }
 
-func (r *maintenanceRuntime) crlsExpiringBy(ctx context.Context, cutoff time.Time) ([]preflightCRLExpiry, error) {
+func (r *maintenanceRuntime) crlsNeedingMaintenance(ctx context.Context, cutoff time.Time) ([]preflightCRLExpiry, error) {
 	// Read the latest registered CRL per issuer in one PostgreSQL query. Full
 	// preflight still validates signatures, ownership and consumer evidence.
-	raw, err := r.query(ctx, "SELECT COALESCE(json_agg(json_build_object('issuer_id',i.id,'next_update',c.next_update) ORDER BY i.id),'[]'::json) FROM pki_issuers i LEFT JOIN LATERAL (SELECT next_update FROM pki_crls WHERE issuer_id=i.id ORDER BY number DESC LIMIT 1) c ON true WHERE i.environment='dev' AND i.status IN ('active','retiring')")
+	raw, err := r.query(ctx, "SELECT COALESCE(json_agg(json_build_object('issuer_id',i.id,'next_update',c.next_update,'digest',c.digest) ORDER BY i.id),'[]'::json) FROM pki_issuers i LEFT JOIN LATERAL (SELECT next_update,digest FROM pki_crls WHERE issuer_id=i.id ORDER BY number DESC LIMIT 1) c ON true WHERE i.environment='dev' AND i.status IN ('active','retiring')")
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +36,18 @@ func (r *maintenanceRuntime) crlsExpiringBy(ctx context.Context, cutoff time.Tim
 		if record.NextUpdate.IsZero() {
 			return nil, fmt.Errorf("issuer %s has no registered CRL", record.Issuer)
 		}
-		if !record.NextUpdate.After(cutoff) {
+		if !environmentPreflightDigest.MatchString(record.Digest) {
+			return nil, fmt.Errorf("issuer %s has no valid registered CRL digest", record.Issuer)
+		}
+		var journal crlMaintenanceJournal
+		err := maintenanceRead(r.store, crlMaintenanceJournalPath(record.Issuer), &journal)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("issuer %s: current CRL maintenance journal is unreadable [CRL_JOURNAL_UNREADABLE]", record.Issuer)
+		}
+		// Once the registry has moved past the predecessor, the maintenance
+		// engine must reconcile its journal and verify actual consumer receipt.
+		record.Pending = err == nil && !journal.Completed && record.Digest != journal.Original.Snapshot.Prior.Digest
+		if record.Pending || !record.NextUpdate.After(cutoff) {
 			due = append(due, record)
 		}
 	}
@@ -57,7 +71,7 @@ func prepareDevUpgradeCRLs(ctx context.Context, cfg deploymentConfig, out io.Wri
 	if err != nil {
 		return err
 	}
-	return ensureDevPreflightCRLCoverage(ctx, window, runtime.crlsExpiringBy, func(ctx context.Context, window time.Duration) error {
+	return ensureDevPreflightCRLCoverage(ctx, window, runtime.crlsNeedingMaintenance, func(ctx context.Context, window time.Duration) error {
 		return runConfiguredCRLMaintenance(ctx, runtime, true, true, "", "", window, out, out)
 	}, out)
 }
@@ -71,6 +85,10 @@ func ensureDevPreflightCRLCoverage(ctx context.Context, window time.Duration, ob
 		return nil
 	}
 	for _, record := range due {
+		if record.Pending {
+			fmt.Fprintf(out, "CRL issuer %s has an incomplete publication journal; verify consumer installation and acknowledgments\n", record.Issuer)
+			continue
+		}
 		fmt.Fprintf(out, "CRL issuer %s expires at %s before or at the end of the upgrade window\n", record.Issuer, record.NextUpdate.Format(time.RFC3339))
 	}
 	if err := renew(ctx, window); err != nil {
@@ -81,6 +99,9 @@ func ensureDevPreflightCRLCoverage(ctx context.Context, window time.Duration, ob
 		return fmt.Errorf("CRL window readback failed: %w", err)
 	}
 	if len(due) != 0 {
+		if due[0].Pending {
+			return fmt.Errorf("CRL for issuer %s still has an incomplete publication journal [CRL_JOURNAL_INCOMPLETE]", due[0].Issuer)
+		}
 		return fmt.Errorf("CRL for issuer %s still expires at %s before or at the end of the upgrade window", due[0].Issuer, due[0].NextUpdate.Format(time.RFC3339))
 	}
 	return nil

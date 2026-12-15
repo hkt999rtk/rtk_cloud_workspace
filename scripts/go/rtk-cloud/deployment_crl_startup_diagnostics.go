@@ -26,7 +26,9 @@ func classifyOpenBaoStartupCommandError(args []string, raw []byte) *deploymentRu
 		code, detail = "OPENBAO_STARTUP_ISSUER", "original OpenBao startup issuer is unavailable in the registry"
 	case strings.Contains(diagnostic, "original startup crl unavailable"):
 		code, detail = "OPENBAO_STARTUP_CRL_MISSING", "original OpenBao startup CRL is unavailable in the registry"
-	case strings.Contains(diagnostic, "crl"):
+	case strings.Contains(diagnostic, "openbao startup crl metadata differs"):
+		code, detail = "OPENBAO_STARTUP_CRL_METADATA", "native OpenBao startup CRL metadata differs"
+	case strings.Contains(diagnostic, "openbao startup crl invalid:"):
 		code, detail = "OPENBAO_STARTUP_CRL_INVALID", "native OpenBao startup CRL validation failed"
 	case strings.Contains(diagnostic, "permission denied"):
 		code, detail = "OPENBAO_STARTUP_PERMISSION", "native OpenBao startup trust preparation lacks access to its original state"

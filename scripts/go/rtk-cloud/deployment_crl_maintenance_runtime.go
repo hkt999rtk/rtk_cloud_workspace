@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
+	"slices"
 	"strings"
 	"time"
 )
@@ -23,6 +24,9 @@ type maintenanceRuntime struct {
 	lease               deploymentplan.ExecutionLease
 	commandOverride     func(context.Context, []byte, ...string) ([]byte, error)
 	readOverride        func(context.Context, string) (deploymentplan.Object, error)
+	recoverExpired      bool
+	resumePublished     string
+	verifyInstalled     bool
 	renewBefore         time.Time
 	ensureImage         func(context.Context) (string, error)
 	trustBinary         []byte
@@ -244,17 +248,36 @@ func (r *maintenanceRuntime) publish(ctx context.Context, item crlMaintenanceIss
 	return nil
 }
 
+func maintenanceCRLConsumerFailure(c crlMaintenanceConsumer, action, code string, err error) error {
+	var classified *deploymentRuntimeError
+	switch {
+	case errors.As(err, &classified):
+		code = classified.code
+	case errors.Is(err, context.Canceled):
+		code = "CHECK_CANCELLED"
+	case errors.Is(err, context.DeadlineExceeded):
+		code = "CRL_CONSUMER_TIMEOUT"
+	}
+	return &deploymentRuntimeError{code, fmt.Sprintf("CRL %s for service %s (Pod/%s/%s container %s) issuer %s", action, c.ConsumerID, c.Namespace, c.Pod, c.Container, c.IssuerID)}
+}
+
 func (r *maintenanceRuntime) install(ctx context.Context, c crlMaintenanceConsumer, issuer environmentCreateRegisteredIssuer, record createRootCRLRecord) error {
+	installFailure := func(err error) error {
+		return maintenanceCRLConsumerFailure(c, "installation failed", "CRL_INSTALL_FAILED", err)
+	}
 	if err := r.lease.Check(ctx); err != nil {
 		return err
 	}
 	pod, err := r.read(ctx, "Pod/"+c.Namespace+"/"+c.Pod)
-	if err != nil || deploymentplan.String(deploymentplan.Map(pod["metadata"])["uid"]) != c.PodUID {
-		return errors.New("original CRL consumer Pod changed; rediscover before retry")
+	if err != nil {
+		return maintenanceCRLConsumerFailure(c, "consumer Pod could not be read", "CRL_CONSUMER_READ_FAILED", err)
+	}
+	if deploymentplan.String(deploymentplan.Map(pod["metadata"])["uid"]) != c.PodUID {
+		return maintenanceCRLConsumerFailure(c, "consumer Pod changed; rediscover before retry", "CRL_CONSUMER_CHANGED", nil)
 	}
 	if source := managedNamedField(deploymentplan.Map(pod["spec"])["containers"], c.Container); mqttFoundationEnv(source, "PKI_STATE_BACKEND") == "openbao" {
 		if _, err := r.custodyPublicCRL(ctx, pod, c, issuer, &record); err != nil {
-			return err
+			return installFailure(err)
 		}
 		// KV is the durable authority, but an existing process still verifies
 		// its memory projection. Repair that public cache with the same native
@@ -270,12 +293,12 @@ func (r *maintenanceRuntime) install(ctx context.Context, c crlMaintenanceConsum
 	}
 	access, err := r.writerAccess(ctx, c)
 	if err != nil {
-		return err
+		return installFailure(err)
 	}
 	if !access.Writable {
 		repair, err := r.qualifyWriterRepair(ctx, c, access)
 		if err != nil {
-			return err
+			return installFailure(err)
 		}
 		if r.deferredWriters == nil {
 			r.deferredWriters = map[string]maintenanceWriterRepair{}
@@ -285,22 +308,25 @@ func (r *maintenanceRuntime) install(ctx context.Context, c crlMaintenanceConsum
 	}
 	tool, err := r.nativeTrustBinary(ctx)
 	if err != nil {
-		return err
+		return installFailure(err)
 	}
 	// Image qualification may take time; recheck the original live owner and lease.
 	if err := r.lease.Check(ctx); err != nil {
 		return err
 	}
 	pod, err = r.read(ctx, "Pod/"+c.Namespace+"/"+c.Pod)
-	if err != nil || deploymentplan.String(deploymentplan.Map(pod["metadata"])["uid"]) != c.PodUID {
-		return errors.New("original CRL consumer changed during installer qualification")
+	if err != nil {
+		return maintenanceCRLConsumerFailure(c, "consumer Pod could not be rechecked", "CRL_CONSUMER_READ_FAILED", err)
+	}
+	if deploymentplan.String(deploymentplan.Map(pod["metadata"])["uid"]) != c.PodUID {
+		return maintenanceCRLConsumerFailure(c, "consumer Pod changed during installer qualification", "CRL_CONSUMER_CHANGED", nil)
 	}
 	issuerRaw, _ := json.Marshal(issuer.Document)
 	recordRaw, _ := json.Marshal(record)
 	input := []byte(base64.StdEncoding.EncodeToString(tool) + "\n" + base64.StdEncoding.EncodeToString(issuerRaw) + "\n" + base64.StdEncoding.EncodeToString(recordRaw) + "\n")
 	_, err = r.localConsumerCommand(ctx, c, pod, input, "/bin/sh", "-ec", maintenanceInstallScript, "crl-maintenance", c.StatePath, environmentPreflightBytesSHA256(tool))
 	if err != nil {
-		return fmt.Errorf("native CRL installation failed for %s/%s/%s", c.Namespace, c.Pod, c.Container)
+		return installFailure(err)
 	}
 	return nil
 }
@@ -310,8 +336,14 @@ func (r *maintenanceRuntime) install(ctx context.Context, c crlMaintenanceConsum
 func (r *maintenanceRuntime) installedCRL(ctx context.Context, c crlMaintenanceConsumer, issuer environmentCreateRegisteredIssuer) (environmentCustodyCRLState, error) {
 	var result environmentCustodyCRLState
 	pod, err := r.read(ctx, "Pod/"+c.Namespace+"/"+c.Pod)
-	if err != nil || deploymentplan.Map(pod["metadata"])["uid"] != c.PodUID {
-		return result, errors.New("original CRL consumer changed during cache verification")
+	if err != nil {
+		return result, maintenanceCRLConsumerFailure(c, "cache verification could not read the original Pod", "CRL_CONSUMER_READ_FAILED", err)
+	}
+	if pod == nil {
+		return result, maintenanceCRLConsumerFailure(c, "cache verification could not find the original Pod", "CRL_CONSUMER_MISSING", nil)
+	}
+	if deploymentplan.Map(pod["metadata"])["uid"] != c.PodUID {
+		return result, maintenanceCRLConsumerFailure(c, "original Pod changed during cache verification", "CRL_CONSUMER_CHANGED", nil)
 	}
 	source := managedNamedField(deploymentplan.Map(pod["spec"])["containers"], c.Container)
 	if mqttFoundationEnv(source, "PKI_STATE_BACKEND") == "openbao" {
@@ -335,46 +367,95 @@ func maintenanceConsumerRunning(pod deploymentplan.Object, container string) boo
 	return status["ready"] == true || deploymentplan.Map(status["state"])["running"] != nil
 }
 
+// Runtime consumers write ACKs independently of maintenance readbacks. During
+// published-journal recovery, check this inexpensive prerequisite before
+// opening native readback helpers so overdue consumers can restart in time.
+func (r *maintenanceRuntime) publishedCRLAcknowledgments(ctx context.Context, inventory crlMaintenanceInventory, records map[string]createRootCRLRecord) (map[string][]string, error) {
+	pairs := make([]string, 0, len(inventory.ResumeIssuers))
+	for id := range inventory.ResumeIssuers {
+		digest := records[id].Digest
+		if !environmentBootstrapOwnerUUID.MatchString(id) || !environmentPreflightDigest.MatchString(digest) {
+			return nil, errors.New("invalid published CRL acknowledgment scope")
+		}
+		pairs = append(pairs, "('"+id+"','"+digest+"')")
+	}
+	slices.Sort(pairs)
+	if len(pairs) == 0 {
+		return nil, errors.New("published CRL acknowledgment scope is empty")
+	}
+	query := "SELECT COALESCE(json_object_agg(issuer_id, consumers), '{}'::json) FROM " +
+		"(SELECT issuer_id, json_agg(consumer_id ORDER BY consumer_id) AS consumers FROM pki_crl_acknowledgments WHERE " +
+		"(issuer_id, digest) IN (" + strings.Join(pairs, ",") + ") GROUP BY issuer_id) AS acknowledged"
+	raw, err := r.query(ctx, query)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("published CRL acknowledgment batch interrupted: %w", ctx.Err())
+		}
+		return nil, &deploymentRuntimeError{"CRL_ACK_READ_FAILED", "failed to read published CRL acknowledgments"}
+	}
+	var result map[string][]string
+	if json.Unmarshal(raw, &result) != nil || result == nil {
+		return nil, &deploymentRuntimeError{"CRL_ACK_READ_FAILED", "invalid published CRL acknowledgment response"}
+	}
+	return result, nil
+}
+
 func (r *maintenanceRuntime) converge(ctx context.Context, inventory crlMaintenanceInventory, records map[string]createRootCRLRecord) error {
+	selectedProjections := func() []maintenancePublicCRL {
+		if inventory.ResumeIssuers == nil {
+			return inventory.Public
+		}
+		var selected []maintenancePublicCRL
+		for _, p := range inventory.Public {
+			if slices.ContainsFunc(p.Issuers, inventory.includesIssuer) {
+				selected = append(selected, p)
+			}
+		}
+		return selected
+	}
 	issuers := map[string]environmentCreateRegisteredIssuer{}
 	for _, i := range inventory.Issuers {
 		issuers[i.Issuer.ID] = i.Issuer
 	}
-	// Independent local roots break the provider transport-expiry cycle first.
-	// KV readers wait for native online recovery and local provider installation.
-	// Online issuers remain under their original provider; never mint keys here.
-	for _, c := range inventory.Consumers {
-		issuer := issuers[c.IssuerID]
-		if !c.Custody && issuer.Kind == "root" && issuer.Document["signer_provider"] == "offline" {
-			if err := r.install(ctx, c, issuer, records[c.IssuerID]); err != nil {
-				return err
-			}
-		}
-	}
 	if len(inventory.Consumers) == 0 {
 		return errors.New("no actual native CRL consumers discovered")
 	}
-	if err := r.refreshOpenBaoStartup(ctx, inventory); err != nil {
-		return err
-	}
-	if err := r.recoverOnline(ctx, inventory, records); err != nil {
-		return err
-	}
-	for _, c := range inventory.Consumers {
-		issuer := issuers[c.IssuerID]
-		if c.Custody && issuer.Kind == "root" && issuer.Document["signer_provider"] == "offline" {
-			if err := r.install(ctx, c, issuer, records[c.IssuerID]); err != nil {
+	if !r.verifyInstalled {
+		// Independent local roots break the provider transport-expiry cycle first.
+		// KV readers wait for native online recovery and local provider installation.
+		// Online issuers remain under their original provider; never mint keys here.
+		for _, c := range inventory.Consumers {
+			issuer := issuers[c.IssuerID]
+			if inventory.includesIssuer(c.IssuerID) && !c.Custody && issuer.Kind == "root" && issuer.Document["signer_provider"] == "offline" {
+				if err := r.install(ctx, c, issuer, records[c.IssuerID]); err != nil {
+					return err
+				}
+			}
+		}
+		if err := r.refreshOpenBaoStartup(ctx, inventory, records); err != nil {
+			return err
+		}
+		if r.resumePublished == "" {
+			if err := r.recoverOnline(ctx, inventory, records); err != nil {
 				return err
 			}
 		}
-	}
-	if err := r.publishPublicCRLs(ctx, inventory.Public, records); err != nil {
-		return err
-	}
-	var err error
-	inventory, err = r.repairDeferredWriters(ctx, inventory, records)
-	if err != nil {
-		return err
+		for _, c := range inventory.Consumers {
+			issuer := issuers[c.IssuerID]
+			if inventory.includesIssuer(c.IssuerID) && c.Custody && issuer.Kind == "root" && issuer.Document["signer_provider"] == "offline" {
+				if err := r.install(ctx, c, issuer, records[c.IssuerID]); err != nil {
+					return err
+				}
+			}
+		}
+		if err := r.publishPublicCRLs(ctx, selectedProjections(), records); err != nil {
+			return err
+		}
+		var err error
+		inventory, err = r.repairDeferredWriters(ctx, inventory, records)
+		if err != nil {
+			return err
+		}
 	}
 	reloadStarted := time.Now()
 	ticker := time.NewTicker(5 * time.Second)
@@ -402,35 +483,65 @@ func (r *maintenanceRuntime) converge(ctx context.Context, inventory crlMaintena
 			}
 			records[id] = current.Prior
 		}
+		batchedACKs := inventory.ResumeIssuers != nil
+		waitingForACKs := false
+		if batchedACKs {
+			acknowledged, err := r.publishedCRLAcknowledgments(ctx, inventory, records)
+			if err != nil {
+				return err
+			}
+			for _, c := range inventory.Consumers {
+				if inventory.includesIssuer(c.IssuerID) && !slices.Contains(acknowledged[c.IssuerID], c.ConsumerID) {
+					complete, waitingForACKs = false, true
+					pendingConsumers = append(pendingConsumers, c)
+					pending = append(pending, maintenanceCRLConsumerFailure(c, "acknowledgment missing", "CRL_ACK_MISSING", nil).Error())
+				}
+			}
+		}
 		for _, c := range inventory.Consumers {
+			if waitingForACKs || !inventory.includesIssuer(c.IssuerID) {
+				continue
+			}
 			record := records[c.IssuerID]
 			installed, err := r.installedCRL(ctx, c, issuers[c.IssuerID])
+			if ctx.Err() != nil {
+				return maintenanceCRLConsumerFailure(c, "installed state readback interrupted", "CRL_STATE_READ_FAILED", ctx.Err())
+			}
 			if err != nil || installed.Terminal != "" || installed.CRL.Digest != record.Digest {
 				complete = false
 				pendingConsumers = append(pendingConsumers, c)
-				pending = append(pending, c.Namespace+"/"+c.Pod+"/"+c.Container+" "+c.IssuerID+" state")
+				pending = append(pending, maintenanceCRLConsumerFailure(c, "readback did not match the current CRL", "CRL_STATE_MISMATCH", err).Error())
 				continue
 			}
 			if installed.IssuerSHA256 != deploymentplan.String(issuers[c.IssuerID].Document["certificate_fingerprint_sha256"]) {
-				return errors.New("consumer CRL state authority changed")
+				return maintenanceCRLConsumerFailure(c, "installed authority changed", "CRL_AUTHORITY_MISMATCH", nil)
 			}
 			if _, err := validateMaintenanceCRL(r.cfg.Environment, issuers[c.IssuerID], installed.CRL, true, time.Now()); err != nil {
 				complete = false
 				pendingConsumers = append(pendingConsumers, c)
-				pending = append(pending, c.Namespace+"/"+c.Pod+"/"+c.Container+" "+c.IssuerID+" state")
+				pending = append(pending, maintenanceCRLConsumerFailure(c, "installed state failed validation", "CRL_STATE_INVALID", nil).Error())
+				continue
+			}
+			if batchedACKs {
 				continue
 			}
 			raw, err := r.query(ctx, "SELECT EXISTS(SELECT 1 FROM pki_crl_acknowledgments WHERE issuer_id='"+c.IssuerID+"' AND digest='"+record.Digest+"' AND consumer_id='"+c.ConsumerID+"')")
+			if ctx.Err() != nil {
+				return maintenanceCRLConsumerFailure(c, "acknowledgment query interrupted", "CRL_ACK_READ_FAILED", ctx.Err())
+			}
 			if err != nil {
-				return err
+				return maintenanceCRLConsumerFailure(c, "acknowledgment query failed", "CRL_ACK_READ_FAILED", err)
 			}
 			if string(raw) != "t" {
 				complete = false
 				pendingConsumers = append(pendingConsumers, c)
-				pending = append(pending, c.ConsumerID+" "+c.IssuerID+" ACK")
+				pending = append(pending, maintenanceCRLConsumerFailure(c, "acknowledgment missing", "CRL_ACK_MISSING", nil).Error())
 			}
 		}
 		for id, issuer := range issuers {
+			if !inventory.includesIssuer(id) {
+				continue
+			}
 			for _, consumer := range inventory.Required[issuer.Domain] {
 				found := false
 				for _, c := range inventory.Consumers {
@@ -440,6 +551,9 @@ func (r *maintenanceRuntime) converge(ctx context.Context, inventory crlMaintena
 					}
 				}
 				if !found {
+					if waitingForACKs && issuer.Domain == "openbao_tls" {
+						continue // Complete the independent transport proof in the final verification pass.
+					}
 					verified, err := r.verifyRegistryTransportConsumer(ctx, inventory, issuers, records, issuer, consumer)
 					if err != nil {
 						return err
@@ -452,18 +566,22 @@ func (r *maintenanceRuntime) converge(ctx context.Context, inventory crlMaintena
 			}
 		}
 		if complete {
-			if err := r.verifyPublicCRLs(ctx, inventory.Public, records); err == nil {
+			if err := r.verifyPublicCRLs(ctx, selectedProjections(), records); err == nil {
 				return nil
 			} else {
 				pending = append(pending, err.Error())
 			}
 		}
 
+		if r.verifyInstalled {
+			return fmt.Errorf("published CRL verification incomplete: %s", strings.Join(pending, ", "))
+		}
+
 		if inventory.Restart && len(pendingConsumers) > 0 && time.Since(reloadStarted) >= 75*time.Second {
 			pendingInventory := inventory
 			pendingInventory.Consumers = pendingConsumers
 			if err := r.restartExpiredConsumers(ctx, pendingInventory, records); err != nil {
-				return err
+				return fmt.Errorf("%w; pending verification: %s", err, strings.Join(pending, ", "))
 			}
 			refreshed, err := r.observe(ctx)
 			if err != nil {
