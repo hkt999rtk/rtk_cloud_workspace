@@ -96,6 +96,10 @@ func checkQualifiedEnvironmentBaselines(ctx context.Context, plan *deploymentpla
 // qualification; exact resource admission is performed once by
 // Plan.Execute immediately after these checks.
 func executionEnvironmentChecks(c *compiledEnvironmentDeployment) map[string]deploymentplan.GateCheck {
+	var otaProof *otaRegistrationProof
+	if c.managedRegistrationUpgrade() {
+		otaProof = &otaRegistrationProof{}
+	}
 	return map[string]deploymentplan.GateCheck{
 		"deployment.target": func(ctx context.Context, p *deploymentplan.Plan) (deploymentplan.GateEvidence, error) {
 			if err := c.Fence(ctx, p); err != nil {
@@ -157,6 +161,9 @@ func executionEnvironmentChecks(c *compiledEnvironmentDeployment) map[string]dep
 			return deploymentplan.GateEvidence{SHA256: p.SHA256()}, nil
 		},
 		"deployment.pki": func(ctx context.Context, p *deploymentplan.Plan) (deploymentplan.GateEvidence, error) {
+			if otaProof != nil {
+				*otaProof = otaRegistrationProof{}
+			}
 			nextStep, abortSteps := environmentDeploymentSteps(ctx)
 			defer abortSteps()
 			nextStep("deployment.pki.before-fence")
@@ -190,21 +197,17 @@ func executionEnvironmentChecks(c *compiledEnvironmentDeployment) map[string]dep
 			if err := verifyEnvironmentCommittedCustody(store.checkRuntime, cutoff); err != nil {
 				return deploymentplan.GateEvidence{}, environmentRuntimePKIQualificationError(err)
 			}
-			for index, at := range []time.Time{now, cutoff} {
-				nextStep([]string{"deployment.pki.mqtt-now", "deployment.pki.mqtt-window"}[index])
-				if err := c.CheckMQTTFoundationIdentity(ctx, at, store.checkRuntime); err != nil {
-					return deploymentplan.GateEvidence{}, err
-				}
-				nextStep([]string{"deployment.pki.runtime-now", "deployment.pki.runtime-window"}[index])
-				if err := verifySecretStoreK8SRuntime(store, at); err != nil {
-					return deploymentplan.GateEvidence{}, environmentRuntimePKIQualificationError(err)
-				}
+			if err := c.verifyRuntimePKIWindow(ctx, store, now, cutoff, nextStep); err != nil {
+				return deploymentplan.GateEvidence{}, err
 			}
 			c.PKICheckedAt = now
 			c.PKIVerifiedUntil = cutoff
 			nextStep("deployment.pki.after-fence")
 			if err := c.Fence(ctx, p); err != nil {
 				return deploymentplan.GateEvidence{}, err
+			}
+			if otaProof != nil {
+				*otaProof = store.checkRuntime.otaRegistrationProof()
 			}
 			nextStep("")
 			return deploymentplan.GateEvidence{SHA256: p.SHA256(), PendingRolloutHealth: store.checkRuntime.pendingRolloutHealth()}, nil
@@ -224,7 +227,7 @@ func executionEnvironmentChecks(c *compiledEnvironmentDeployment) map[string]dep
 					if err := checkEnvironmentOTASchema(ctx, p, c.Store, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
 						return deploymentplan.GateEvidence{}, err
 					}
-					if err := checkEnvironmentOTARegistration(ctx, p, c.Release, c.Store, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
+					if err := checkEnvironmentOTARegistration(ctx, p, c.Release, c.Store, otaProof, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
 						return deploymentplan.GateEvidence{}, err
 					}
 					break

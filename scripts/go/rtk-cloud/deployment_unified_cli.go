@@ -88,6 +88,10 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 		Resolve:        resolveDeploymentConfig, Compile: compileEnvironmentDeployment,
 		Guard: recoveryMutationGuard,
 		Checks: func(c *compiledEnvironmentDeployment) map[string]deploymentplan.GateCheck {
+			var otaProof *otaRegistrationProof
+			if c.managedRegistrationUpgrade() {
+				otaProof = &otaRegistrationProof{}
+			}
 			return map[string]deploymentplan.GateCheck{
 				"deployment.target": func(ctx context.Context, p *deploymentplan.Plan) (deploymentplan.GateEvidence, error) {
 					if err := c.Fence(ctx, p); err != nil {
@@ -167,9 +171,11 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 						if err := checkEnvironmentOTASchema(ctx, p, c.Store, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
 							return deploymentplan.GateEvidence{}, err
 						}
-						nextStep("deployment.execution.ota-registration")
-						if err := checkEnvironmentOTARegistration(ctx, p, c.Release, c.Store, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
-							return deploymentplan.GateEvidence{}, err
+						if otaProof == nil {
+							nextStep("deployment.execution.ota-registration")
+							if err := checkEnvironmentOTARegistration(ctx, p, c.Release, c.Store, nil, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
+								return deploymentplan.GateEvidence{}, err
+							}
 						}
 					}
 					nextStep("deployment.execution.permissions")
@@ -192,6 +198,9 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 					return deploymentplan.GateEvidence{SHA256: p.SHA256()}, nil
 				},
 				"deployment.pki": func(ctx context.Context, p *deploymentplan.Plan) (deploymentplan.GateEvidence, error) {
+					if otaProof != nil {
+						*otaProof = otaRegistrationProof{}
+					}
 					nextStep, abortSteps := environmentDeploymentSteps(ctx)
 					defer abortSteps()
 					nextStep("deployment.pki.before-fence")
@@ -227,19 +236,15 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 					if err := verifyEnvironmentCommittedCustody(store.checkRuntime, c.PKIVerifiedUntil); err != nil {
 						return deploymentplan.GateEvidence{}, environmentRuntimePKIQualificationError(err)
 					}
-					for index, at := range []time.Time{now, now.Add(time.Duration(window) * time.Second)} {
-						nextStep([]string{"deployment.pki.mqtt-now", "deployment.pki.mqtt-window"}[index])
-						if err := c.CheckMQTTFoundationIdentity(ctx, at, store.checkRuntime); err != nil {
-							return deploymentplan.GateEvidence{}, err
-						}
-						nextStep([]string{"deployment.pki.runtime-now", "deployment.pki.runtime-window"}[index])
-						if err := verifySecretStoreK8SRuntime(store, at); err != nil {
-							return deploymentplan.GateEvidence{}, environmentRuntimePKIQualificationError(err)
-						}
+					if err := c.verifyRuntimePKIWindow(ctx, store, now, c.PKIVerifiedUntil, nextStep); err != nil {
+						return deploymentplan.GateEvidence{}, err
 					}
 					nextStep("deployment.pki.after-fence")
 					if err := c.Fence(ctx, p); err != nil {
 						return deploymentplan.GateEvidence{}, err
+					}
+					if otaProof != nil {
+						*otaProof = store.checkRuntime.otaRegistrationProof()
 					}
 					nextStep("")
 					evidence := deploymentplan.GateEvidence{SHA256: p.SHA256(), PendingRolloutHealth: store.checkRuntime.pendingRolloutHealth()}
@@ -254,6 +259,15 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 					store.checkRuntime = c.newCheckRuntime(ctx)
 					if err := verifyEnvironmentReleaseSchemasForPlan(ctx, c.Configuration, store, c.Release, p, c.Backend.Read); err != nil {
 						return deploymentplan.GateEvidence{}, environmentSchemaQualificationError(err)
+					}
+					if otaProof != nil {
+						nextStep, abortSteps := environmentDeploymentSteps(ctx)
+						defer abortSteps()
+						nextStep("deployment.compatibility.ota-registration")
+						if err := checkEnvironmentOTARegistration(ctx, p, c.Release, c.Store, otaProof, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
+							return deploymentplan.GateEvidence{}, err
+						}
+						nextStep("")
 					}
 					for _, resource := range p.Resources {
 						target, err := environmentPaymentSimulatorTarget(resource)

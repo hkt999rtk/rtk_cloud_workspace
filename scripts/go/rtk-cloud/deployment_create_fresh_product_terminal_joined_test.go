@@ -853,7 +853,7 @@ func (j *freshProductTerminalJoinedScenario) run(t *testing.T, scenario *current
 		assertJoinedProductBirthPreserved(t, f, j, api, birth)
 		assertJoinedFreshSuccessorBindingRefusesChanges(t, f, next, nextReview)
 	}
-	// Each maintained runtime consumer receives the original mirror and native
+	// Each maintained runtime consumer receives its OpenBao registration and native
 	// bootstrap tuple through the actual fresh-target binder and ordinary engine.
 	renderInventory, err := native.Inventory(ctx, parent.Stack)
 	if err != nil {
@@ -959,6 +959,11 @@ func (j *freshProductTerminalJoinedScenario) run(t *testing.T, scenario *current
 			t.Fatal(err)
 		}
 		if len(counts) > 0 {
+			for id := range counts {
+				if !nativeRegistrationProjection(body, mqttFoundationPrimary(body), outputs[id].Service) {
+					t.Fatal("missing native registration projection", id)
+				}
+			}
 			consumers = append(consumers, deploymentplan.Definition{Object: body, Phase: "workload"})
 		}
 	}
@@ -987,7 +992,7 @@ func (j *freshProductTerminalJoinedScenario) run(t *testing.T, scenario *current
 		t.Fatal("actual native five runtime installation", err)
 	}
 	// This is the isolated native registry boundary: ACKs arrive only after those
-	// consumers have actually accepted their original mirror/session tuple.
+	// consumers have actually accepted their original registration and session.
 	for _, o := range f.l.Outputs {
 		if !slices.Contains(f.installed, o.Subject) {
 			f.installed = append(f.installed, o.Subject)
@@ -1573,14 +1578,14 @@ func (j *freshProductTerminalJoinedScenario) prepareInitialTransport(t *testing.
 type joinedProductBirth struct {
 	programme, installed []byte
 	materials            map[string]string
-	mirrors              map[string]string
-	uids                 map[string]string
-	key, csr, session    string
+
+	uids              map[string]string
+	key, csr, session string
 }
 
 func captureJoinedProductBirth(t *testing.T, f *productProtocolFixture, api deploymentplan.Backend, installed *environmentProductIdentitySession) joinedProductBirth {
 	t.Helper()
-	out := joinedProductBirth{materials: map[string]string{}, mirrors: map[string]string{}, uids: map[string]string{}, key: environmentPreflightBytesSHA256([]byte(f.bootstrap["bootstrap.key"])), csr: environmentPreflightBytesSHA256([]byte(f.bootstrap["bootstrap.csr"])), session: installed.Ceremony.BootstrapSessionID}
+	out := joinedProductBirth{materials: map[string]string{}, uids: map[string]string{}, key: environmentPreflightBytesSHA256([]byte(f.bootstrap["bootstrap.key"])), csr: environmentPreflightBytesSHA256([]byte(f.bootstrap["bootstrap.csr"])), session: installed.Ceremony.BootstrapSessionID}
 	var err error
 	out.programme, err = os.ReadFile(filepath.Join(f.store.Root, freshProductProgramPath(f.e.Journal.PlanSHA256)))
 	if err != nil {
@@ -1590,13 +1595,12 @@ func captureJoinedProductBirth(t *testing.T, f *productProtocolFixture, api depl
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, receipt := range installed.Outputs {
+	for i, receipt := range installed.Outputs {
 		o, err := api.Read(t.Context(), receipt.ResourceID)
-		if err != nil || o == nil {
-			t.Fatal("original native output", err)
+		if err != nil || o != nil || !f.l.custodyOnly(f.l.Outputs[i]) || !f.l.validProductOwner(f.l.Outputs[i], receipt) {
+			t.Fatal("unexpected private mirror or missing original enrollment", receipt.Subject, err)
 		}
-		out.uids[receipt.ResourceID] = deploymentplan.String(deploymentplan.Map(o["metadata"])["uid"])
-		out.mirrors[receipt.ResourceID] = deploymentplan.Digest(deploymentplan.Projection(o))
+		out.uids[receipt.ResourceID] = receipt.EnrollmentUID
 		out.materials[receipt.Subject] = environmentPreflightBytesSHA256(f.states[receipt.Subject]) + deploymentplan.Digest(f.rows[receipt.Subject])
 	}
 	return out
@@ -1608,10 +1612,9 @@ func assertJoinedProductBirthPreserved(t *testing.T, f *productProtocolFixture, 
 	if !bytes.Equal(programme, birth.programme) || !bytes.Equal(installed, birth.installed) || environmentPreflightBytesSHA256(j.key) != birth.key || environmentPreflightBytesSHA256(j.csr) != birth.csr {
 		t.Fatal("same-key successor changed original programme/installed/key/CSR")
 	}
-	for id, uid := range birth.uids {
-		o, err := api.Read(t.Context(), id)
-		if err != nil || o == nil || deploymentplan.Map(o["metadata"])["uid"] != uid || deploymentplan.Digest(deploymentplan.Projection(o)) != birth.mirrors[id] {
-			t.Fatal("same-key successor changed native product mirror", id, err)
+	for id := range birth.uids {
+		if o, err := api.Read(t.Context(), id); err != nil || o != nil {
+			t.Fatal("same-key successor created a private mirror", id, err)
 		}
 	}
 	for subject, hash := range birth.materials {
@@ -1865,19 +1868,8 @@ func (j *freshProductTerminalJoinedScenario) productStateBoundary(t *testing.T, 
 	if i < 0 || n < 0 || n+1 >= len(args) || len(args[i:]) != 7 || args[i+2] != "--container" || args[i+3] != "enroll" || args[i+4] != "--" || args[i+5] != "cat" || !strings.HasPrefix(args[i+1], "deployment/pki-product-") {
 		return nil, 0, false
 	}
-	if len(input) != 0 || args[n+1] != f.p.Stack+"-video-cloud" {
-		return nil, 1, true
-	}
-	id := "Deployment/" + args[n+1] + "/" + strings.TrimPrefix(args[i+1], "deployment/")
-	var owner deploymentplan.Object
-	if readExecutionJSON(filepath.Join(os.Getenv("RTK_LATE_NATIVE_OBJECTS"), strings.ReplaceAll(id, "/", "_")+".json"), &owner) != nil {
-		return nil, 1, true
-	}
-	subject, role := j.productEnrollmentSubject(t, f, owner, true)
-	if subject == "" || args[i+6] != environmentCreateServiceOwnerIdentityPath(role, "client.json") || len(f.states[subject]) == 0 {
-		return nil, 1, true
-	}
-	return f.states[subject], 0, true
+	t.Fatal("native registration exported the private client record")
+	return nil, 1, true
 }
 
 func (j *freshProductTerminalJoinedScenario) completedJobWaitBoundary(t *testing.T, f *productProtocolFixture, args []string) ([]byte, int, bool) {

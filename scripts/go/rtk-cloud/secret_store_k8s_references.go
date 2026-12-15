@@ -10,8 +10,8 @@ import (
 )
 
 // Runtime validity belongs to credentials used by current or planned consumers.
-// Historical exports keep their original bytes and keypair checks; retaining a
-// zero-replica rollout revision does not keep its old listener credential active.
+// Only admitted registration mirrors can lose their file-pair dependency.
+// Old zero-replica revisions do not keep a listener credential active.
 func liveRuntimeSecretReferences(store secretStore) (map[string]bool, map[string]bool, error) {
 	raw, err := secretCheckKubectl([]*deploymentCheckRuntime{store.checkRuntime}, false, "--kubeconfig", store.KubeconfigPath(), "get", "pods,deployments,statefulsets,daemonsets,replicasets,replicationcontrollers,jobs,cronjobs,ingresses,serviceaccounts", "--all-namespaces", "-o", "json")
 	if err != nil {
@@ -32,38 +32,102 @@ func liveRuntimeSecretReferences(store secretStore) (map[string]bool, map[string
 			return nil, nil, errors.New("current credential consumer inventory has an unknown kind or namespace")
 		}
 	}
-	if store.checkRuntime != nil && store.checkRuntime.preflightPlan != nil {
-		for _, r := range store.checkRuntime.preflightPlan.Resources {
-			if r.Desired != nil {
-				list.Items = append(list.Items, r.Desired)
-			} else if r.Baseline != nil {
-				list.Items = append(list.Items, r.Baseline)
+	rt := store.checkRuntime
+	var planned []deploymentplan.Object
+	if rt != nil && rt.preflightPlan != nil {
+		for _, resource := range rt.preflightPlan.Resources {
+			o := resource.Desired
+			if o == nil {
+				o = resource.Baseline
 			}
+			if o == nil {
+				continue
+			}
+			planned = append(planned, o)
 		}
 	}
 	stack := "video-cloud-" + store.Environment
-	refs, err := runtimeSecretReferenceIndex(stack, list.Items)
-	if err != nil || store.checkRuntime == nil || store.checkRuntime.devHealth == nil {
+	refs, err := runtimeSecretReferenceIndex(stack, append(list.Items, planned...))
+	if err != nil || !rt.managedRegistrationScope() {
 		return refs, refs, err
 	}
-	store.checkRuntime.devHealth.inventory = list.Items
-	rt := store.checkRuntime.custodyReader
+	if rt.devHealth != nil {
+		rt.devHealth.inventory = list.Items
+	}
+	cfg := rt.custodyReader.cfg
 	var deployments []deploymentplan.Object
 	for _, o := range list.Items {
 		if o["kind"] == "Deployment" {
 			deployments = append(deployments, o)
 		}
 	}
-	generation, _, err := environmentCustodyAdmissionWorkloads(rt.cfg, deployments)
+	generation, _, err := environmentCustodyAdmissionWorkloads(cfg, deployments)
 	if err != nil {
 		return nil, nil, err
 	}
-	binding, err := readEnvironmentCustodyBootstrapBinding(rt.cfg, rt.store, generation)
-	if err != nil || binding == nil {
+	// Use the custody proof from this invocation. Reading another binding
+	// here could mix two observations across an ownership change.
+	if rt.admitRegistration != nil {
+		if err := rt.admitRegistration(); err != nil {
+			return nil, nil, err
+		}
+	}
+	admission := rt.registrations
+	if admission == nil || admission.binding == nil || admission.binding.Generation != generation {
 		return nil, nil, errors.New("original registration custody binding unavailable")
 	}
-	clients, err := registrationClientReferences(rt.cfg, binding, list.Items)
+	observed := map[string]string{}
+	for _, d := range deployments {
+		if id := deploymentplan.ID(d); admission.ownerUIDs[id] != "" {
+			observed[id] = deploymentplan.String(deploymentplan.Map(d["metadata"])["uid"])
+		}
+	}
+	for id, uid := range admission.ownerUIDs {
+		if observed[id] != uid {
+			return nil, nil, errors.New("registration owner changed during credential inventory: " + id)
+		}
+	}
+	clients, err := registrationConsumerReferences(cfg, admission.binding, list.Items, rt.preflightPlan)
 	return refs, clients, err
+}
+
+// Index the candidate separately so its image cannot mask a live Pod.
+// Only a reviewed update of the same UID may inherit the managed mount.
+func registrationConsumerReferences(cfg deploymentConfig, binding *environmentCustodyBinding, live []deploymentplan.Object, plan *deploymentplan.Plan) (map[string]bool, error) {
+	clients, err := registrationClientReferences(cfg, binding, live)
+	if err != nil || plan == nil {
+		return clients, err
+	}
+	owners := map[string]string{}
+	for _, o := range live {
+		if o["kind"] == "Deployment" {
+			owners[deploymentplan.ID(o)] = deploymentplan.String(deploymentplan.Map(o["metadata"])["uid"])
+		}
+	}
+	var planned []deploymentplan.Object
+	for _, resource := range plan.Resources {
+		o := resource.Desired
+		if o == nil {
+			o = resource.Baseline
+		}
+		if o == nil {
+			continue
+		}
+		if o["kind"] == "Deployment" && deploymentplan.ID(o) == resource.ID && resource.UID != "" && owners[resource.ID] == resource.UID && (resource.Action == "update" || resource.Action == "retain") {
+			o = deploymentplan.Clone(o)
+			meta := deploymentplan.Map(o["metadata"])
+			if meta["uid"] != nil && meta["uid"] != resource.UID {
+				return nil, errors.New("registration target UID differs")
+			}
+			meta["uid"] = resource.UID
+		}
+		planned = append(planned, o)
+	}
+	targets, err := registrationClientReferences(cfg, binding, planned)
+	for id := range targets {
+		clients[id] = true
+	}
+	return clients, err
 }
 
 func runtimeSecretReferenceIndex(stack string, objects []deploymentplan.Object) (map[string]bool, error) {
@@ -248,7 +312,7 @@ func registrationClientReferences(cfg deploymentConfig, binding *environmentCust
 	if err != nil {
 		return nil, err
 	}
-	if cfg.Environment != "dev" || cfg.Values["PKI_STATE_BACKEND"] != "openbao" || binding == nil {
+	if cfg.Values["PKI_STATE_BACKEND"] != "openbao" || binding == nil {
 		return runtimeSecretReferenceIndex(stack, objects)
 	}
 	ns := stack + "-video-cloud"
@@ -335,22 +399,13 @@ func managedRegistrationClient(cfg deploymentConfig, binding *environmentCustody
 			return false
 		}
 	}
-	required := map[string]string{
-		"PKI_STATE_BACKEND":               "openbao",
-		"PKI_STATE_KV_MOUNT":              cfg.Values["PKI_STATE_KV_MOUNT"],
-		"PKI_STATE_RECORD_PREFIX":         prefix,
-		"PKI_STATE_OPENBAO_ROLE":          environmentCustodyRoleName(prefix),
-		"PKI_ENVIRONMENT":                 cfg.Environment,
-		"PKI_REGISTRATION_ROOT_SHA256":    binding.ServiceRootSHA256,
-		"PKI_REGISTRATION_IDENTITY_STATE": environmentCreateServiceState + "/private/client.json",
-		"PKI_REGISTRATION_RENEWAL_URL":    "https://certissuer." + ns + ".svc:18445",
-		"PKI_REGISTRATION_CONTROLLER_URL": "https://pki-controller." + ns + ".svc:18446",
-	}
+	required := registrationTransportSettings(cfg.Values["CLOUD_STACK_NAME"], binding.ServiceRootSHA256)
+	required["PKI_STATE_BACKEND"] = "openbao"
+	required["PKI_STATE_KV_MOUNT"] = cfg.Values["PKI_STATE_KV_MOUNT"]
+	required["PKI_STATE_RECORD_PREFIX"] = prefix
+	required["PKI_STATE_OPENBAO_ROLE"] = environmentCustodyRoleName(prefix)
+	required["PKI_ENVIRONMENT"] = cfg.Environment
 	const trustPath = "/run/pki-registration-service-trust"
-	for prefix, service := range map[string]string{"PKI_REGISTRATION_CONTROLLER": "pki-controller", "PKI_REGISTRATION_RENEWAL": "certissuer"} {
-		environmentCreateServiceHTTPSettings(required, prefix, service+"."+ns+".svc", binding.ServiceRootSHA256, false, environmentCreateBootstrapPlan{})
-		required[prefix+"_TLS_CA"] = trustPath + "/root.pem"
-	}
 	env, err := environmentPKINamedFields(c["env"])
 	if err != nil || owner.Clients[0].StatePath != required["PKI_REGISTRATION_IDENTITY_STATE"] {
 		return false
@@ -363,7 +418,7 @@ func managedRegistrationClient(cfg deploymentConfig, binding *environmentCustody
 	const volume = "platform-service-identity"
 	mounts, err := environmentPKINamedFields(c["volumeMounts"])
 	m := mounts[volume]
-	if err != nil || m["mountPath"] != "/etc/video_cloud/platform-service" || m["readOnly"] != true || m["subPath"] != nil || m["subPathExpr"] != nil {
+	if err != nil || m != nil && (m["mountPath"] != "/etc/video_cloud/platform-service" || m["readOnly"] != true || m["subPath"] != nil || m["subPathExpr"] != nil) {
 		return false
 	}
 	volumes, err := environmentPKINamedFields(spec["volumes"])
@@ -379,6 +434,16 @@ func managedRegistrationClient(cfg deploymentConfig, binding *environmentCustody
 	trust := mounts["pki-registration-service-trust"]
 	source := deploymentplan.Map(volumes["pki-registration-service-trust"]["configMap"])
 	if trust["mountPath"] != trustPath || trust["readOnly"] != true || trust["subPath"] != nil || trust["subPathExpr"] != nil || source["name"] != "pki-create-service-trust" || source["items"] != nil {
+		return false
+	}
+	if m == nil {
+		placement["kind"] = "Deployment"
+		deploymentplan.Map(placement["metadata"])["name"] = id
+		for _, p := range products {
+			if owner.Clients[0].Subject == p.Subject && slices.Contains(owner.StorageAliases, p.Claim) && nativeRegistrationProjection(placement, c, p.Service) {
+				return true
+			}
+		}
 		return false
 	}
 	legacy := deploymentplan.Map(volumes[volume]["secret"])

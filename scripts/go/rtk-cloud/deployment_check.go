@@ -475,9 +475,15 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 	} else {
 		store.checkRuntime = newEnvironmentCheckRuntime(ctx, cfg, store, nil, "")
 	}
-	if o.phase == deploymentCheckPostDeploy && cfg.Environment == "dev" && cfg.Values["PKI_STATE_BACKEND"] == "openbao" &&
+	healthAt := time.Now().UTC()
+	if o.phase == deploymentCheckPostDeploy && cfg.Values["PKI_STATE_BACKEND"] == "openbao" &&
 		store.checkRuntime.custodyRequired && store.checkRuntime.custodyReader != nil && store.checkRuntime.preflightPlan == nil {
-		store.checkRuntime.devHealth = &devHealthChecks{slots: make(chan struct{}, 6)}
+		if cfg.Environment == "dev" {
+			store.checkRuntime.devHealth = &devHealthChecks{slots: make(chan struct{}, 6)}
+		}
+		store.checkRuntime.admitRegistration = sync.OnceValue(func() error {
+			return verifyEnvironmentCommittedCustody(store.checkRuntime, healthAt)
+		})
 	}
 	type task struct {
 		id           string
@@ -505,7 +511,7 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 			return f.Close()
 		}},
 		{"secrets.bindings", true, []string{"secrets.local", "k8s.access-input"}, func() error { return deps.bindings(store) }},
-		{"pki.runtime", true, []string{"secrets.local", "k8s.access-input"}, func() error { return deps.runtime(store, time.Now()) }},
+		{"pki.runtime", true, []string{"secrets.local", "k8s.access-input"}, func() error { return deps.runtime(store, healthAt) }},
 		{"workloads.runtime", true, []string{"secrets.local", "k8s.access-input"}, func() error {
 			if deps.workloads == nil {
 				return errors.New("workload health checker is unavailable")
@@ -523,6 +529,9 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 	}
 	if cfg.Values["PKI_STATE_BACKEND"] == "openbao" {
 		tasks = append(tasks, task{"pki.custody", true, []string{"secrets.local", "k8s.access-input"}, func() error {
+			if admit := store.checkRuntime.admitRegistration; admit != nil {
+				return admit()
+			}
 			return verifyEnvironmentCommittedCustody(store.checkRuntime, time.Now().UTC())
 		}})
 	}

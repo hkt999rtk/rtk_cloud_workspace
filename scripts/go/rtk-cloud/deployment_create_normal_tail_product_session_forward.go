@@ -124,30 +124,18 @@ func savedProductSessionForwardDependencies(dependencies []deploymentplan.Resour
 // original env slot and change only the acknowledged session value.
 func productSessionForwardACKInPlace(object deploymentplan.Object, outputs map[string]environmentCreateProductIdentity, consumers map[string]int, old, renewed environmentCreateServiceCeremony) error {
 	expected := deploymentplan.Clone(object)
-	if err := resolveCreateNormalTailProductACK(expected, outputs, consumers, old, true); err != nil {
+	selected := map[int]bool{}
+	if err := projectProductRegistrationACK(expected, outputs, consumers, old, true, selected); err != nil {
 		return err
 	}
 	pod, wanted := environmentPKIPod(object), environmentPKIPod(expected)
 	if pod == nil {
 		return nil
 	}
-	volumes := map[string]bool{}
-	namespace := deploymentplan.String(deploymentplan.Map(object["metadata"])["namespace"])
-	for _, raw := range certIssuerObjectList(pod["volumes"]) {
-		v := deploymentplan.Map(raw)
-		id := "Secret/" + namespace + "/" + deploymentplan.String(deploymentplan.Map(v["secret"])["secretName"])
-		if _, ok := outputs[id]; ok {
-			volumes[deploymentplan.String(v["name"])] = true
-		}
-	}
 	var sessions []deploymentplan.Object
 	for i, raw := range certIssuerObjectList(pod["containers"]) {
 		container := deploymentplan.Map(raw)
-		selected := false
-		for _, mount := range certIssuerObjectList(container["volumeMounts"]) {
-			selected = selected || volumes[deploymentplan.String(deploymentplan.Map(mount)["name"])]
-		}
-		if !selected {
+		if !selected[i] {
 			continue
 		}
 		want := deploymentplan.Map(certIssuerObjectList(wanted["containers"])[i])
@@ -193,7 +181,7 @@ func buildCreateNormalTailProductSessionForward(cfg deploymentConfig, l *createN
 		}
 		for i, output := range l.Outputs {
 			r := installed.Outputs[i]
-			if r.ResourceID != output.ID || r.Subject != output.Subject || !environmentBootstrapOwnerUUID.MatchString(r.SecretUID) || validateEnvironmentProductIdentityStorage(cfg, l, output, r) != nil || !environmentPreflightDigest.MatchString(r.CertificateSHA256) {
+			if r.ResourceID != output.ID || r.Subject != output.Subject || !l.validProductOwner(output, r) || validateEnvironmentProductIdentityStorage(cfg, l, output, r) != nil || !environmentPreflightDigest.MatchString(r.CertificateSHA256) {
 				return nil, productSessionForwardBlocked("permanent-output-identity")
 			}
 		}

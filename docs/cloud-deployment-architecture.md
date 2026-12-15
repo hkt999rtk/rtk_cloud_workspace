@@ -1553,7 +1553,7 @@ deployment consume the same maintained setting.
 The core-API-plus-`otaregistrar` deployment topology is retired. Its enablement
 setting, Deployment/Service templates, rollout branches and network access
 entries are removed. `otaservice` is the sole supported OTA process/registration
-owner. The shared `ota-service-platform-identity` Secret and `ota-service-0`
+owner. The file-backed `ota-service-platform-identity` Secret and `ota-service-0`
 instance remain unchanged; ordinary retirement cannot delete their credentials
 or OTA persistent data.
 
@@ -1623,6 +1623,12 @@ without starting the service or accessing identities, databases or the network.
 ordering as Account Manager's digest and reads the original UID-fenced Account
 Manager database with frozen identity. It checks same-version immutable content,
 certificate-bound workload/instance approval and existing publication metadata.
+For OpenBao upgrades, compatibility runs the approval query after PKI
+has checked the current time and the upgrade cutoff and rechecked ownership.
+The query uses the issuer of the exact admitted `service:ota` certificate.
+The issuer fingerprint is held in memory for that check and plan digest only.
+Missing evidence blocks the query. The immediate execution recheck obtains
+fresh evidence. The compatibility Secret supplies no issuer for this path.
 Preflight changes no registry record, publication or service status and requires
 no OTA readiness. Native registration, lease renewal, heartbeats and Ready evidence
 belong to post-deploy acceptance.
@@ -3257,7 +3263,7 @@ use 0700 directories and 0600 files.
 | `deployment/reports/dev-flow-reorganization-<date>.md` | Operator records verified causes, repair and regression evidence for human review; it is not deployment completion evidence. |
 
 Fresh product sessions and remaining-product sessions share the same enrollment,
-mirror and native registration ACK mechanisms. Finalization follows installation;
+custody verification and native registration ACK mechanisms. Finalization follows installation;
 the final acceptance target omits transition-only ACK settings. Historical
 bootstrap plans, original CA material, existing runtime credentials and completed
 migration receipts are not rewritten to match the new program.
@@ -3808,9 +3814,22 @@ mount, state-path key and credential Root. The original enrollment child plan
 and journal in the canonical environment's `deployment/rollback/<sha>/` supply
 the execution profile even after that enrollment Deployment retires. Inspection
 does not need its container, Controller HTTP, or the finalized bootstrap session.
-It accepts genuine current renewal rather than comparing the current leaf with
-an old bootstrap delivery mirror; mirror ownership remains checked while the
-declared consumer still mounts that resource.
+For MQTT Foundation, Shadow Worker, OTA, Video Storage and WebRTC, new OpenBao
+programs bind the accepted enrollment Deployment UID and public issuance in
+`deployment/create/<parent>/bootstrap/product-identities/<scope>/service/identity-<role>.json`
+and record the logical custody reference and enrollment UID in the same scope's
+`installed.json`. The old Secret resource name remains a stable roster key.
+No private key leaves the workload to populate that Secret. Resume checks the
+original enrollment against its journal. Current inspection accepts an admitted
+renewal under the same authority. Historical programs still prove the delivery
+stages recorded in their original scope.
+
+Upgrade compares the original and proposed native workload settings, then
+admits only the removal of the matching read-only registration volume and
+its three file settings. The original OpenBao role, record, trust and owner
+remain mandatory. Health and upgrade verify the current key, public issuance
+and Account Manager listener. Existing Secrets stay available for rollback.
+File-backed clients and LogIngester keep their own delivery contracts.
 
 The inspection command reads committed KV state and native SQL issuance,
 current signed CRLs and Root distrust policy, and emits only public metadata.

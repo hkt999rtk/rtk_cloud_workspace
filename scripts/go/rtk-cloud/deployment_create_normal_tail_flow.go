@@ -85,6 +85,21 @@ func tryUnifiedCreateNormalTail(ctx context.Context, cfg deploymentConfig, o uni
 	}
 	needsProducer := false
 	for _, product := range products {
+		if cfg.Values["PKI_STATE_BACKEND"] == "openbao" && registrationFilePrefix(product.Service) != "" {
+			if h.Bindings.ProductIdentities == nil {
+				if len(h.OriginalPlan.Bootstrap.ProductIdentities) != 0 || h.Bindings.Owners["Deployment/"+h.Bindings.Stack+"-video-cloud/"+environmentCustodyProductWorkload(product.Service)] != "" {
+					return fail(environmentCreateBootstrapBlocker("existing registration lacks its original enrollment binding"))
+				}
+				// The original plan predates product enrollment. Only its
+				// qualified remaining program may produce these identities.
+				needsProducer = true
+				continue
+			}
+			if h.Bindings.Custody == nil || h.Bindings.ProductIdentities.ParentSHA256 != h.Bindings.Custody.Generation || h.Bindings.Custody.Generation != e.Journal.PlanSHA256 {
+				return fail(environmentCreateBootstrapBlocker("original product enrollment generation differs from custody"))
+			}
+			continue
+		}
 		needsProducer = needsProducer || h.Bindings.Owners[product.ID] == ""
 	}
 	if _, err := os.Lstat(createNormalTailProgramPath(e)); err == nil || !errors.Is(err, os.ErrNotExist) || needsProducer {

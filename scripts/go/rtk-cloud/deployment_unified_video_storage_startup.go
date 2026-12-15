@@ -237,6 +237,9 @@ func validateEnvironmentVideoStorageStartup(definitions []deploymentplan.Definit
 			}
 		}
 		for _, pair := range [][3]string{{"VIDEO_CLOUD_VIDEO_STORAGE_SERVICE_CLIENT_CERT", "platform-service-identity", "client.crt"}, {"VIDEO_CLOUD_VIDEO_STORAGE_SERVICE_CLIENT_KEY", "platform-service-identity", "client.key"}, {"VIDEO_CLOUD_VIDEO_STORAGE_SERVICE_SERVER_CA", "platform-service-identity", "server-ca.crt"}, {"VIDEO_CLOUD_CLIP_PRIVATE_KEY_PATH", "clip-crypto", "clip-private-key.pem"}} {
+			if pair[1] == "platform-service-identity" && nativeRegistrationProjection(d.Object, c, "video-storage") {
+				continue
+			}
 			file, err := coreMQTTFile(d.Object, c, pair[1], pair[2])
 			if err != nil || file.kind != "Secret" || mqttFoundationEnv(c, pair[0]) != file.file {
 				return fail("candidate VideoStorage file does not map to its original read-only Secret path")
@@ -331,6 +334,9 @@ func checkEnvironmentVideoStorageStartup(ctx context.Context, p *deploymentplan.
 			refs[id] = append(refs[id], deploymentplan.String(ref["key"]))
 		}
 		for _, pair := range [][2]string{{"platform-service-identity", "client.crt"}, {"platform-service-identity", "client.key"}, {"platform-service-identity", "server-ca.crt"}, {"clip-crypto", "clip-private-key.pem"}} {
+			if pair[0] == "platform-service-identity" && nativeRegistrationProjection(r.Desired, c, "video-storage") {
+				continue
+			}
 			file, _ := coreMQTTFile(r.Desired, c, pair[0], pair[1])
 			if old != nil {
 				before, e := coreMQTTFile(r.Baseline, old, pair[0], pair[1])

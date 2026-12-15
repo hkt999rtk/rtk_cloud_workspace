@@ -191,6 +191,19 @@ func validatePlatformServiceIdentityMaterial(identity, listener map[string]any, 
 	if err != nil {
 		return err
 	}
+	serverCA, err := kubernetesSecretBytes(identity, "server-ca.crt")
+	if err != nil {
+		return err
+	}
+	return validateRegistrationClientChain(clientChain, serverCA, listener, subject, serverDNS, now)
+}
+
+// Callers prove key possession with either the original Secret pair or the
+// native committed-state reader. Only public certificates cross this boundary.
+func validateRegistrationClientChain(clientChain []*x509.Certificate, serverCA []byte, listener map[string]any, subject, serverDNS string, now time.Time) error {
+	if len(clientChain) == 0 || clientChain[0] == nil {
+		return fmt.Errorf("platform service client certificate is missing")
+	}
 	client := clientChain[0]
 	if client.IsCA || client.Subject.CommonName != subject || len(client.Subject.Names) != 1 || client.KeyUsage != x509.KeyUsageDigitalSignature || len(client.ExtKeyUsage) != 1 || client.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth || len(client.DNSNames)+len(client.IPAddresses)+len(client.URIs)+len(client.EmailAddresses) != 0 {
 		return fmt.Errorf("platform service client certificate has the wrong identity or purpose")
@@ -211,6 +224,9 @@ func validatePlatformServiceIdentityMaterial(identity, listener map[string]any, 
 	intermediates := x509.NewCertPool()
 	for _, certificate := range clientChain[1:] {
 		intermediates.AddCert(certificate)
+	}
+	if now.Before(client.NotBefore) || !now.Before(client.NotAfter) {
+		return fmt.Errorf("platform service client certificate is outside its validity period")
 	}
 	verified, err := client.Verify(x509.VerifyOptions{Roots: clientRoots, Intermediates: intermediates, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
 	if err != nil {
@@ -249,10 +265,6 @@ func validatePlatformServiceIdentityMaterial(identity, listener map[string]any, 
 	}
 	if !trustedAndUnrevoked {
 		return fmt.Errorf("platform service client certificate has no current issuer CRL or is revoked")
-	}
-	serverCA, err := kubernetesSecretBytes(identity, "server-ca.crt")
-	if err != nil {
-		return err
 	}
 	serverRoots, err := certificateRoots(serverCA, now)
 	if err != nil {

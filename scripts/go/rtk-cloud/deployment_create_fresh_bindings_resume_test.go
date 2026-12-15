@@ -37,7 +37,7 @@ func TestFreshBootstrapBindingsResumePreservesOriginalIdentityAndAllowsNewResour
 			case "foreign-custody":
 				current.Custody.OpenBaoRootSHA256 = strings.Repeat("f", 64)
 			}
-			err := validateFreshBootstrapBindingsContinuity("dev", parent, scope, outputs, old, current)
+			err := validateFreshBootstrapBindingsContinuity("dev", parent, scope, &createNormalTailProductLifecycle{Outputs: outputs}, old, current)
 			valid := mode == "unchanged" || mode == "new-resources" || mode == "renewed-session"
 			if (err == nil) != valid {
 				t.Fatal("unexpected original binding continuity", mode, err)

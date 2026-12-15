@@ -412,7 +412,7 @@ func inspectEnvironmentProductCustody(ctx context.Context, cfg deploymentConfig,
 			continue
 		}
 		pod := environmentPKIPod(resource.Desired)
-		if pod["serviceAccountName"] != ref.ServiceAccount || !environmentBootstrapOwnerUUID.MatchString(journal.Owners[resource.ID]) {
+		if pod["serviceAccountName"] != ref.ServiceAccount || !environmentBootstrapOwnerUUID.MatchString(journal.Owners[resource.ID]) || l.custodyOnly(output) && receipt.EnrollmentUID != journal.Owners[resource.ID] {
 			continue
 		}
 		for _, raw := range certIssuerObjectList(pod["containers"]) {
@@ -428,5 +428,17 @@ func inspectEnvironmentProductCustody(ctx context.Context, cfg deploymentConfig,
 	if source == nil {
 		return empty, environmentCreateBootstrapBlocker("product inspection cannot resolve its original completed enrollment profile")
 	}
-	return inspectEnvironmentCustodyIdentity(ctx, cfg, runtime.Backend, runtime.Custody, ref, source, l.Bootstrap.Image, "", output.Subject, nil)
+	public, err := inspectEnvironmentCustodyIdentity(ctx, cfg, runtime.Backend, runtime.Custody, ref, source, l.Bootstrap.Image, "", output.Subject, nil)
+	if err != nil {
+		return empty, err
+	}
+	if l.custodyOnly(output) {
+		// The receipt authenticates the original enrollment. inspect-admitted
+		// verifies today's committed identity, which may have since renewed.
+		proof, e := readProductIdentityProof(runtime.Backend.Store, l, role)
+		if e != nil || proof.OwnerUID != receipt.EnrollmentUID || proof.Subject != output.Subject || proof.Row.Fingerprint != receipt.CertificateSHA256 {
+			return empty, environmentCreateBootstrapBlocker("original product enrollment observation differs from its committed identity")
+		}
+	}
+	return public, nil
 }

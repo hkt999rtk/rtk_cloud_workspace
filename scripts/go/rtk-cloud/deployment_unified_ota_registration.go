@@ -144,7 +144,25 @@ func otaRegistrationQuery(environment, version, subject, issuer string) string {
 		"'ota_option_conflict',EXISTS(SELECT 1 FROM platform_services s JOIN platform_service_manifests m ON m.environment=s.environment AND m.service_id=s.service_id AND m.manifest_version=s.published_version WHERE s.environment=" + env + " AND s.service_id<>'ota' AND m.options @> '[{\"code\":\"ota\"}]'::jsonb)); COMMIT;"
 }
 
-func checkEnvironmentOTARegistration(ctx context.Context, p *deploymentplan.Plan, release environmentRelease, store secretStore, read func(context.Context, string) (deploymentplan.Object, error), command func(context.Context, ...string) ([]byte, error)) error {
+// Each qualification or execution recheck owns its own proof. Only the PKI
+// gate can publish it, after both time checks and the closing ownership fence.
+type otaRegistrationProof struct {
+	planSHA256, issuerSHA256 string
+}
+
+func (r *deploymentCheckRuntime) otaRegistrationProof() otaRegistrationProof {
+	if !r.managedRegistrationScope() || r.preflightPlan == nil || r.registrations == nil {
+		return otaRegistrationProof{}
+	}
+	for _, client := range r.registrations.clients {
+		if client.subject == "service:ota" && client.owner == environmentCustodyProductWorkload("ota") && len(client.chain) == 3 {
+			return otaRegistrationProof{r.registrations.planSHA256, environmentPreflightBytesSHA256(client.chain[1].Raw)}
+		}
+	}
+	return otaRegistrationProof{}
+}
+
+func checkEnvironmentOTARegistration(ctx context.Context, p *deploymentplan.Plan, release environmentRelease, store secretStore, proof *otaRegistrationProof, read func(context.Context, string) (deploymentplan.Object, error), command func(context.Context, ...string) ([]byte, error)) error {
 	definitions, resources := []deploymentplan.Definition{}, map[string]deploymentplan.Resource{}
 	ota := deploymentplan.Resource{}
 	for _, r := range p.Resources {
@@ -187,25 +205,36 @@ func checkEnvironmentOTARegistration(ctx context.Context, p *deploymentplan.Plan
 		return o, nil
 	}
 	c := otaStartupContainer(ota.Desired)
-	file, err := coreMQTTFile(ota.Desired, c, "platform-service-identity", "client.crt")
-	if err != nil || file.kind != "Secret" {
-		return fail("original OTA public registration identity mapping is unavailable")
+	var issuer string
+	if proof != nil {
+		if !nativeRegistrationProjection(ota.Desired, c, "ota") || proof.planSHA256 != p.SHA256() || !environmentPreflightDigest.MatchString(proof.issuerSHA256) {
+			return fail("verified OTA registration issuer unavailable for this upgrade plan")
+		}
+		issuer = proof.issuerSHA256
+	} else {
+		if mqttFoundationEnv(c, "PKI_STATE_BACKEND") == "openbao" {
+			return fail("managed OTA registration requires the current PKI check")
+		}
+		file, err := coreMQTTFile(ota.Desired, c, "platform-service-identity", "client.crt")
+		if err != nil || file.kind != "Secret" {
+			return fail("original OTA public registration identity mapping is unavailable")
+		}
+		identityID := "Secret/" + p.Stack + "-video-cloud/" + file.reference
+		identity, err := readOriginal(identityID)
+		if err != nil {
+			return err
+		}
+		encoded := deploymentplan.String(deploymentplan.Map(identity["data"])[file.key])
+		if encoded != deploymentplan.Map(resources[identityID].Baseline["data"])[file.key] {
+			return fail("original OTA public registration identity changed")
+		}
+		certBytes, err := base64.StdEncoding.DecodeString(encoded)
+		chain, certErr := pemCertificates(certBytes)
+		if err != nil || len(certBytes) > 1<<20 || certErr != nil || len(chain) < 2 || chain[0].Subject.CommonName != "service:ota" || chain[0].CheckSignatureFrom(chain[1]) != nil {
+			return fail("original OTA public certificate cannot identify its approved Service role and issuer")
+		}
+		issuer = environmentPreflightBytesSHA256(chain[1].Raw)
 	}
-	identityID := "Secret/" + p.Stack + "-video-cloud/" + file.reference
-	identity, err := readOriginal(identityID)
-	if err != nil {
-		return err
-	}
-	encoded := deploymentplan.String(deploymentplan.Map(identity["data"])[file.key])
-	if encoded != deploymentplan.Map(resources[identityID].Baseline["data"])[file.key] {
-		return fail("original OTA public registration identity changed")
-	}
-	certBytes, err := base64.StdEncoding.DecodeString(encoded)
-	chain, certErr := pemCertificates(certBytes)
-	if err != nil || len(certBytes) > 1<<20 || certErr != nil || len(chain) < 2 || chain[0].Subject.CommonName != "service:ota" || chain[0].CheckSignatureFrom(chain[1]) != nil {
-		return fail("original OTA public certificate cannot identify its approved Service role and issuer")
-	}
-	issuer := sha256.Sum256(chain[1].Raw)
 	instance := mqttFoundationEnv(c, "VIDEO_CLOUD_OTA_SERVICE_INSTANCE_ID")
 	if !otaRegistrationInstancePattern.MatchString(instance) || instance != mqttFoundationEnv(otaStartupContainer(ota.Baseline), "VIDEO_CLOUD_OTA_SERVICE_INSTANCE_ID") {
 		return fail("candidate OTA does not retain its original registration instance")
@@ -301,7 +330,7 @@ func checkEnvironmentOTARegistration(ctx context.Context, p *deploymentplan.Plan
 	queryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	manifest := release.Images["LKE_VIDEO_CLOUD_IMAGE"].OTARegistration
-	raw, err := command(queryCtx, "--namespace", ns, "exec", "postgresql-0", "--", "env", "PGOPTIONS=-c statement_timeout=10000", "psql", "-U", "postgres", "-d", "rtk_account_manager", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", otaRegistrationQuery(p.Environment, manifest.ManifestVersion, chain[0].Subject.CommonName, hex.EncodeToString(issuer[:])))
+	raw, err := command(queryCtx, "--namespace", ns, "exec", "postgresql-0", "--", "env", "PGOPTIONS=-c statement_timeout=10000", "psql", "-U", "postgres", "-d", "rtk_account_manager", "-X", "-qAt", "-v", "ON_ERROR_STOP=1", "-c", otaRegistrationQuery(p.Environment, manifest.ManifestVersion, "service:ota", issuer))
 	if err != nil {
 		return fail(secretCheckFailure(err, "original AM registration prerequisites cannot be read").Error())
 	}

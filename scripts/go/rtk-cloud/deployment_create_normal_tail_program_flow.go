@@ -159,7 +159,11 @@ func setCreateNormalTailProgramReport(report *unifiedDeploymentReport, a createN
 	}
 	if p.Products != nil {
 		for _, output := range p.Products.Outputs {
-			summary.Resources = append(summary.Resources, deploymentplan.SummaryResource{ID: output.ID, Phase: "bootstrap", Action: "native-enrollment"})
+			id := output.ID
+			if p.Products.custodyOnly(output) {
+				id = "Deployment/" + p.Bindings.Stack + "-video-cloud/" + environmentCustodyProductWorkload(output.Service)
+			}
+			summary.Resources = append(summary.Resources, deploymentplan.SummaryResource{ID: id, Phase: "bootstrap", Action: "native-enrollment"})
 		}
 	}
 	if outputs, err := environmentPublicTLSOutputContract(p.PublicTLS); err == nil {

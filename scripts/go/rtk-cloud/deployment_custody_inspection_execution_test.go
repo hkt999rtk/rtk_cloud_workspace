@@ -137,6 +137,10 @@ else:sys.exit(91)
 }
 
 func TestProductCustodyObservationAcceptsCurrentNativeProofWithoutReadingOldMirrorKeyOrPVC(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { observeRenewedProductIdentity(t, false) })
+	t.Run("native", func(t *testing.T) { observeRenewedProductIdentity(t, true) })
+}
+func observeRenewedProductIdentity(t *testing.T, native bool) {
 	_, bootstrap, _, service := createServiceRecipeFixture(t, "dev")
 	cfg, store, operator, artifact := createStateFixture(t, "dev")
 	e, err := startEnvironmentCreateExecution(context.Background(), cfg, artifact, operator, time.Now().UTC())
@@ -161,7 +165,7 @@ func TestProductCustodyObservationAcceptsCurrentNativeProofWithoutReadingOldMirr
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := &createNormalTailProductLifecycle{ParentSHA256: e.Journal.PlanSHA256, Root: service.Root, Bootstrap: bootstrap, Outputs: outputs}
+	l := &createNormalTailProductLifecycle{NativeRegistration: native, ParentSHA256: e.Journal.PlanSHA256, Root: service.Root, Bootstrap: bootstrap, Outputs: outputs}
 	source := deploymentplan.Object{"securityContext": environmentCreateServicePodSecurity(), "serviceAccountName": ref.ServiceAccount, "containers": []any{deploymentplan.Object{"name": "enroll", "image": bootstrap.Image, "securityContext": environmentCreateServiceContainerSecurity(), "env": environmentCreateEnv(map[string]string{"PKI_CLIENT_IDENTITY_STATE": ref.StatePath, "PKI_STATE_RECORD_PREFIX": "dev/" + ref.Generation + "/" + ref.Owner, "PKI_STATE_BACKEND": "openbao", "PKI_STATE_KV_MOUNT": ref.Mount})}}}
 	owner := deploymentplan.Object{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": deploymentplan.Object{"name": "original-shadow-enrollment", "namespace": ref.Namespace}, "spec": deploymentplan.Object{"template": deploymentplan.Object{"metadata": deploymentplan.Object{}, "spec": source}}}
 	child, err := deploymentplan.Compile(deploymentplan.Inputs{Environment: cfg.Environment, Stack: bootstrap.Stack, Operation: "scoped", ConfigurationSHA256: deploymentplan.Digest(cfg), ReleaseSHA256: deploymentplan.Digest(bootstrap.Image), BindingsSHA256: deploymentplan.Digest(ref)}, []deploymentplan.Definition{{Object: owner, Phase: "bootstrap"}}, nil)
@@ -205,11 +209,29 @@ func TestProductCustodyObservationAcceptsCurrentNativeProofWithoutReadingOldMirr
 	mirrorUID := "44444444-4444-4444-8444-444444444444"
 	mirror := deploymentplan.Object{"apiVersion": "v1", "kind": "Secret", "metadata": deploymentplan.Object{"name": strings.Split(outputs[0].ID, "/")[2], "namespace": ref.Namespace, "uid": mirrorUID}, "immutable": true, "data": deploymentplan.Object{"stale-bootstrap-mirror": "unused-private-delivery"}}
 	raw, _ := json.Marshal(mirror)
-	if err := os.WriteFile(filepath.Join(fixture, "mirror.json"), raw, 0600); err != nil {
-		t.Fatal(err)
+	if !native {
+		if err := os.WriteFile(filepath.Join(fixture, "mirror.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	installed := &environmentProductIdentitySession{Ceremony: service, Outputs: []environmentProductIdentityReceipt{{ResourceID: outputs[0].ID, Subject: outputs[0].Subject, SecretUID: mirrorUID, CertificateSHA256: strings.Repeat("f", 64), Custody: ref}}}
 	runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: ref.Generation, Custody: binding, Backend: environmentKubernetesBackend{Store: store, KubeconfigContent: []byte("isolated-custody-observer")}}
+	if native {
+		receipt := &installed.Outputs[0]
+		receipt.SecretUID = ""
+		receipt.EnrollmentUID = journal.Owners[deploymentplan.ID(owner)]
+		if err := verifyProductIdentityOutputs(context.Background(), cfg, runtime, l, installed); err == nil {
+			t.Fatal("missing original proof was accepted")
+		}
+		proof := environmentProductIdentityProof{Subject: receipt.Subject, OwnerUID: receipt.EnrollmentUID, StateSHA256: strings.Repeat("d", 64), Row: managedSessionClient{Subject: receipt.Subject, Fingerprint: receipt.CertificateSHA256}}
+		encoded, err := json.Marshal(proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.write(productIdentityProofPath(l, "shadow"), encoded, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := verifyProductIdentityOutputs(context.Background(), cfg, runtime, l, installed); err != nil {
 		t.Fatal("current KV identity was blocked by old delivery mirror, fingerprint or claim", err)
 	}

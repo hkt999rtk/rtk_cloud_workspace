@@ -78,7 +78,9 @@ func environmentCreateDependencyOutputsForOrder(cfg deploymentConfig, p environm
 		if deploymentplan.Digest(base) != deploymentplan.Digest(products[i]) || output.RootID != "" || output.RootSHA256 != "" || output.IssuerID != "" || output.PolicySHA256 != deploymentplan.Digest(findEnvironmentCreateDomainPolicy(p, "service")) || !claimDeclared {
 			return nil, environmentCreateBootstrapBlocker("fresh product output must bind its exact subject, selected storage backend and qualified Service policy without a fabricated issuer")
 		}
-		intent.outputs[output.ID] = deploymentplan.Digest(output)
+		if cfg.Values["PKI_STATE_BACKEND"] != "openbao" || registrationFilePrefix(output.Service) == "" {
+			intent.outputs[output.ID] = deploymentplan.Digest(output)
+		}
 	}
 	add("Secret/"+p.Stack+"-account-manager/account-manager-certissuer-client", "managed-owners")
 	add("Secret/"+p.Stack+"-account-manager/account-manager-service-registration-tls", "account-registration")
@@ -190,6 +192,17 @@ func qualifyEnvironmentCreateDependencyContractForOrder(ctx context.Context, cfg
 		defs, err := renderEnvironmentResourceCatalog(env, bindings, release, intent, support)
 		if err != nil {
 			return err
+		}
+		// The intent graph has no allocated custody generation yet. Do not
+		// declare a future Secret producer for a native registration record.
+		if cfg.Values["PKI_STATE_BACKEND"] == "openbao" {
+			for _, d := range defs {
+				for _, output := range p.ProductIdentities {
+					if deploymentplan.ID(d.Object) == "Deployment/"+p.Stack+"-video-cloud/"+environmentCustodyProductWorkload(output.Service) && registrationFilePrefix(output.Service) != "" {
+						removeRegistrationFiles(environmentPKIPod(d.Object), mqttFoundationPrimary(d.Object), output.Service)
+					}
+				}
+			}
 		}
 		if err := validateEnvironmentFreshConnectivityCatalog(cfg, p, defs); err != nil {
 			return err

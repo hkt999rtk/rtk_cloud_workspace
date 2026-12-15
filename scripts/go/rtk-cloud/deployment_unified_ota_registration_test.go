@@ -336,7 +336,7 @@ func TestOTARegistrationChecksImmutableDefinitionAndOriginalApprovalWithoutFutur
 				if mode == "cancelled" {
 					cancel()
 				}
-				err := checkEnvironmentOTARegistration(ctx, p, release, store, read, command)
+				err := checkEnvironmentOTARegistration(ctx, p, release, store, nil, read, command)
 				pass := mode == "valid-suspended" || mode == "valid-active" || mode == "valid-hostname-alias" || mode == "new-version"
 				if (err == nil) != pass {
 					t.Fatal("registration candidate decision wrong", mode, err)
@@ -391,7 +391,7 @@ func TestOTARegistrationUsesFrozenKubeconfigAndHonorsDeadline(t *testing.T) {
 			}
 			defer cancel()
 			start := time.Now()
-			err = checkEnvironmentOTARegistration(ctx, p, release, backend.Store, read, func(ctx context.Context, args ...string) ([]byte, error) { return backend.command(ctx, nil, args...) })
+			err = checkEnvironmentOTARegistration(ctx, p, release, backend.Store, nil, read, func(ctx context.Context, args ...string) ([]byte, error) { return backend.command(ctx, nil, args...) })
 			if (err == nil) != (mode == "valid") {
 				t.Fatal(mode, err)
 			}

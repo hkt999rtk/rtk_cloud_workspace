@@ -348,9 +348,14 @@ func verifyFreshProductOriginalOutputs(ctx context.Context, cfg deploymentConfig
 	}
 	for i, output := range l.Outputs {
 		receipt := installed.Outputs[i]
-		actual, err := runtime.Backend.Read(ctx, output.ID)
-		if receipt.ResourceID != output.ID || receipt.Subject != output.Subject || err != nil || actual == nil || deploymentplan.Map(actual["metadata"])["uid"] != receipt.SecretUID || actual["immutable"] != true || deploymentplan.Map(actual["metadata"])["deletionTimestamp"] != nil {
+		if receipt.ResourceID != output.ID || receipt.Subject != output.Subject || !l.validProductOwner(output, receipt) {
 			return freshProductSuccessorBlock()
+		}
+		if !l.custodyOnly(output) {
+			actual, err := runtime.Backend.Read(ctx, output.ID)
+			if err != nil || actual == nil || deploymentplan.Map(actual["metadata"])["uid"] != receipt.SecretUID || actual["immutable"] != true || deploymentplan.Map(actual["metadata"])["deletionTimestamp"] != nil {
+				return freshProductSuccessorBlock()
+			}
 		}
 		public, err := inspectEnvironmentProductCustody(ctx, cfg, runtime, l, output, receipt)
 		if err != nil {

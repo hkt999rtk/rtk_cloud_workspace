@@ -34,13 +34,13 @@ func resolveCreateNormalTailProductTarget(cfg deploymentConfig, l *createNormalT
 	}
 	for _, receipt := range installed.Outputs {
 		output, ok := outputs[receipt.ResourceID]
-		if !ok || receipt.Subject != output.Subject || !environmentBootstrapOwnerUUID.MatchString(receipt.SecretUID) || !environmentPreflightDigest.MatchString(receipt.CertificateSHA256) || owners[receipt.ResourceID] != "" {
+		if !ok || receipt.Subject != output.Subject || !l.validProductOwner(output, receipt) || !environmentPreflightDigest.MatchString(receipt.CertificateSHA256) || owners[receipt.ResourceID] != "" {
 			return bad()
 		}
 		if err := validateEnvironmentProductIdentityStorage(cfg, l, output, receipt); err != nil {
 			return nil, err
 		}
-		owners[receipt.ResourceID] = receipt.SecretUID
+		owners[receipt.ResourceID] = firstNonEmpty(receipt.EnrollmentUID, receipt.SecretUID)
 	}
 	// Enrollment is closed before normal target observation. Only the five
 	// consumer registration ACK settings remain temporary in the initial target.
@@ -80,6 +80,11 @@ func resolveCreateNormalTailProductTarget(cfg deploymentConfig, l *createNormalT
 			definition.Retain = replacement.Retain
 			delete(replacements, id)
 		}
+		for _, output := range l.Outputs {
+			if l.custodyOnly(output) && id == "Deployment/"+l.Bootstrap.Stack+"-video-cloud/"+environmentCustodyProductWorkload(output.Service) && !nativeRegistrationProjection(definition.Object, mqttFoundationPrimary(definition.Object), output.Service) {
+				return bad()
+			}
+		}
 		if err := resolveCreateNormalTailProductACK(definition.Object, outputs, consumers, installed.Ceremony, bootstrap); err != nil {
 			return nil, err
 		}
@@ -110,6 +115,12 @@ func resolveCreateNormalTailProductTarget(cfg deploymentConfig, l *createNormalT
 }
 
 func resolveCreateNormalTailProductACK(object deploymentplan.Object, outputs map[string]environmentCreateProductIdentity, consumers map[string]int, service environmentCreateServiceCeremony, bootstrap bool) error {
+	return projectProductRegistrationACK(object, outputs, consumers, service, bootstrap, nil)
+}
+
+// Session renewal must update exactly the same consumers that acknowledged
+// enrollment, including clients that have no registration Secret mount.
+func projectProductRegistrationACK(object deploymentplan.Object, outputs map[string]environmentCreateProductIdentity, consumers map[string]int, service environmentCreateServiceCeremony, bootstrap bool, selected map[int]bool) error {
 	pod := environmentPKIPod(object)
 	if pod == nil {
 		return nil
@@ -128,9 +139,17 @@ func resolveCreateNormalTailProductACK(object deploymentplan.Object, outputs map
 			volumes[volume] = id
 		}
 	}
-	for _, raw := range certIssuerObjectList(pod["containers"]) {
+	for index, raw := range certIssuerObjectList(pod["containers"]) {
 		container := deploymentplan.Map(raw)
 		identity := ""
+		for id, output := range outputs {
+			if nativeRegistrationProjection(object, container, output.Service) {
+				if identity != "" || output.Subject != "service:"+output.Service || !strings.HasPrefix(id, "Secret/"+deploymentplan.String(meta["namespace"])+"/") || mqttFoundationEnv(container, "PKI_REGISTRATION_ROOT_SHA256") != service.Root.RootFingerprint {
+					return environmentCreateBootstrapBlocker("registration ACK differs from its native enrollment")
+				}
+				identity = id
+			}
+		}
 		for _, rawMount := range certIssuerObjectList(container["volumeMounts"]) {
 			id := volumes[deploymentplan.String(deploymentplan.Map(rawMount)["name"])]
 			if id != "" {
@@ -142,6 +161,9 @@ func resolveCreateNormalTailProductACK(object deploymentplan.Object, outputs map
 		}
 		if identity == "" {
 			continue
+		}
+		if selected != nil {
+			selected[index] = true
 		}
 		consumers[identity]++
 		if consumers[identity] != 1 {

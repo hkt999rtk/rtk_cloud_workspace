@@ -395,14 +395,26 @@ calls the maintained Go health checker with `--phase post-deploy --read-only`.
 It does not launch `check-deployment-health.sh` as a child script. The standalone
 health wrapper remains useful for later rechecks and diagnosis.
 
-In dev post-deploy health, MQTT Foundation, Shadow Worker, OTA, Video Storage
-and WebRTC can still mount a compatibility Secret while using the OpenBao
-registration client. The checker excludes only the expired `client.crt` of
-that mount when the original enrollment, writable memory volume, pinned
-trust settings, workload and controller UIDs agree. An additional consumer or ambiguous reference keeps
-the expiry check active. Key-pair validation and the independent committed
-custody check remain required. This decision neither removes the Secret nor
-changes upgrade qualification.
+Dev post-deploy health, upgrade preflight and the immediate upgrade recheck
+use the same OpenBao registration checks for each enabled client among MQTT
+Foundation, Shadow Worker, OTA, Video Storage and WebRTC. Native inspection
+proves the committed key pair under the original enrollment. A single read
+of the Registry per check retrieves the public chains by exact certificate
+fingerprint. The checker matches the public key and original Service Root,
+then verifies the Account Manager listener, mutual trust, client role and
+current signed issuer CRLs. Health checks the current time. Both upgrade
+checks also require validity through their respective cutoff. An unavailable
+proof blocks the check.
+
+New OpenBao programs enroll these five clients directly into their original
+workload records. Their Pods use in-memory identity state and the pinned
+Service Root. The first upgrade removes the old file references from each
+verified native consumer. Keep existing Secrets while any old Pod template
+or rollback target still requires them. This transition does not delete them.
+Only a client with verified native custody and no additional live or planned
+consumer can exclude its old client pair from the generic Secret check.
+An unknown reference, missing custody proof or changed trust blocks admission.
+File-backed deployments still require the original Secrets and matching keys.
 
 Dev health shares initial Pod and controller discovery for one invocation and
 runs at most six concurrent CRL checks. Each distinct committed read still
@@ -2711,7 +2723,8 @@ The Video Cloud LKE image build paths include the independent
 `ACCOUNT_MANAGER_SERVICE_REGISTRATION_PORT=9444`. The resolver projects the
 internal `LKE_MQTT_FOUNDATION_REGISTRATION_ENABLED` input for the existing
 renderer. Adapter/environment copies are retired. The private Service retains
-`8443 -> service-reg:9444`. The registrar requires an existing `mqtt-foundation-platform-identity` Secret in the Video
+`8443 -> service-reg:9444`. In file-backed mode the registrar requires an existing
+`mqtt-foundation-platform-identity` Secret in the Video
 Cloud namespace with `client.crt`, `client.key`, and `server-ca.crt`. The
 renderer checks the certificate/key pair, trust and revocation against the
 Account Manager listener Secret before the workload step mutates Kubernetes. A
@@ -2720,7 +2733,7 @@ Service exposes its private `8443` port. The registrar runs under a fixed
 `mqtt-foundation-0` instance ID with a `Recreate` strategy, so the Platform
 workload approval must bind that exact instance to its platform-issued client
 certificate subject, issuer fingerprint, service ID `mqtt`, and option `mqtt`.
-Do not reuse this identity for another replica. Restart the registrar after
+Do not reuse this identity for another replica. In file-backed mode restart the registrar after
 client certificate/key rotation so its mTLS client loads the new identity, and
 verify the replacement approval before draining the old one. The flag controls
 creation and updates, not retirement of an already-deployed registrar; drain
@@ -2731,7 +2744,7 @@ or gateway routes are deployed by this flag. It does not enable Product writes.
 `architecture.env` for every environment. The resolver projects the internal
 `LKE_SHADOW_WORKER_REGISTRATION_ENABLED` renderer alias; adapter/environment
 copies are removed. `SHADOW_HTTP_CORE_CUTOVER_ENABLED=false` keeps HTTP handling
-on the core API. The worker requires MQTT Foundation and a distinct
+on the core API. The worker requires MQTT Foundation. File-backed registration also requires a distinct
 `shadow-worker-platform-identity` Secret with the same three client identity
 keys. Its one `shadow-worker-0` instance must be approved for service `shadow`
 and option `iot_shadow`, with `mqtt` as the declared dependency. The renderer
@@ -2766,7 +2779,7 @@ not activate it. Check any older already-active row before enabling Product
 writes; the new default does not rewrite existing catalog state.
 
 `LKE_WEBRTC_SERVICE_REGISTRATION_ENABLED` is a separate default-off WebRTC
-process rollout flag. It requires the MQTT foundation flag and its own
+process rollout flag. It requires the MQTT foundation flag. File-backed registration requires its own
 `webrtc-service-platform-identity` Secret in the Video Cloud namespace with
 `client.crt`, `client.key`, and `server-ca.crt`. Account Manager must approve
 the exact service `webrtc`, instance `webrtc-service-0`, certificate identity,
@@ -2811,7 +2824,7 @@ has not completed restoration. These are local safety checks, not a staging
 `LKE_VIDEO_STORAGE_SERVICE_REGISTRATION_ENABLED` is a separate default-off,
 private video-storage Pod rollout. It requires the MQTT foundation flag,
 direct S3 clip upload configuration and credentials, the existing clip crypto
-key in `video-cloud-runtime`, and its own
+key in `video-cloud-runtime` and, for file-backed registration, its own
 `video-storage-service-platform-identity` Secret (`client.crt`, `client.key`,
 `server-ca.crt`). Account Manager must approve service `video-storage`,
 instance `video-storage-service-0`, option `video_storage`, dependency `mqtt`,

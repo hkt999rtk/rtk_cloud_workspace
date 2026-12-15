@@ -377,9 +377,16 @@ func verifyProductIdentityOutputs(ctx context.Context, cfg deploymentConfig, run
 		if receipt.ResourceID != output.ID || receipt.Subject != output.Subject {
 			return environmentCreateBootstrapBlocker("product output ordering or qualified subject changed")
 		}
-		actual, err := runtime.Backend.Read(ctx, output.ID)
-		if err != nil || actual == nil || deploymentplan.Map(actual["metadata"])["uid"] != receipt.SecretUID || actual["immutable"] != true || deploymentplan.Map(actual["metadata"])["deletionTimestamp"] != nil {
-			return environmentCreateBootstrapBlocker("original product identity mirror UID or immutability changed")
+		if !l.validProductOwner(output, receipt) {
+			return environmentCreateBootstrapBlocker("product enrollment owner differs from the frozen delivery contract")
+		}
+		var actual deploymentplan.Object
+		var err error
+		if !l.custodyOnly(output) {
+			actual, err = runtime.Backend.Read(ctx, output.ID)
+			if err != nil || actual == nil || deploymentplan.Map(actual["metadata"])["uid"] != receipt.SecretUID || actual["immutable"] != true || deploymentplan.Map(actual["metadata"])["deletionTimestamp"] != nil {
+				return environmentCreateBootstrapBlocker("original product identity mirror UID or immutability changed")
+			}
 		}
 		if cfg.Values["PKI_STATE_BACKEND"] == "openbao" {
 			if _, err := inspectEnvironmentProductCustody(ctx, cfg, runtime, l, output, receipt); err != nil {
@@ -533,28 +540,42 @@ func enrollProductIdentityOutputs(ctx context.Context, cfg deploymentConfig, p e
 		if err != nil {
 			return nil, environmentCreateBootstrapBlocker("native product owner has no complete original installed identity")
 		}
-		raw, err := runtime.Backend.command(ctx, nil, "--namespace", p.Stack+"-video-cloud", "exec", "deployment/"+name, "--container", "enroll", "--", "cat", path)
-		if err != nil {
-			return nil, environmentCreateBootstrapBlocker("original native product state is unavailable and cannot be regenerated")
-		}
-		if cfg.Values["PKI_STATE_BACKEND"] == "openbao" {
-			after, readErr := runtime.Backend.command(ctx, nil, "--namespace", p.Stack+"-video-cloud", "exec", "deployment/"+name, "--container", "enroll", "--", "/app/serviceidentity-bootstrap", "inspect", path, product.Subject, l.Root.RootFingerprint)
-			if readErr != nil || deploymentplan.Digest(jsonRawObject(after)) != deploymentplan.Digest(jsonRawObject(proof)) {
-				return nil, environmentCreateBootstrapBlocker("committed product identity changed while reading its private projection")
+		var raw []byte
+		if !l.custodyOnly(product) {
+			raw, err = runtime.Backend.command(ctx, nil, "--namespace", p.Stack+"-video-cloud", "exec", "deployment/"+name, "--container", "enroll", "--", "cat", path)
+			if err != nil {
+				return nil, environmentCreateBootstrapBlocker("original native product state is unavailable and cannot be regenerated")
+			}
+			if cfg.Values["PKI_STATE_BACKEND"] == "openbao" {
+				after, readErr := runtime.Backend.command(ctx, nil, "--namespace", p.Stack+"-video-cloud", "exec", "deployment/"+name, "--container", "enroll", "--", "/app/serviceidentity-bootstrap", "inspect", path, product.Subject, l.Root.RootFingerprint)
+				if readErr != nil || deploymentplan.Digest(jsonRawObject(after)) != deploymentplan.Digest(jsonRawObject(proof)) {
+					return nil, environmentCreateBootstrapBlocker("committed product identity changed while reading its private projection")
+				}
 			}
 		}
 		rows, err := readProductIssuances(ctx, cfg, runtime, service, product.Subject)
 		if err != nil || len(rows) != 1 {
 			return nil, environmentCreateBootstrapBlocker("product enrollment has no unique genuine registered issuance")
 		}
-		material, err := productIdentityMaterial(raw, proof, product, service, rows[0], time.Now().UTC())
-		if err != nil {
-			return nil, err
+		var material map[string]string
+		stateDigest := environmentPreflightBytesSHA256(raw)
+		if l.custodyOnly(product) {
+			var report environmentCustodyPublicState
+			leaf, parseErr := parseFirstCertificatePEM([]byte(rows[0].Certificate))
+			if cfg.Values["PKI_STATE_BACKEND"] != "openbao" || parseErr != nil || len(proof) > 64<<10 || decodeEnvironmentJSON(proof, &report) != nil || validateProductPublicIdentity(report, leaf, nil, product, service, rows[0], time.Now().UTC()) != nil {
+				return nil, environmentCreateBootstrapBlocker("native product issuance differs from its committed registration identity")
+			}
+			stateDigest = report.StateSHA256
+		} else {
+			material, err = productIdentityMaterial(raw, proof, product, service, rows[0], time.Now().UTC())
+			if err != nil {
+				return nil, err
+			}
 		}
 		if err = verifyProductLeafCRL(ctx, runtime.PKIClient, service.Intermediate, rows[0].Certificate); err != nil {
 			return nil, err
 		}
-		identityProof := environmentProductIdentityProof{Subject: product.Subject, StateSHA256: environmentPreflightBytesSHA256(raw), OwnerUID: uid, Row: rows[0]}
+		identityProof := environmentProductIdentityProof{Subject: product.Subject, StateSHA256: stateDigest, OwnerUID: uid, Row: rows[0]}
 		proofIntent := deploymentplan.Object{"product_sha256": deploymentplan.Digest(product), "owner_uid": uid, "state_sha256": identityProof.StateSHA256}
 		var savedProof environmentProductIdentityProof
 		found, err := readProductMutation(ctx, runtime.PKIClient, "observe-"+role, proofIntent, &savedProof, func(ctx context.Context) error {
@@ -581,18 +602,23 @@ func enrollProductIdentityOutputs(ctx context.Context, cfg deploymentConfig, p e
 		if _, err = writeProductArtifact(store, productIdentityProofPath(l, role), identityProof); err != nil {
 			return nil, err
 		}
-		parts := strings.Split(product.ID, "/")
-		secret := environmentCreateSecret(parts[1], parts[2], material)
-		secret.Object["immutable"] = true
-		if err = apply(ctx, "publish-"+role, []deploymentplan.Definition{secret}); err != nil {
-			return nil, err
+		receipt := environmentProductIdentityReceipt{ResourceID: product.ID, Subject: product.Subject, CertificateSHA256: rows[0].Fingerprint}
+		if l.custodyOnly(product) {
+			receipt.EnrollmentUID = uid
+		} else {
+			parts := strings.Split(product.ID, "/")
+			secret := environmentCreateSecret(parts[1], parts[2], material)
+			secret.Object["immutable"] = true
+			if err = apply(ctx, "publish-"+role, []deploymentplan.Definition{secret}); err != nil {
+				return nil, err
+			}
+			actual, err = runtime.Backend.Read(ctx, product.ID)
+			published, _, publishedErr := acceptedCreateStageForProduct(store, runtime.Execution, l, "publish-"+role)
+			if err != nil || publishedErr != nil || len(published.Resources) != 1 || published.Resources[0].ID != product.ID || actual == nil || !deploymentplan.Matches(published.Resources[0].Desired, actual) {
+				return nil, environmentCreateBootstrapBlocker("native product identity mirror has no exact private readback")
+			}
+			receipt.SecretUID = deploymentplan.String(deploymentplan.Map(actual["metadata"])["uid"])
 		}
-		actual, err = runtime.Backend.Read(ctx, product.ID)
-		published, _, publishedErr := acceptedCreateStageForProduct(store, runtime.Execution, l, "publish-"+role)
-		if err != nil || publishedErr != nil || len(published.Resources) != 1 || published.Resources[0].ID != product.ID || actual == nil || !deploymentplan.Matches(published.Resources[0].Desired, actual) {
-			return nil, environmentCreateBootstrapBlocker("native product identity mirror has no exact private readback")
-		}
-		receipt := environmentProductIdentityReceipt{ResourceID: product.ID, Subject: product.Subject, SecretUID: deploymentplan.String(deploymentplan.Map(actual["metadata"])["uid"]), CertificateSHA256: rows[0].Fingerprint}
 		if cfg.Values["PKI_STATE_BACKEND"] == "openbao" {
 			if runtime.Custody == nil || runtime.Custody.Generation != l.ParentSHA256 {
 				return nil, environmentCreateBootstrapBlocker("product receipt lacks its original workload custody generation")
@@ -608,7 +634,7 @@ func enrollProductIdentityOutputs(ctx context.Context, cfg deploymentConfig, p e
 			}
 			receipt.ClaimUID = deploymentplan.String(deploymentplan.Map(claimObject["metadata"])["uid"])
 		}
-		if !environmentBootstrapOwnerUUID.MatchString(receipt.SecretUID) || validateEnvironmentProductIdentityStorage(cfg, l, product, receipt) != nil {
+		if !l.validProductOwner(product, receipt) || validateEnvironmentProductIdentityStorage(cfg, l, product, receipt) != nil {
 			return nil, environmentCreateBootstrapBlocker("product output lacks its original storage or mirror ownership proof")
 		}
 		receipts = append(receipts, receipt)
