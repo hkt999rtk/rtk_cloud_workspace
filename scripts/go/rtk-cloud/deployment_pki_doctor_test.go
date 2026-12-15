@@ -394,3 +394,95 @@ func TestPKIDoctorPublishedServerAndSharedPod(t *testing.T) {
 		})
 	}
 }
+
+func TestPKIDoctorStopsAtSharedFailureAndPreservesReadOnlyMode(t *testing.T) {
+	const issuer = "22222222-2222-4222-8222-222222222222"
+	type M = deploymentplan.Object
+	for _, tc := range []struct {
+		mode, calls, failure string
+	}{
+		{"sealed", "status", "OPENBAO_SEALED"},
+		{"audit", "status check", "AUDIT_VOLUME_OR_WRITER_UNHEALTHY"},
+		{"registry", "status check registry", "CRL_INVENTORY_FAILED"},
+		{"short", "status check registry deployments", "CRL_WINDOW_SHORT"},
+		{"maintenance", "status once check prepare", "deployment.crl.preflight: maintenance stopped"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			r := &maintenanceRuntime{cfg: deploymentConfig{Environment: "dev", Values: map[string]string{"CLOUD_STACK_NAME": "video-cloud-dev"}}, store: makeIsolatedTestSecretStore(t, "dev")}
+			r.readOverride = func(_ context.Context, id string) (M, error) {
+				switch id {
+				case "StatefulSet/video-cloud-dev-secrets/openbao":
+					return M{"metadata": M{"name": "openbao", "uid": "s"}}, nil
+				case "Pod/video-cloud-dev-secrets/openbao-0":
+					return M{"metadata": M{"uid": "p", "resourceVersion": "1", "ownerReferences": []any{M{"name": "openbao", "uid": "s", "controller": true, "kind": "StatefulSet"}}}}, nil
+				}
+				t.Fatalf("unexpected read %s", id)
+				return nil, nil
+			}
+			var calls []string
+			r.commandOverride = func(_ context.Context, in []byte, args ...string) ([]byte, error) {
+				switch {
+				case slices.Contains(args, "status"):
+					calls = append(calls, "status")
+					return json.Marshal(M{"initialized": true, "sealed": tc.mode == "sealed"})
+				case string(in) == devOpenBaoAudit:
+					calls = append(calls, args[len(args)-1])
+					if tc.mode != "audit" {
+						return nil, nil
+					}
+				case slices.Contains(args, "crl-maintenance-read"):
+					calls = append(calls, "registry")
+					if tc.mode == "short" {
+						return json.Marshal([]preflightCRLExpiry{{Issuer: issuer, NextUpdate: time.Now().Add(time.Minute), Digest: strings.Repeat("a", 64)}})
+					}
+				case args[0] == "get" && args[1] == "deployments":
+					calls = append(calls, "deployments")
+				default:
+					t.Fatal("unexpected command")
+				}
+				return nil, errors.New("private-marker")
+			}
+			var prepare devCRLPreparation
+			if tc.mode == "maintenance" {
+				prepare = func(context.Context, deploymentConfig, io.Writer) error {
+					calls = append(calls, "prepare")
+					return errors.New("maintenance stopped")
+				}
+			}
+			var out bytes.Buffer
+			err := r.runPKIDoctor(t.Context(), time.Hour, &out, prepare)
+			if err == nil || !strings.Contains(err.Error(), tc.failure) || strings.Contains(err.Error()+out.String(), "private-marker") || strings.Contains(out.String(), "READY") || strings.Join(calls, " ") != tc.calls {
+				t.Fatal(calls, err, out.String())
+			}
+			if tc.mode == "short" && (!strings.Contains(err.Error(), issuer) || !strings.Contains(err.Error(), "PKI_INVENTORY_UNAVAILABLE")) {
+				t.Fatal("independent failure was lost", err)
+			}
+		})
+	}
+}
+
+func TestPKIDoctorSnapshotRequiresBothInventories(t *testing.T) {
+	for _, failure := range []string{"pods", "leases.coordination.k8s.io", ""} {
+		r := &maintenanceRuntime{}
+		var reads []string
+		r.commandOverride = func(_ context.Context, _ []byte, args ...string) ([]byte, error) {
+			kind := args[1]
+			reads = append(reads, kind)
+			if kind == failure {
+				return []byte(`{"items":[]}`), nil
+			}
+			if kind == "pods" {
+				return []byte(`{"items":[{"kind":"Pod"}]}`), nil
+			}
+			return []byte(`{"items":[{"kind":"Lease","metadata":{"namespace":"ns","name":"original"}}]}`), nil
+		}
+		inv, err := r.doctorSnapshot(t.Context(), "generation", true)
+		if failure != "" {
+			if err == nil || !strings.Contains(err.Error(), "step="+failure) || len(inv.pods) != 0 || reads[len(reads)-1] != failure {
+				t.Fatal(failure, reads, err)
+			}
+		} else if err != nil || len(inv.pods) != 1 || inv.leases["Lease/ns/original"] == nil || inv.generation != "generation" || !inv.maintain || inv.now.IsZero() {
+			t.Fatal(inv, err)
+		}
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"io"
@@ -42,49 +43,15 @@ func deploymentCheckBannerPhase(args []string) string {
 	return phase
 }
 
+// Printed by the shell before the build and by direct CLI callers.
+//
+//go:embed deployment_preflight_purpose.txt
+var deploymentPreflightPurpose string
+
 func printDeploymentCheckPurpose(out io.Writer, phase string) {
 	switch phase {
 	case deploymentCheckPreDeploy:
-		fmt.Fprint(out, `Pre-deploy deployability check (pre-deploy)
-  Validate prerequisites before deployment.
-  For existing Pod image updates, use --operation image-upgrade.
-
-Operation
-  - Default: complete upgrade of an existing Kubernetes environment.
-  - --operation create detects fresh creation or an unfinished original
-    dev checkpoint and qualifies the appropriate prerequisites.
-  - Original-checkpoint qualification preserves the execution fence and
-    OpenBao/PKI identities; it never starts deployment.
-  - Original recovery inputs are resolved from journal-bound evidence in
-    the selected canonical store; no extra recovery operation is needed.
-  - Fresh dev/staging create qualifies provider allocation and native
-    bootstrap without requiring an existing kubeconfig.
-
-Validation and results
-  - Runs complete validation; every required gate must pass.
-  - Missing capability or evidence means NO-GO.
-  - Builds the exact plan from settings, live identity references and
-    formal CI image-manifest.json artifacts.
-  - Saves checked bindings and evidence with an expiry time.
-  - Deployment verifies and reuses valid evidence, runs live checks,
-    then performs post-deploy acceptance.
-
-Provider access
-  - Checks the configured media bucket; may create it if missing and
-    no storage cutover is required.
-  - Dev full upgrade renews CRLs only when they cannot cover its upgrade window.
-  - Use --read-only to skip CRL maintenance. Other provider probes are read-only.
-  - No data migration or credential replacement.
-
-Required inputs
-  - Existing Kubernetes upgrades use the selected kubeconfig.
-  - Fresh create uses selected operator credentials, verified target
-    absence and formal CI images; deployment creates new runtime state.
-  - No pre-existing bindings or local release file is required.
-  - Existing upgrades need no local Linode cluster ID or account quota state.
-  - Private schema-1 plans are retired.
-
-`)
+		fmt.Fprintln(out, deploymentPreflightPurpose)
 	case deploymentCheckPostDeploy:
 		fmt.Fprint(out, `Post-deploy environment health check (post-deploy)
   Run after deployment or to diagnose the current environment.

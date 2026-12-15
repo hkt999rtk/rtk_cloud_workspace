@@ -64,14 +64,17 @@ func checkDevPKI(ctx context.Context, cfg deploymentConfig, out io.Writer, prepa
 	if err != nil {
 		return errors.New("openbao step=environment [PKI_RUNTIME_UNAVAILABLE]")
 	}
-	window := time.Duration(seconds) * time.Second
+	return r.runPKIDoctor(ctx, time.Duration(seconds)*time.Second, out, prepare)
+}
+
+func (r *maintenanceRuntime) runPKIDoctor(ctx context.Context, window time.Duration, out io.Writer, prepare devCRLPreparation) error {
 	fmt.Fprintln(out, "PKI Doctor: checking OpenBao and audit storage")
 	if err := r.doctorOpenBao(ctx, prepare != nil); err != nil {
 		return err
 	}
 	var issues []error
 	if prepare != nil {
-		if err := prepare(ctx, cfg, out); err != nil {
+		if err := prepare(ctx, r.cfg, out); err != nil {
 			return fmt.Errorf("deployment.crl.preflight: %w", err)
 		}
 	} else {
