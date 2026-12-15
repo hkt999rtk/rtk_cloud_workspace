@@ -234,7 +234,7 @@ func TestNativeConnectivityFullCatalogUsesActualListenersAndNamespacePodPeers(t 
 			}
 			// Include each actual product renderer without fabricating a Pod or
 			// Secret. The exact enablement is also the ACK policy input.
-			productEnv := appendMap(env, map[string]string{"MQTT_FOUNDATION_REGISTRATION_ENABLED": "true", "SHADOW_WORKER_REGISTRATION_ENABLED": "true", "OTA_SERVICE_REGISTRATION_ENABLED": "true", "VIDEO_STORAGE_SERVICE_REGISTRATION_ENABLED": "true", "WEBRTC_SERVICE_REGISTRATION_ENABLED": "true"})
+			productEnv := appendMap(env, map[string]string{"WORKER_CERTISSUER_RENEWAL_INGRESS_ENABLED": "true", "MQTT_FOUNDATION_REGISTRATION_ENABLED": "true", "SHADOW_WORKER_REGISTRATION_ENABLED": "true", "OTA_SERVICE_REGISTRATION_ENABLED": "true", "VIDEO_STORAGE_SERVICE_REGISTRATION_ENABLED": "true", "WEBRTC_SERVICE_REGISTRATION_ENABLED": "true"})
 			for _, manifest := range []string{lkeMQTTFoundationDeploymentManifest(productEnv), lkeShadowWorkerDeploymentManifest(productEnv), lkeOTAServiceDeploymentManifest(productEnv), lkeVideoStorageServiceDeploymentManifest(productEnv), lkeWebRTCServiceDeploymentManifest(productEnv), lkeOTAServiceServiceManifest(productEnv)} {
 				extra, err := decodeEnvironmentCreateManifests(manifest)
 				if err != nil {
@@ -243,7 +243,7 @@ func TestNativeConnectivityFullCatalogUsesActualListenersAndNamespacePodPeers(t 
 				definitions = append(definitions, extra...)
 			}
 			for _, d := range environmentNativeConnectivityDefinitions(productEnv) {
-				if deploymentplan.Map(d.Object["metadata"])["name"] == "allow-product-bootstrap-ack" || deploymentplan.Map(d.Object["metadata"])["name"] == "allow-native-api-otaservice" {
+				if deploymentplan.Map(d.Object["metadata"])["name"] == "allow-worker-certissuer-renewal" || deploymentplan.Map(d.Object["metadata"])["name"] == "allow-product-bootstrap-ack" || deploymentplan.Map(d.Object["metadata"])["name"] == "allow-native-api-otaservice" {
 					definitions = append(definitions, d)
 				}
 			}
@@ -329,6 +329,7 @@ func TestNativeConnectivityFullCatalogUsesActualListenersAndNamespacePodPeers(t 
 			for _, name := range []string{"video-cloud-mqttfoundation", "video-cloud-shadowworker", "video-cloud-otaservice", "video-cloud-videostorage", "video-cloud-webrtcservice"} {
 				check("video-cloud", name, "account-manager", "account-manager", 8443)
 				check("video-cloud", name, "video-cloud", "pki-controller", 18446)
+				check("video-cloud", name, "video-cloud", "certissuer", 18445)
 			}
 			_, named := nativeNetworkServicePort(t, definitions, byID["Service/"+stack+"-account-manager/account-manager"], 8443)
 			if named != 9444 {
@@ -587,5 +588,62 @@ func TestNativeConnectivityFreshPlanQualifiesItsActualFullCatalogMarker(t *testi
 	}
 	if strings.Contains(string(mustProviderRecoveryJSON(p)), "native_connectivity_sha256") {
 		t.Fatal("empty marker changed historical serialized plan bytes")
+	}
+}
+
+func TestWorkerCertIssuerRenewalPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		enabled, mqtt, shadow string
+		workers               []string
+	}{
+		{"false", "true", "true", nil},
+		{"true", "false", "false", nil},
+		{"true", "true", "false", []string{"video-cloud-mqttfoundation"}},
+		{"true", "false", "true", []string{"video-cloud-shadowworker"}},
+		{"true", "true", "true", []string{"video-cloud-mqttfoundation", "video-cloud-shadowworker"}},
+	} {
+		env := map[string]string{"CLOUD_STACK_NAME": "example", "WORKER_CERTISSUER_RENEWAL_INGRESS_ENABLED": tc.enabled, "MQTT_FOUNDATION_REGISTRATION_ENABLED": tc.mqtt, "SHADOW_WORKER_REGISTRATION_ENABLED": tc.shadow}
+		ns := "example-video-cloud"
+		found := false
+		for _, d := range environmentNativeConnectivityDefinitions(env) {
+			if deploymentplan.ID(d.Object) != "NetworkPolicy/"+ns+"/allow-worker-certissuer-renewal" {
+				continue
+			}
+			want := environmentNativeIngressPolicy(ns, "allow-worker-certissuer-renewal", "certissuer", 18445, []deploymentplan.Object{environmentNativeNetworkPeer(ns, tc.workers)})
+			if found || deploymentplan.Digest(want) != deploymentplan.Digest(d) {
+				t.Fatalf("incorrect policy for %+v", tc)
+			}
+			found = true
+		}
+		if found != (len(tc.workers) > 0) {
+			t.Fatalf("unexpected policy presence for %+v", tc)
+		}
+	}
+}
+
+func TestDevRegistrationRenewalAccess(t *testing.T) {
+	env := map[string]string{"CLOUD_STACK_NAME": "example", "WORKER_CERTISSUER_RENEWAL_INGRESS_ENABLED": "true"}
+	settings := []string{"MQTT_FOUNDATION", "SHADOW_WORKER", "OTA_SERVICE", "VIDEO_STORAGE_SERVICE", "WEBRTC_SERVICE"}
+	names := []string{"mqttfoundation", "shadowworker", "otaservice", "videostorage", "webrtcservice"}
+	ns := "example-video-cloud"
+	pod := func(namespace, name string) deploymentplan.Object {
+		return deploymentplan.Object{"metadata": deploymentplan.Object{"namespace": namespace}, "spec": deploymentplan.Object{"template": deploymentplan.Object{"metadata": deploymentplan.Object{"labels": deploymentplan.Object{"app.kubernetes.io/name": name}}}}}
+	}
+	for mask := 0; mask < 32; mask++ {
+		for i, k := range settings {
+			env[k+"_REGISTRATION_ENABLED"] = map[bool]string{true: "true", false: "false"}[mask&(1<<i) != 0]
+		}
+		defs := environmentNativeConnectivityDefinitions(env)
+		allowed := func(namespace, name string, port float64) bool {
+			return nativeNetworkPolicyAllows(defs, pod(namespace, "video-cloud-"+name), pod(ns, "certissuer"), "TCP", port, false)
+		}
+		for i, name := range names {
+			if allowed(ns, name, 18445) != (mask&(1<<i) != 0) || allowed("other", name, 18445) || allowed(ns, name, 18446) {
+				t.Fatalf("mask %d wrong renewal access for %s", mask, name)
+			}
+		}
+		if allowed(ns, "unlisted", 18445) {
+			t.Fatal("unlisted pod can renew")
+		}
 	}
 }
