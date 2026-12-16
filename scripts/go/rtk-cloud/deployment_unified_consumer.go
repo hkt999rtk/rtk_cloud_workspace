@@ -170,6 +170,12 @@ func executionEnvironmentChecks(c *compiledEnvironmentDeployment) map[string]dep
 			if err := c.Fence(ctx, p); err != nil {
 				return deploymentplan.GateEvidence{}, err
 			}
+			if p.Operation == "upgrade" {
+				nextStep("deployment.pki.openbao-recovery")
+				if err := checkUpgradeOpenBaoRecovery(ctx, c); err != nil {
+					return deploymentplan.GateEvidence{}, err
+				}
+			}
 			nextStep("deployment.pki.identity-permissions")
 			if err := verifyQualifiedControllerIdentityPermissions(ctx, c); err != nil {
 				return deploymentplan.GateEvidence{}, err

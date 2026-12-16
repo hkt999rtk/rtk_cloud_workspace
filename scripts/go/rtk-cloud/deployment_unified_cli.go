@@ -209,6 +209,12 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 					if err := c.Fence(ctx, p); err != nil {
 						return deploymentplan.GateEvidence{}, err
 					}
+					if p.Operation == "upgrade" {
+						nextStep("deployment.pki.openbao-recovery")
+						if err := checkUpgradeOpenBaoRecovery(ctx, c); err != nil {
+							return deploymentplan.GateEvidence{}, err
+						}
+					}
 					nextStep("deployment.pki.identity-permissions")
 					if err := verifyQualifiedControllerIdentityPermissions(ctx, c); err != nil {
 						return deploymentplan.GateEvidence{}, err
@@ -335,7 +341,7 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 			if !admission.claimed.CompareAndSwap(false, true) {
 				return preflightExecutionProofBlocker("the admitted execution attempt was already started")
 			}
-			if err := c.Plan.Execute(ctx, c.Backend, sha, c.Store.Root, qualify, c.Fence, func(ctx context.Context, p *deploymentplan.Plan) error {
+			if err := c.Plan.Execute(ctx, upgradeOpenBaoBackend(c), sha, c.Store.Root, qualify, c.Fence, func(ctx context.Context, p *deploymentplan.Plan) error {
 				if err := c.Backend.CheckTargetWorkloads(ctx, p); err != nil {
 					return err
 				}

@@ -233,6 +233,8 @@ func runDeployment(args []string) error {
 			return errors.New("freeze-release and local release.json selections are retired; preflight reads formal CI image-manifest.json artifacts directly")
 		case "adopt-managed-state":
 			return runEnvironmentManagedAdoption(args[1:])
+		case "recover-openbao-root":
+			return runOpenBaoRootRecovery(args[1:])
 		case "reconcile-execution":
 			return runEnvironmentExecutionReconcile(args[1:])
 		case "storage-import-state":
@@ -1105,6 +1107,7 @@ func printDeploymentUsage() {
   rtk-cloud deployment console-check --environment NAME --cloud-id UUID [--product-id UUID]
   rtk-cloud deployment create --environment NAME --confirm STACK --plan-sha256 SHA256
   rtk-cloud deployment upgrade --environment NAME --confirm STACK --plan-sha256 SHA256
+  rtk-cloud deployment recover-openbao-root --environment NAME --failed-plan-sha256 SHA256 [--execute --review-sha256 SHA256 --confirm STACK]
   rtk-cloud deployment reconcile-execution --environment NAME --confirm STACK --plan-sha256 ORIGINAL_SHA256
   rtk-cloud deployment storage-import-state --environment NAME --purpose media|ota|artifacts --source-runtime ORIGINAL_RUNTIME --confirm STACK
   rtk-cloud deployment dns-import-state --environment NAME --source-runtime ORIGINAL_RUNTIME --confirm STACK
