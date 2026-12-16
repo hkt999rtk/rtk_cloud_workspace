@@ -72,6 +72,9 @@ func deriveEnvironmentOTAStartup(definitions []deploymentplan.Definition) error 
 		}
 		values := []any{deploymentplan.Object{"name": "VIDEO_CLOUD_ACCOUNT_MANAGER_INTERNAL_URL", "value": fmt.Sprintf("http://%s.cluster.local:%d", am, ap)}, deploymentplan.Object{"name": "VIDEO_CLOUD_BILLING_USAGE_ENDPOINT", "value": fmt.Sprintf("http://%s.cluster.local:%d/v1/internal/billing/usage-facts", billing, bp)}}
 		for _, pair := range [][2]string{{"VIDEO_CLOUD_OTA_SERVICE_CLIENT_CERT", "client.crt"}, {"VIDEO_CLOUD_OTA_SERVICE_CLIENT_KEY", "client.key"}, {"VIDEO_CLOUD_OTA_SERVICE_SERVER_CA", "server-ca.crt"}} {
+			if nativeRegistrationProjection(d.Object, c, "ota") {
+				break
+			}
 			file, err := coreMQTTFile(d.Object, c, "platform-service-identity", pair[1])
 			if err != nil || file.kind != "Secret" {
 				return otaStartupBlocker(deploymentplan.ID(d.Object), "original OTA registration identity role has no unique read-only Secret file mapping")
@@ -159,6 +162,9 @@ func validateEnvironmentOTAStartup(definitions []deploymentplan.Definition) erro
 			}
 		}
 		for _, pair := range [][2]string{{"VIDEO_CLOUD_OTA_SERVICE_CLIENT_CERT", "client.crt"}, {"VIDEO_CLOUD_OTA_SERVICE_CLIENT_KEY", "client.key"}, {"VIDEO_CLOUD_OTA_SERVICE_SERVER_CA", "server-ca.crt"}} {
+			if nativeRegistrationProjection(d.Object, c, "ota") {
+				break
+			}
 			file, err := coreMQTTFile(d.Object, c, "platform-service-identity", pair[1])
 			if err != nil || file.kind != "Secret" || mqttFoundationEnv(c, pair[0]) != file.file {
 				return fail("candidate OTA registration path differs from its original read-only identity mount")
@@ -210,6 +216,9 @@ func checkEnvironmentOTAStartup(ctx context.Context, p *deploymentplan.Plan, rea
 			refs[id] = append(refs[id], deploymentplan.String(ref["key"]))
 		}
 		for _, fileKey := range []string{"client.crt", "client.key", "server-ca.crt"} {
+			if nativeRegistrationProjection(r.Desired, c, "ota") {
+				break
+			}
 			file, _ := coreMQTTFile(r.Desired, c, "platform-service-identity", fileKey)
 			id := "Secret/" + deploymentplan.String(deploymentplan.Map(r.Desired["metadata"])["namespace"]) + "/" + file.reference
 			refs[id] = append(refs[id], file.key)

@@ -26,6 +26,7 @@ type deploymentCheckOptions struct {
 	parentPlanSHA256, emailKeyRepairProof           string
 	timeout                                         time.Duration
 	requireMigration, requireProduct                bool
+	readOnlyRequested                               bool
 	qualification                                   deploymentCredentialCheckOptions
 }
 
@@ -125,6 +126,7 @@ func parseDeploymentCheckOptions(args []string, out io.Writer) (deploymentCheckO
 	}
 	visited := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+	o.readOnlyRequested = visited["read-only"]
 	if o.operation == "create" {
 		if o.phase != deploymentCheckPreDeploy {
 			return o, errors.New("create qualification is preflight only")
@@ -473,6 +475,16 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 	} else {
 		store.checkRuntime = newEnvironmentCheckRuntime(ctx, cfg, store, nil, "")
 	}
+	healthAt := time.Now().UTC()
+	if o.phase == deploymentCheckPostDeploy && cfg.Values["PKI_STATE_BACKEND"] == "openbao" &&
+		store.checkRuntime.custodyRequired && store.checkRuntime.custodyReader != nil && store.checkRuntime.preflightPlan == nil {
+		if cfg.Environment == "dev" {
+			store.checkRuntime.devHealth = &devHealthChecks{slots: make(chan struct{}, 6)}
+		}
+		store.checkRuntime.admitRegistration = sync.OnceValue(func() error {
+			return verifyEnvironmentCommittedCustody(store.checkRuntime, healthAt)
+		})
+	}
 	type task struct {
 		id           string
 		required     bool
@@ -499,7 +511,7 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 			return f.Close()
 		}},
 		{"secrets.bindings", true, []string{"secrets.local", "k8s.access-input"}, func() error { return deps.bindings(store) }},
-		{"pki.runtime", true, []string{"secrets.local", "k8s.access-input"}, func() error { return deps.runtime(store, time.Now()) }},
+		{"pki.runtime", true, []string{"secrets.local", "k8s.access-input"}, func() error { return deps.runtime(store, healthAt) }},
 		{"workloads.runtime", true, []string{"secrets.local", "k8s.access-input"}, func() error {
 			if deps.workloads == nil {
 				return errors.New("workload health checker is unavailable")
@@ -517,6 +529,9 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 	}
 	if cfg.Values["PKI_STATE_BACKEND"] == "openbao" {
 		tasks = append(tasks, task{"pki.custody", true, []string{"secrets.local", "k8s.access-input"}, func() error {
+			if admit := store.checkRuntime.admitRegistration; admit != nil {
+				return admit()
+			}
 			return verifyEnvironmentCommittedCustody(store.checkRuntime, time.Now().UTC())
 		}})
 	}
@@ -663,6 +678,12 @@ func runDeploymentCheck(args []string) error {
 			return exitCode(2)
 		}
 		forward := []string{"--environment", o.environment, "--timeout", o.timeout.String()}
+		if o.readOnlyRequested {
+			forward = append(forward, "--read-only")
+		}
+		if o.environment == "dev" && o.operation == "full-deployment" && !o.readOnlyRequested {
+			forward = append(forward, "--maintain-crls")
+		}
 		if o.operation == "create" {
 			forward = append(forward, "--operation", o.operation)
 		}

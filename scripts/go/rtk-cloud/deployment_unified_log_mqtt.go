@@ -21,7 +21,7 @@ func environmentLogMQTTConsumer(object, container deploymentplan.Object) bool {
 }
 
 func logMQTTBlocker(object deploymentplan.Object, cause string) error {
-	return &deploymentplan.Blocker{ID: "deployment.configuration.log-mqtt-transport", Resource: deploymentplan.ID(object), Cause: cause, Next: "retain the original LogIngester managed Service identity, independent Root pins and writable MQTT state PVC; derive MQTT transport from the selected Services and original read-only trust/CRL mounts, then repeat full preflight"}
+	return &deploymentplan.Blocker{ID: "deployment.configuration.log-mqtt-transport", Resource: deploymentplan.ID(object), Cause: cause, Next: "retain the original LogIngester managed Service identity, independent Root pins and writable state mounts; derive MQTT transport from the selected Services and original read-only trust/CRL mounts, then repeat full preflight"}
 }
 
 func logMQTTRolloutBlocker(object deploymentplan.Object, cause string) error {
@@ -253,10 +253,23 @@ func validateEnvironmentLogCRLManifest(object, container deploymentplan.Object, 
 	if len(raw) == 0 || len(raw) > 1<<20 || json.Unmarshal([]byte(raw), &entries) != nil || len(entries) == 0 || len(entries) > 128 {
 		return logMQTTBlocker(object, "original LogIngester CRL manifest is empty, oversized or malformed")
 	}
+	// PVC deployments can alias the original claim. OpenBao projects each
+	// state role onto a separate memory volume, even within one container.
+	stateRole := "mqtt-pki-state"
+	if mqttFoundationEnv(container, "PKI_STATE_BACKEND") == "openbao" {
+		switch domain {
+		case "mqtt":
+			stateRole = "mqtt-bundle-state"
+		case "service":
+			stateRole = "service-state"
+		default:
+			return logMQTTScopeBlocker(object, "unknown LogIngester CRL trust domain")
+		}
+	}
 	ids, paths, fingerprints := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, entry := range entries {
-		if !managedMQTTStateFile(object, container, "mqtt-pki-state", entry.StatePath) {
-			return logMQTTBlocker(object, "LogIngester CRL state is outside its original writable MQTT PVC")
+		if !managedMQTTStateFile(object, container, stateRole, entry.StatePath) {
+			return logMQTTBlocker(object, "LogIngester "+domain+" CRL state requires the original writable "+stateRole+" mount")
 		}
 		issuer := entry.Issuer
 		if issuer.Environment != environment || issuer.Domain != domain || !livePKIIssuerIDPattern.MatchString(issuer.ID) || issuer.Status != "active" && issuer.Status != "retiring" || ids[issuer.ID] || paths[entry.StatePath] || fingerprints[issuer.Fingerprint] {

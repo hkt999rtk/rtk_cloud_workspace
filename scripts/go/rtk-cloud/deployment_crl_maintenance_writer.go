@@ -371,7 +371,11 @@ func (r *maintenanceRuntime) repairDeferredWriters(ctx context.Context, inventor
 		return inventory, err
 	}
 	refreshed.Restart = inventory.Restart
+	refreshed.ResumeIssuers = inventory.ResumeIssuers
 	for _, c := range refreshed.Consumers {
+		if !refreshed.includesIssuer(c.IssuerID) {
+			continue
+		}
 		var issuer environmentCreateRegisteredIssuer
 		for _, item := range refreshed.Issuers {
 			if item.Issuer.ID == c.IssuerID {

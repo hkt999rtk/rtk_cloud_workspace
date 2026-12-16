@@ -185,8 +185,11 @@ func saveEnvironmentPreflightProofContext(ctx context.Context, c *compiledEnviro
 	if err := validateEnvironmentPreflightProof(proof, c.Configuration, c.Plan, qualifiedAt); err != nil {
 		return nil, err
 	}
-	if deploymentplan.Digest(c.Release) != proof.ReleaseSHA256 || deploymentplan.Digest(c.Bindings) != proof.BindingsSHA256 || validateEnvironmentPreflightReleaseProofs(proof, c.Release) != nil {
+	if deploymentplan.Digest(c.Release) != proof.ReleaseSHA256 || deploymentplan.Digest(c.Bindings) != proof.BindingsSHA256 {
 		return nil, environmentPreflightProofBlocker("frozen release, bindings or exact CI publication artifacts are incomplete")
+	}
+	if err := validateEnvironmentPreflightReleaseProofs(proof, c.Release); err != nil {
+		return nil, err
 	}
 	if err := verifyEnvironmentPreflightBindingRecordDecision(c.Store, c.Plan, c.Bindings, true); err != nil {
 		return nil, err
@@ -377,7 +380,7 @@ func validateEnvironmentPreflightReleaseProofs(proof environmentPreflightProof, 
 		if publication.Backup {
 			name, workflow = "postgres-backup-runner-images", "postgres-backup-image.yml"
 		}
-		if !ok || seen[publication.ImageKey] || publication.Reference != image.Reference || publication.SourceRevision != image.SourceRevision || !deploymentUpgradeSHA.MatchString(publication.SourceRevision) || !strings.HasPrefix(image.Reference, "ghcr.io/"+publication.Repository+"/") || publication.RunID <= 0 || publication.RunAttempt <= 0 || publication.ArtifactID <= 0 || publication.ArtifactName != name || publication.Workflow != workflow || publication.ObservedAt.IsZero() || publication.ObservedAt.After(proof.QualifiedAt) || !environmentPreflightDigest.MatchString(publication.RunSHA256) || !environmentPreflightDigest.MatchString(publication.InventorySHA256) || !environmentPreflightDigest.MatchString(publication.ArchiveSHA256) || publication.ManifestSHA256 != environmentPreflightBytesSHA256(publication.Manifest) || verifyPublicationJSON(publication.Manifest, publication.Repository, publication.RunID, publication.RunAttempt, image, publication.Backup) != nil {
+		if !ok || seen[publication.ImageKey] || !publicationMatchesImagePin(publication, image) || publication.Reference != image.Reference || publication.SourceRevision != image.SourceRevision || !deploymentUpgradeSHA.MatchString(publication.SourceRevision) || !strings.HasPrefix(image.Reference, "ghcr.io/"+publication.Repository+"/") || publication.RunID <= 0 || publication.RunAttempt <= 0 || publication.ArtifactID <= 0 || publication.ArtifactName != name || publication.Workflow != workflow || publication.ObservedAt.IsZero() || publication.ObservedAt.After(proof.QualifiedAt) || !environmentPreflightDigest.MatchString(publication.RunSHA256) || !environmentPreflightDigest.MatchString(publication.InventorySHA256) || !environmentPreflightDigest.MatchString(publication.ArchiveSHA256) || publication.ManifestSHA256 != environmentPreflightBytesSHA256(publication.Manifest) || verifyPublicationJSON(publication.Manifest, publication.Repository, publication.RunID, publication.RunAttempt, image, publication.Backup) != nil {
 			return environmentPreflightProofBlocker("selected CI run, attempt or formal artifact payload does not match the frozen release")
 		}
 		if image.OTARegistration != nil {
@@ -396,7 +399,7 @@ func validateEnvironmentPreflightReleaseProofs(proof environmentPreflightProof, 
 			continue
 		}
 		if !immutableEnvironmentImage.MatchString(image.Reference) || strings.HasPrefix(image.Reference, "ghcr.io/hkt999rtk/") && !seen[key] {
-			return environmentPreflightProofBlocker("an immutable selected image lacks its captured exact CI publication proof")
+			return &deploymentplan.Blocker{ID: "deployment.release.publication", Resource: key, Cause: "immutable image lacks its captured exact CI publication proof", Next: "verify the selected formal artifact and source revision for the named image"}
 		}
 	}
 	return nil

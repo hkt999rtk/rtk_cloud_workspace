@@ -161,7 +161,8 @@ func bindEnvironmentManagedMQTTConsumersProfile(defs []deploymentplan.Definition
 					prefix = "VIDEO_CLOUD_SHADOW_WORKER_"
 					secret = shadowWorkerIdentitySecretName
 				}
-				if mqttFoundationEnv(c, prefix+"CLIENT_CERT") != "/etc/video_cloud/platform-service/client.crt" || mqttFoundationEnv(c, prefix+"CLIENT_KEY") != "/etc/video_cloud/platform-service/client.key" || mqttFoundationMountedSecret(d.Object, c, "/etc/video_cloud/platform-service") != secret {
+				_, role := managedMQTTWorkerRole(deploymentplan.String(deploymentplan.Map(d.Object["metadata"])["name"]))
+				if !nativeRegistrationProjection(d.Object, c, role) && (mqttFoundationEnv(c, prefix+"CLIENT_CERT") != "/etc/video_cloud/platform-service/client.crt" || mqttFoundationEnv(c, prefix+"CLIENT_KEY") != "/etc/video_cloud/platform-service/client.key" || mqttFoundationMountedSecret(d.Object, c, "/etc/video_cloud/platform-service") != secret) {
 					return managedMQTTConsumerBlocker(deploymentplan.ID(d.Object), "native MQTT consumer lost its own installed product identity")
 				}
 			} else {

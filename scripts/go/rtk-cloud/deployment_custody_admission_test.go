@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -72,5 +74,51 @@ func TestCustodyAdmissionDefersOnlyUnprojectedQualifiedProduct(t *testing.T) {
 	core.Subject = "service:video-cloud-logingester"
 	if environmentCustodyAdmissionDeferred(owner, nil, core, outputs) || environmentCustodyAdmissionDeferred(owner, nil, record, nil) {
 		t.Fatal("a product producer must not defer a core or ordinary health requirement")
+	}
+}
+
+func TestCustodyAdmissionRetainsTriggeringFailureAfterSiblingCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	siblingStarted := make(chan struct{})
+	siblingCleaned := make(chan struct{})
+	original := &deploymentplan.Blocker{
+		ID:       "deployment.rollout.job-failed",
+		Resource: "Job/dev/original-helper",
+		Cause:    "native admission failed",
+	}
+	err := runCustodyAdmissionInspections(ctx, 2, func(ctx context.Context, i int) error {
+		if i == 0 {
+			close(siblingStarted)
+			<-ctx.Done()
+			close(siblingCleaned)
+			return errors.New("original custody helper Job changed")
+		}
+		select {
+		case <-siblingStarted:
+			return original
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	if err != original {
+		t.Fatalf("wanted the failure that cancelled the other owner, got %v", err)
+	}
+	select {
+	case <-siblingCleaned:
+	default:
+		t.Fatal("returned before the other owner's cleanup")
+	}
+}
+
+func TestCustodyAdmissionDoesNotRunAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	err := runCustodyAdmissionInspections(ctx, 5, func(context.Context, int) error {
+		t.Error("started a custody Job after cancellation")
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("wanted parent cancellation, got %v", err)
 	}
 }

@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
 // These facts are captured from the publication requests already used by
@@ -57,6 +60,60 @@ func captureEnvironmentPublicationProof(ctx context.Context, repo string, runID 
 	capture.proofs = append(capture.proofs, proof)
 }
 
+func publicationMatchesImagePin(proof environmentReleasePublicationProof, image environmentReleaseImage) bool {
+	pin := image.Publication
+	return pin == nil || proof.Repository == pin.Repository && proof.RunID == pin.RunID &&
+		proof.RunAttempt == pin.Attempt && proof.ManifestSHA256 == pin.ManifestSHA && proof.Backup == pin.Backup
+}
+
+// Existing upgrades can select images from completed CI state or explicit
+// version selections. Read their recorded publications before the full gates.
+func captureUpgradeReleaseProofs(ctx context.Context, release environmentRelease, run environmentReleaseCommand) ([]environmentReleasePublicationProof, error) {
+	keys := make([]string, 0, len(release.Images))
+	for key := range release.Images {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	manifests := make(map[createVersionPublication][]byte)
+	for _, key := range keys {
+		image := release.Images[key]
+		pin := image.Publication
+		if pin == nil || image.RetainedPlanSHA256 != "" {
+			continue
+		}
+		block := func(err error) error {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			cause := fmt.Sprintf("recorded CI publication run %d attempt %d: %s", pin.RunID, pin.Attempt, err)
+			return &deploymentplan.Blocker{ID: "deployment.release.publication", Resource: key, Cause: cause, Next: "restore access to the recorded formal artifact or select a verified replacement publication for this image"}
+		}
+		if !ciRepositoryName.MatchString(pin.Repository) || !strings.HasPrefix(image.Reference, "ghcr.io/"+pin.Repository+"/") ||
+			!immutableEnvironmentImage.MatchString(image.Reference) || pin.RunID <= 0 || pin.Attempt <= 0 || !environmentPreflightDigest.MatchString(pin.ManifestSHA) {
+			return nil, block(errors.New("recorded publication metadata is incomplete"))
+		}
+		manifest, ok := manifests[*pin]
+		if !ok {
+			var err error
+			manifest, _, err = readEnvironmentPublicationWithPin(ctx, pin.Repository, pin.RunID, image.SourceRevision, pin.Backup, run, pin)
+			if err != nil {
+				return nil, block(err)
+			}
+			manifests[*pin] = manifest
+		}
+		if err := verifyPublicationJSON(manifest, pin.Repository, pin.RunID, pin.Attempt, image, pin.Backup); err != nil {
+			return nil, block(err)
+		}
+	}
+	proofs := snapshotVerifiedReleaseProofs(ctx, release)
+	if err := validateEnvironmentPreflightReleaseProofs(environmentPreflightProof{
+		Environment: release.Environment, Stack: release.Stack, Operation: "upgrade", QualifiedAt: time.Now().UTC(), ReleaseProofs: proofs,
+	}, release); err != nil {
+		return nil, err
+	}
+	return proofs, nil
+}
+
 func snapshotVerifiedReleaseProofs(ctx context.Context, release environmentRelease) []environmentReleasePublicationProof {
 	capture, ok := ctx.Value(environmentReleaseProofCaptureKey{}).(*environmentReleaseProofCapture)
 	if !ok {
@@ -72,12 +129,12 @@ func snapshotVerifiedReleaseProofs(ctx context.Context, release environmentRelea
 	var proofs []environmentReleasePublicationProof
 	for _, key := range keys {
 		image := release.Images[key]
-		if !strings.HasPrefix(image.Reference, "ghcr.io/hkt999rtk/") {
+		if image.RetainedPlanSHA256 != "" || !strings.HasPrefix(image.Reference, "ghcr.io/hkt999rtk/") {
 			continue
 		}
 		var selected *environmentReleasePublicationProof
 		for _, proof := range capture.proofs {
-			if !strings.HasPrefix(image.Reference, "ghcr.io/"+proof.Repository+"/") || verifyPublicationJSON(proof.Manifest, proof.Repository, proof.RunID, proof.RunAttempt, image, proof.Backup) != nil {
+			if !publicationMatchesImagePin(proof, image) || !strings.HasPrefix(image.Reference, "ghcr.io/"+proof.Repository+"/") || verifyPublicationJSON(proof.Manifest, proof.Repository, proof.RunID, proof.RunAttempt, image, proof.Backup) != nil {
 				continue
 			}
 			if selected == nil || proof.RunID > selected.RunID || proof.RunID == selected.RunID && proof.RunAttempt > selected.RunAttempt {

@@ -404,10 +404,18 @@ func runCreateRecoveryPreflightWithRunner(ctx context.Context, cfg deploymentCon
 	if o.Report != "" && validateEnvironmentDeploymentReportPath(cfg.Environment, o.Report) == nil {
 		checkedReportPath = o.Report
 	}
-	blocked := func(cause, next string) error {
+	emitBlocked := func(b deploymentplan.Blocker) error {
 		report.Decision = "NO-GO"
-		report.Gates = []deploymentplan.GateResult{{ID: "deployment.create.recovery.preflight", Required: true, Status: "BLOCKED", Cause: cause, Next: next, Impact: "original generation remains fenced; no deployment or identity replacement occurred", Recheck: "repeat complete recovery preflight for the selected original generation"}}
+		report.Gates = []deploymentplan.GateResult{{
+			ID: "deployment.create.recovery.preflight", Required: true, Status: "BLOCKED",
+			CheckID: b.ID, Resource: safeDeploymentDiagnosticResource(b.Resource), Cause: b.Cause, Next: b.Next,
+			Impact:  "original generation remains fenced; no deployment or identity replacement occurred",
+			Recheck: "verify the reported condition first, then repeat complete recovery preflight for the selected original generation",
+		}}
 		return emitUnifiedDeploymentReport(out, diagnostics, checkedReportPath, *report, exitCode(1))
+	}
+	blocked := func(cause, next string) error {
+		return emitBlocked(deploymentplan.Blocker{Cause: cause, Next: next})
 	}
 	if o.Action != "preflight" || o.Operation != "create" || o.Confirm != "" || o.PlanSHA256 != "" || cfg.Environment != "dev" || run == nil {
 		return blocked("recovery preflight requires the selected dev checkpoint and forbids execution", "use only the preflight script with --operation create; do not pass deployment confirmation or execution flags")
@@ -498,7 +506,7 @@ func runCreateRecoveryPreflightWithRunner(ctx context.Context, cfg deploymentCon
 	if !fresh {
 		var nativeBlocker *deploymentplan.Blocker
 		if errors.As(err, &nativeBlocker) {
-			return blocked(nativeBlocker.Cause, nativeBlocker.Next)
+			return emitBlocked(*nativeBlocker)
 		}
 		return blocked("complete current-checker recovery qualification evidence is unavailable; previous GO is not reused", "inspect the reported native blocker and retain original ownership; repeat full recovery preflight")
 	}

@@ -41,7 +41,12 @@ func (b environmentKubernetesBackend) waitJobTerminal(ctx context.Context, resou
 				if (condition["type"] == "Failed" || condition["type"] == "FailureTarget") && condition["status"] == "True" {
 					cancel()
 					<-done
-					return &deploymentplan.Blocker{ID: "deployment.rollout.job-failed", Resource: resource.ID, Cause: "Job reached a native terminal failure; readiness cannot succeed", Next: "inspect this original Job and its private completed-resource journal; qualify a distinct forward repair without replaying unknown writes"}
+					cause := "Job reached a native terminal failure"
+					switch condition["reason"] {
+					case "BackoffLimitExceeded", "DeadlineExceeded", "PodFailurePolicy", "FailedIndexes", "MaxFailedIndexesExceeded":
+						cause += " [" + deploymentplan.String(condition["reason"]) + "]"
+					}
+					return &deploymentplan.Blocker{ID: "deployment.rollout.job-failed", Resource: resource.ID, Cause: cause, Next: "inspect this original Job and its private completed-resource journal; qualify a distinct forward repair without replaying unknown writes"}
 				}
 			}
 		}

@@ -110,6 +110,7 @@ func executeEnvironmentCreateFreshProductIdentities(ctx context.Context, cfg dep
 			return err
 		}
 		l := createNormalTailProductLifecycle{FreshResume: resume, ParentSHA256: runtime.ExecutionSHA256, SourceSHA256: deploymentplan.Digest(runtime.Execution.Journal), OwnerSHA256: deploymentplan.Digest(runtime.Execution.owner), Root: s.Root, Intermediate: s.Intermediate, Policy: findEnvironmentCreateDomainPolicy(p, "service"), Bootstrap: p, StorageClass: firstNonEmpty(cfg.Values["LKE_STORAGE_CLASS"], "linode-block-storage-retain"), TransportCAPEM: runtime.TransportCAPEM, Outputs: slices.Clone(p.ProductIdentities)}
+		l.NativeRegistration = cfg.Values["PKI_STATE_BACKEND"] == "openbao"
 		l.SourceDefinitions, err = environmentFreshConnectivitySource(cfg, p)
 		if err != nil {
 			return err
@@ -349,7 +350,20 @@ func applyEnvironmentFreshProductBindings(ctx context.Context, cfg deploymentCon
 	if err != nil {
 		return err
 	}
-	for _, receipt := range installed.Outputs {
+	if len(installed.Outputs) != len(program.Lifecycle.Outputs) {
+		return environmentCreateBootstrapBlocker("incomplete registration receipt roster")
+	}
+	for i, receipt := range installed.Outputs {
+		output := program.Lifecycle.Outputs[i]
+		if receipt.ResourceID != output.ID || receipt.Subject != output.Subject || !program.Lifecycle.validProductOwner(output, receipt) {
+			return environmentCreateBootstrapBlocker("invalid registration owner receipt")
+		}
+		if program.Lifecycle.custodyOnly(output) {
+			if err := validateEnvironmentProductIdentityStorage(cfg, &program.Lifecycle, output, receipt); err != nil {
+				return err
+			}
+			continue
+		}
 		if b.Owners[receipt.ResourceID] != receipt.SecretUID {
 			return environmentCreateBootstrapBlocker("fresh product mirror differs from its original native UID")
 		}

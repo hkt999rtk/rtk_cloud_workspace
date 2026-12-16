@@ -14,7 +14,32 @@ import (
 func environmentNativeConnectivityDefinitions(env map[string]string) []deploymentplan.Definition {
 	legacy := environmentNativeConnectivityDefinitionsV1(env)
 	openbao := environmentNativeIngressPolicy(env["CLOUD_STACK_NAME"]+"-video-cloud", "allow-native-openbao-controller", "pki-controller", 18446, []deploymentplan.Object{environmentNativeNetworkPeer(env["CLOUD_STACK_NAME"]+"-secrets", []string{"openbao"})})
-	return append([]deploymentplan.Definition{legacy[0], openbao}, legacy[1:]...)
+	definitions := append([]deploymentplan.Definition{legacy[0], openbao}, legacy[1:]...)
+	if env["WORKER_CERTISSUER_RENEWAL_INGRESS_ENABLED"] == "true" {
+		workers := registrationRenewalWorkloads(env)
+		if len(workers) > 0 {
+			ns := env["CLOUD_STACK_NAME"] + "-video-cloud"
+			definitions = append(definitions, environmentNativeIngressPolicy(ns, "allow-worker-certissuer-renewal", "certissuer", 18445, []deploymentplan.Object{environmentNativeNetworkPeer(ns, workers)}))
+		}
+	}
+	return definitions
+}
+
+// The same installed workload owns registration and subsequent renewal.
+func registrationRenewalWorkloads(env map[string]string) []string {
+	var names []string
+	for _, product := range []struct{ setting, service string }{
+		{"MQTT_FOUNDATION_REGISTRATION_ENABLED", "mqtt"},
+		{"SHADOW_WORKER_REGISTRATION_ENABLED", "shadow"},
+		{"OTA_SERVICE_REGISTRATION_ENABLED", "ota"},
+		{"VIDEO_STORAGE_SERVICE_REGISTRATION_ENABLED", "video-storage"},
+		{"WEBRTC_SERVICE_REGISTRATION_ENABLED", "webrtc"},
+	} {
+		if firstNonEmpty(env[product.setting], env["LKE_"+product.setting]) == "true" {
+			names = append(names, environmentCustodyProductWorkload(product.service))
+		}
+	}
+	return names
 }
 
 // The existing runtime-dependency-access stage has this fixed V1 recipe. New

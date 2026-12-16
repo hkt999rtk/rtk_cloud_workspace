@@ -474,7 +474,7 @@ func validateCreateNormalTailProductStagesWithConfig(cfg deploymentConfig, store
 			r.bad("product observation has no original enrollment owner")
 			return r.result()
 		}
-		if !r.kube("publish-"+role, nil, func(p *deploymentplan.Plan) bool {
+		if !l.custodyOnly(output) && !r.kube("publish-"+role, nil, func(p *deploymentplan.Plan) bool {
 			return validateProductStageSecret(p, output.ID, output.Subject, service, proof.Row.Fingerprint)
 		}) {
 			return r.result()

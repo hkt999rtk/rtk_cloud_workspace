@@ -28,7 +28,7 @@ func TestCustodyRegistrationProjectionUsesEnvironmentAndOriginalServiceRoot(t *t
 			for _, product := range products {
 				workload := environmentCustodyProductWorkload(strings.TrimPrefix(product.Subject, "service:"))
 				secret := strings.Split(product.ID, "/")[2]
-				pod := deploymentplan.Object{"securityContext": deploymentplan.Object{"runAsUser": float64(12345), "fsGroup": float64(23456)}, "containers": []any{deploymentplan.Object{"name": "app", "image": "fixture", "env": environmentCreateEnv(map[string]string{"EXISTING_SETTING": "preserved"}), "volumeMounts": []any{environmentCreateServiceMount("registration", "/run/registration", true)}}}, "volumes": []any{environmentCreateServiceVolume("registration", "secret", secret)}}
+				pod := deploymentplan.Object{"securityContext": deploymentplan.Object{"runAsUser": float64(12345), "fsGroup": float64(23456)}, "containers": []any{deploymentplan.Object{"name": strings.TrimPrefix(workload, "video-cloud-"), "image": "fixture", "env": environmentCreateEnv(map[string]string{"EXISTING_SETTING": "preserved"}), "volumeMounts": []any{environmentCreateServiceMount("platform-service-identity", "/etc/video_cloud/platform-service", true)}}}, "volumes": []any{environmentCreateServiceVolume("platform-service-identity", "secret", secret)}}
 				definitions = append(definitions, deploymentplan.Definition{Object: deploymentplan.Object{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": deploymentplan.Object{"name": workload, "namespace": p.Stack + "-video-cloud"}, "spec": deploymentplan.Object{"template": deploymentplan.Object{"spec": pod}}}})
 			}
 			before := deploymentplan.Digest(definitions)

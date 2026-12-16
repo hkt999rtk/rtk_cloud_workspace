@@ -3,6 +3,7 @@ package main
 import (
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 	"sort"
+	"strings"
 )
 
 // The completed typed renewal supplies only accepted temporary control owners.
@@ -20,7 +21,7 @@ func runtimeRenewalCorrections(source createNormalTailRuntimeSource, previous *d
 	}
 	outputs := map[string]environmentCreateProductIdentity{}
 	for _, o := range r.Original.Outputs {
-		outputs[o.ResourceID] = environmentCreateProductIdentity{ID: o.ResourceID, Subject: o.Subject}
+		outputs[o.ResourceID] = environmentCreateProductIdentity{ID: o.ResourceID, Subject: o.Subject, Service: strings.TrimPrefix(o.Subject, "service:")}
 	}
 	consumers := map[string]int{}
 	byID := map[string]deploymentplan.Definition{}

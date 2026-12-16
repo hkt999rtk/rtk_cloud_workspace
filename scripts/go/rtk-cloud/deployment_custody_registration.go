@@ -64,9 +64,17 @@ func projectEnvironmentCustodyRegistrations(values map[string]string, environmen
 		const trustPath = "/run/pki-registration-service-trust"
 		for _, raw := range certIssuerObjectList(pod["containers"]) {
 			container := deploymentplan.Map(raw)
-			selected := false
+			native := registrationFilePrefix(product.Service) != ""
+			selected := native && container["name"] == strings.TrimPrefix(environmentCustodyProductWorkload(product.Service), "video-cloud-")
 			for _, raw := range certIssuerObjectList(container["volumeMounts"]) {
-				if identityVolumes[deploymentplan.String(deploymentplan.Map(raw)["name"])] {
+				volume := deploymentplan.String(deploymentplan.Map(raw)["name"])
+				if native && volume == "platform-service-identity" && !identityVolumes[volume] {
+					return nil, environmentCreateBootstrapBlocker("registration template references a different identity")
+				}
+				if identityVolumes[volume] {
+					if native && (!selected || volume != "platform-service-identity") {
+						return nil, environmentCreateBootstrapBlocker("registration Secret belongs to an unexpected consumer")
+					}
 					selected = true
 				}
 			}
@@ -77,28 +85,87 @@ func projectEnvironmentCustodyRegistrations(values map[string]string, environmen
 				return nil, environmentCreateBootstrapBlocker("registration identity has multiple declared runtime owners")
 			}
 			found = true
+			if native {
+				removeRegistrationFiles(pod, container, product.Service)
+			}
 			for _, raw := range certIssuerObjectList(container["volumeMounts"]) {
 				mount := deploymentplan.Map(raw)
 				if mount["mountPath"] == environmentCreateServiceState && mount["name"] != stateVolume {
 					return nil, environmentCreateBootstrapBlocker("registration state overlaps another declared identity purpose")
 				}
 			}
-			controller := "pki-controller." + stack + "-video-cloud.svc"
-			issuer := "certissuer." + stack + "-video-cloud.svc"
-			settings := map[string]string{"PKI_REGISTRATION_IDENTITY_STATE": environmentCreateServiceState + "/private/client.json", "PKI_REGISTRATION_ROOT_SHA256": binding.ServiceRootSHA256,
-				"PKI_REGISTRATION_CONTROLLER_URL": "https://" + controller + ":18446", "PKI_REGISTRATION_RENEWAL_URL": "https://" + issuer + ":18445"}
-			for prefix, name := range map[string]string{"PKI_REGISTRATION_CONTROLLER": controller, "PKI_REGISTRATION_RENEWAL": issuer} {
-				environmentCreateServiceHTTPSettings(settings, prefix, name, binding.ServiceRootSHA256, false, environmentCreateBootstrapPlan{Environment: environment, Stack: stack})
-				settings[prefix+"_TLS_CA"] = trustPath + "/root.pem"
-			}
+			settings := registrationTransportSettings(stack, binding.ServiceRootSHA256)
 			container["env"] = mergeEnvironmentNamedFields(container["env"], environmentCreateEnv(settings))
 			container["volumeMounts"] = mergeEnvironmentNamedFields(container["volumeMounts"], []any{environmentCreateServiceMount(stateVolume, environmentCreateServiceState, false), environmentCreateServiceMount(trustVolume, trustPath, true)})
 		}
 		if !found {
-			return nil, environmentCreateBootstrapBlocker("registration workload lacks its exact native credential-purpose mount")
+			return nil, environmentCreateBootstrapBlocker("registration workload lacks its exact native consumer")
 		}
 		pod["volumes"] = mergeEnvironmentNamedFields(pod["volumes"], []any{environmentCreateServiceVolume(stateVolume, "persistentVolumeClaim", product.Claim), environmentCreateServiceVolume(trustVolume, "configMap", "pki-create-service-trust")})
 		out = append(out, d)
 	}
 	return out, nil
+}
+
+func registrationTransportSettings(stack, root string) map[string]string {
+	ns := stack + "-video-cloud"
+	controller, issuer := "pki-controller."+ns+".svc", "certissuer."+ns+".svc"
+	settings := map[string]string{"PKI_REGISTRATION_IDENTITY_STATE": environmentCreateServiceState + "/private/client.json", "PKI_REGISTRATION_ROOT_SHA256": root,
+		"PKI_REGISTRATION_CONTROLLER_URL": "https://" + controller + ":18446", "PKI_REGISTRATION_RENEWAL_URL": "https://" + issuer + ":18445"}
+	for prefix, name := range map[string]string{"PKI_REGISTRATION_CONTROLLER": controller, "PKI_REGISTRATION_RENEWAL": issuer} {
+		environmentCreateServiceHTTPSettings(settings, prefix, name, root, false, environmentCreateBootstrapPlan{})
+		settings[prefix+"_TLS_CA"] = "/run/pki-registration-service-trust/root.pem"
+	}
+	return settings
+}
+
+// Only these registration clients use the native registration transport.
+// Logger retains its separate registration and delivery contract.
+func registrationFilePrefix(service string) string {
+	return map[string]string{"mqtt": "VIDEO_CLOUD_MQTT_FOUNDATION_", "shadow": "VIDEO_CLOUD_SHADOW_WORKER_", "ota": "VIDEO_CLOUD_OTA_SERVICE_", "video-storage": "VIDEO_CLOUD_VIDEO_STORAGE_SERVICE_", "webrtc": "VIDEO_CLOUD_WEBRTC_SERVICE_"}[service]
+}
+
+func removeRegistrationFiles(pod, c deploymentplan.Object, service string) {
+	prefix := registrationFilePrefix(service)
+	if prefix == "" {
+		return
+	}
+	c["env"] = environmentCreateServiceWithoutEnv(c["env"], prefix+"CLIENT_CERT", prefix+"CLIENT_KEY", prefix+"SERVER_CA")
+	c["volumeMounts"] = environmentCreateRemoveNamed(c["volumeMounts"], "platform-service-identity")
+	pod["volumes"] = environmentCreateRemoveNamed(pod["volumes"], "platform-service-identity")
+}
+
+// Prove a named native registration role before selecting its file-free
+// startup path. Full custody admission also pins generation, owner and keys.
+func nativeRegistrationProjection(object, c deploymentplan.Object, service string) bool {
+	prefix := registrationFilePrefix(service)
+	id := environmentCustodyProductWorkload(service)
+	pod := environmentPKIPod(object)
+	meta := deploymentplan.Map(object["metadata"])
+	env := mqttFoundationEnv(c, "PKI_ENVIRONMENT")
+	if prefix == "" || object["kind"] != "Deployment" || meta["name"] != id || meta["namespace"] != "video-cloud-"+env+"-video-cloud" || c["name"] != strings.TrimPrefix(id, "video-cloud-") || pod["serviceAccountName"] != id || !strings.HasSuffix(mqttFoundationEnv(c, "PKI_STATE_RECORD_PREFIX"), "/"+id) {
+		return false
+	}
+	settings, e := environmentPKINamedFields(c["env"])
+	if e != nil || settings[prefix+"CLIENT_CERT"] != nil || settings[prefix+"CLIENT_KEY"] != nil || settings[prefix+"SERVER_CA"] != nil {
+		return false
+	}
+	state := mqttFoundationEnv(c, "PKI_REGISTRATION_IDENTITY_STATE")
+	if _, ok := environmentCustodyMemoryRelativeFile(object, c, "pki-registration-state", state); !ok || state != environmentCreateServiceState+"/private/client.json" {
+		return false
+	}
+	root := mqttFoundationEnv(c, "PKI_REGISTRATION_ROOT_SHA256")
+	if !environmentPreflightDigest.MatchString(root) || mqttFoundationEnv(c, "PKI_STATE_KV_MOUNT") == "" {
+		return false
+	}
+	for key, want := range registrationTransportSettings("video-cloud-"+env, root) {
+		if settings[key]["value"] != want || settings[key]["valueFrom"] != nil {
+			return false
+		}
+	}
+	volumes, _ := environmentPKINamedFields(pod["volumes"])
+	mounts, _ := environmentPKINamedFields(c["volumeMounts"])
+	trust := mounts["pki-registration-service-trust"]
+	source := deploymentplan.Map(volumes["pki-registration-service-trust"]["configMap"])
+	return mounts["platform-service-identity"] == nil && volumes["platform-service-identity"] == nil && trust["mountPath"] == "/run/pki-registration-service-trust" && trust["readOnly"] == true && trust["subPath"] == nil && trust["subPathExpr"] == nil && source["name"] == "pki-create-service-trust" && source["items"] == nil
 }

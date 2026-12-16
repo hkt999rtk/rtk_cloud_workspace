@@ -22,6 +22,7 @@ type unifiedDeploymentOptions struct {
 	ParentPlanSHA256, EmailKeyRepairProof                                                   string
 	PostCleanupHelperImage, PostCleanupControllerImage                                      string
 	Timeout, TotalTimeout                                                                   time.Duration
+	MaintainCRLs                                                                            bool
 }
 
 // Complete qualification includes every image, resource admission and phase fence.
@@ -40,6 +41,8 @@ type unifiedDeploymentDependencies struct {
 	RequireBindings         func(*compiledEnvironmentDeployment) error
 	CheckExecutionAvailable func(context.Context, deploymentConfig, string) error
 	PrepareStorage          func(context.Context, deploymentConfig, io.Writer) error
+	PrepareCRLs             devCRLPreparation
+	CheckPKI                func(context.Context, deploymentConfig, io.Writer, devCRLPreparation) error
 	Resolve                 func(string, string, string) (deploymentConfig, error)
 	Compile                 func(context.Context, deploymentConfig, string) (*compiledEnvironmentDeployment, error)
 	Checks                  func(*compiledEnvironmentDeployment) map[string]deploymentplan.GateCheck
@@ -82,9 +85,15 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 			return verifyEnvironmentPreflightBindings(c)
 		},
 		PrepareStorage: prepareDeploymentMediaBucket,
+		PrepareCRLs:    prepareDevUpgradeCRLs,
+		CheckPKI:       checkDevPKI,
 		Resolve:        resolveDeploymentConfig, Compile: compileEnvironmentDeployment,
 		Guard: recoveryMutationGuard,
 		Checks: func(c *compiledEnvironmentDeployment) map[string]deploymentplan.GateCheck {
+			var otaProof *otaRegistrationProof
+			if c.managedRegistrationUpgrade() {
+				otaProof = &otaRegistrationProof{}
+			}
 			return map[string]deploymentplan.GateCheck{
 				"deployment.target": func(ctx context.Context, p *deploymentplan.Plan) (deploymentplan.GateEvidence, error) {
 					if err := c.Fence(ctx, p); err != nil {
@@ -164,9 +173,11 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 						if err := checkEnvironmentOTASchema(ctx, p, c.Store, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
 							return deploymentplan.GateEvidence{}, err
 						}
-						nextStep("deployment.execution.ota-registration")
-						if err := checkEnvironmentOTARegistration(ctx, p, c.Release, c.Store, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
-							return deploymentplan.GateEvidence{}, err
+						if otaProof == nil {
+							nextStep("deployment.execution.ota-registration")
+							if err := checkEnvironmentOTARegistration(ctx, p, c.Release, c.Store, nil, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
+								return deploymentplan.GateEvidence{}, err
+							}
 						}
 					}
 					nextStep("deployment.execution.permissions")
@@ -189,6 +200,9 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 					return deploymentplan.GateEvidence{SHA256: p.SHA256()}, nil
 				},
 				"deployment.pki": func(ctx context.Context, p *deploymentplan.Plan) (deploymentplan.GateEvidence, error) {
+					if otaProof != nil {
+						*otaProof = otaRegistrationProof{}
+					}
 					nextStep, abortSteps := environmentDeploymentSteps(ctx)
 					defer abortSteps()
 					nextStep("deployment.pki.before-fence")
@@ -224,19 +238,15 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 					if err := verifyEnvironmentCommittedCustody(store.checkRuntime, c.PKIVerifiedUntil); err != nil {
 						return deploymentplan.GateEvidence{}, environmentRuntimePKIQualificationError(err)
 					}
-					for index, at := range []time.Time{now, now.Add(time.Duration(window) * time.Second)} {
-						nextStep([]string{"deployment.pki.mqtt-now", "deployment.pki.mqtt-window"}[index])
-						if err := c.CheckMQTTFoundationIdentity(ctx, at, store.checkRuntime); err != nil {
-							return deploymentplan.GateEvidence{}, err
-						}
-						nextStep([]string{"deployment.pki.runtime-now", "deployment.pki.runtime-window"}[index])
-						if err := verifySecretStoreK8SRuntime(store, at); err != nil {
-							return deploymentplan.GateEvidence{}, environmentRuntimePKIQualificationError(err)
-						}
+					if err := c.verifyRuntimePKIWindow(ctx, store, now, c.PKIVerifiedUntil, nextStep); err != nil {
+						return deploymentplan.GateEvidence{}, err
 					}
 					nextStep("deployment.pki.after-fence")
 					if err := c.Fence(ctx, p); err != nil {
 						return deploymentplan.GateEvidence{}, err
+					}
+					if otaProof != nil {
+						*otaProof = store.checkRuntime.otaRegistrationProof()
 					}
 					nextStep("")
 					evidence := deploymentplan.GateEvidence{SHA256: p.SHA256(), PendingRolloutHealth: store.checkRuntime.pendingRolloutHealth()}
@@ -251,6 +261,15 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 					store.checkRuntime = c.newCheckRuntime(ctx)
 					if err := verifyEnvironmentReleaseSchemasForPlan(ctx, c.Configuration, store, c.Release, p, c.Backend.Read); err != nil {
 						return deploymentplan.GateEvidence{}, environmentSchemaQualificationError(err)
+					}
+					if otaProof != nil {
+						nextStep, abortSteps := environmentDeploymentSteps(ctx)
+						defer abortSteps()
+						nextStep("deployment.compatibility.ota-registration")
+						if err := checkEnvironmentOTARegistration(ctx, p, c.Release, c.Store, otaProof, c.Backend.Read, func(ctx context.Context, args ...string) ([]byte, error) { return c.Backend.command(ctx, nil, args...) }); err != nil {
+							return deploymentplan.GateEvidence{}, err
+						}
+						nextStep("")
 					}
 					for _, resource := range p.Resources {
 						target, err := environmentPaymentSimulatorTarget(resource)
@@ -402,6 +421,7 @@ func parseUnifiedDeploymentOptions(action string, args []string, out io.Writer) 
 	fs.StringVar(&o.Report, "report", "", "sanitized JSON report (0600)")
 	fs.DurationVar(&o.Timeout, "timeout", o.Timeout, "complete operation timeout; execution is independent of preflight evidence expiry after admission")
 	fs.DurationVar(&o.TotalTimeout, "total-timeout", 0, "explicit admitted-program total window anchored to its original admission")
+	fs.BoolVar(&o.MaintainCRLs, "maintain-crls", false, "dev upgrade preflight only: renew CRLs that cannot cover the upgrade window")
 	var readOnly bool
 	fs.BoolVar(&readOnly, "read-only", false, "other preflight probes are read-only; a missing configured media bucket may be created")
 	if err := fs.Parse(args); err != nil {
@@ -427,6 +447,9 @@ func parseUnifiedDeploymentOptions(action string, args []string, out io.Writer) 
 	}
 	if o.Operation != "create" && o.Operation != "upgrade" {
 		return o, errors.New("--operation must be create or upgrade")
+	}
+	if o.MaintainCRLs && (action != "preflight" || o.Operation != "upgrade" || o.Environment != "dev" || readOnly) {
+		return o, errors.New("--maintain-crls applies only to dev upgrade preflight and conflicts with --read-only")
 	}
 	if o.ParentPlanSHA256 != "" || o.EmailKeyRepairProof != "" {
 		if action != "preflight" || o.Operation != "create" || o.ParentPlanSHA256 != "" && !environmentPreflightDigest.MatchString(o.ParentPlanSHA256) {
@@ -620,6 +643,32 @@ func runUnifiedCompiledEnvironmentDeployment(ctx context.Context, cfg deployment
 			return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))
 		}
 	}
+	if action == "preflight" && o.Operation == "upgrade" && cfg.Environment == "dev" {
+		stage := "deployment.pki.doctor"
+		err := runEnvironmentProgress(ctx, out, stage, func(progressCtx context.Context) error {
+			if deps.CheckPKI == nil {
+				return errors.New("dev PKI Doctor is unavailable")
+			}
+			var prepare devCRLPreparation
+			if o.MaintainCRLs {
+				if deps.PrepareCRLs == nil {
+					return errors.New("dev CRL maintenance adapter is unavailable")
+				}
+				prepare = deps.PrepareCRLs
+			}
+			return deps.CheckPKI(progressCtx, cfg, out, prepare)
+		})
+		if err != nil {
+			if strings.HasPrefix(err.Error(), "deployment.crl.preflight:") {
+				stage = "deployment.crl.preflight"
+			}
+			report.Gates = []deploymentplan.GateResult{{ID: stage, Status: "FAIL", Required: true, Cause: err.Error(),
+				Next:    "inspect the listed service, lease, renewal route or issuer; run the standalone dev PKI Doctor after correction",
+				Impact:  "preflight stopped before plan compilation and complete qualification",
+				Recheck: "confirm the failed condition has changed before repeating full preflight"}}
+			return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))
+		}
+	}
 	// An existing enabled VideoStorage role must retain its original allocation.
 	// Create keeps the separate existing bucket-preparation/bootstrap contract.
 	readOnlyMediaUpgrade := o.Operation == "upgrade" && cfg.Values["VIDEO_STORAGE_SERVICE_REGISTRATION_ENABLED"] == "true"
@@ -742,7 +791,20 @@ func runUnifiedCompiledEnvironmentDeployment(ctx context.Context, cfg deployment
 	if err := deps.PublishProof(ctx, c, qualification); err != nil || c.Proof == nil || ctx.Err() != nil {
 		_ = revokeEnvironmentPreflightProof(cfg, preflightGeneration)
 		report.Decision = "NO-GO"
-		report.Gates = append(report.Gates, preflightExecutionProofRow("complete qualified execution evidence could not be saved privately"))
+		row := preflightExecutionProofRow("complete qualified execution evidence could not be saved privately")
+		var blocker *deploymentplan.Blocker
+		switch {
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
+			row.Cause = "qualification deadline exceeded while publishing the execution proof"
+		case errors.Is(err, context.Canceled) || ctx.Err() != nil:
+			row.Cause = "qualification canceled while publishing the execution proof"
+		case errors.As(err, &blocker):
+			row.Cause, row.Next = blocker.Cause, blocker.Next
+			if blocker.Resource != "" {
+				row.Cause += " (" + blocker.Resource + ")"
+			}
+		}
+		report.Gates = append(report.Gates, row)
 		return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))
 	}
 	setUnifiedPreflightEvidenceReport(report, c.Proof, false)
@@ -761,6 +823,9 @@ func emitUnifiedDeploymentReport(out, diagnostics io.Writer, path string, report
 			fmt.Fprintf(out, "  %s rollout health pending: %s\n", row.ID, strings.Join(row.PendingRolloutHealth, ", "))
 		}
 		if row.Status != "PASS" {
+			if row.CheckID != "" && row.CheckID != row.ID {
+				fmt.Fprintf(out, "  check: %s\n", row.CheckID)
+			}
 			if resource := safeDeploymentDiagnosticResource(row.Resource); resource != "" {
 				fmt.Fprintf(out, "  resource: %s\n", resource)
 			}

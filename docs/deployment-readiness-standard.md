@@ -434,6 +434,7 @@ classified transient API GETs retry at most three attempts, as specified below.
 | Adopted Service registry integrity | Existing controller's completed read-only inventory matches environment, domain, selected Service intermediate and Root; issuance/revocation records and signed current Root/issuer CRLs are consistent; pending/invalid/unpublished counts are zero. Only missing acknowledgments may be deferred for supported original consumers in the reviewed upgrade, as described above. Health-only and final acceptance require zero missing acknowledgments. | Detect stranded signing and inconsistent lineage/security state while separating deployment prerequisites from consumer execution. | Incomplete/invalid registry evidence cannot qualify an update; actual consumer adoption must still be proven after rollout. |
 | Registry evidence and clock | Evidence is no more than five minutes old and no more than five seconds in the future relative to the verifier. | Evidence must describe the current registry with honest clocks. | Stale/future evidence qualifies changed state or healthy PKI is misdiagnosed by a faulty clock. |
 | Bootstrap/signing ownership | Applicable active-session schema/uniqueness rules are correct; unresolved active bootstrap sessions and issuing requests block, including expired sessions still marked active. Unadopted profiles must not strand managed Service issuance. | An ambiguous original attempt must be reconciled before another signer proceeds. | Conflicting signing, duplicate credentials or an uncertain issuance outcome. |
+| OpenBao service registration | Each enabled MQTT Foundation, Shadow Worker, OTA, Video Storage and WebRTC client requires its original owner, committed key, matching public issuance, Service Root and unrevoked mutual TLS chain through the upgrade cutoff. A proposed native target must omit the old client volume and file settings. Additional live or planned consumers retain Secret validation. | A verified native renewal can outlive its bootstrap copy. | An obsolete copy blocks rollout or a missing active identity escapes validation. |
 | MQTT Foundation registration identity, when enabled | Original `service:mqtt` client identity/key/purpose and Account Manager listener identity/key/DNS; independent mutual chains, valid signed issuer CRL and unrevoked status at both checked times. | Foundation registration must authenticate under the original Service trust. | MQTT registration fails or wrong/revoked identities are accepted. |
 
 Checker-owned PKI validation summaries and classified read failures are retained
@@ -482,9 +483,24 @@ business workflows require their own acceptance checks.
 
 ### Results, artifacts and implementation boundaries
 
+- Full dev upgrade preflight checks the existing registry's CRL expirations
+  against the configured upgrade window before compilation. Insufficient
+  coverage triggers one qualified maintenance attempt. A failure or insufficient
+  post-maintenance coverage stops before the six formal gates as
+  `deployment.crl.preflight`. The dev PKI Doctor also checks OpenBao audit
+  health, original owner leases, renewal routes and credential admission.
+  Failures stop compilation under `deployment.pki.doctor`. With `--read-only`,
+  the Doctor checks coverage without automatic audit or CRL maintenance.
+  Diagnostic success does not count toward the six formal gates.
 - The final required gate IDs are the six IDs above. Internal typed blockers
   supply safe resource/cause/next details; compiler blockers can appear before
   qualification. A nested blocker ID is not necessarily a separate final gate.
+- Existing upgrades capture each selected image's exact formal CI artifact
+  before qualification. An image selected from completed CI rollout state or
+  an explicit version selection uses the recorded run and attempt. The checker
+  verifies the source, image digest and recorded manifest hash, then passes the
+  artifact to proof publication. Missing or differing evidence blocks compilation
+  with the affected image role.
 - GO requires every required gate to PASS with valid evidence for the unchanged
   plan. FAIL, ERROR, BLOCKED, required SKIPPED or missing evidence is NO-GO.
   Pre-deploy rejects `--fast` for every operation. Exit `0` means the requested

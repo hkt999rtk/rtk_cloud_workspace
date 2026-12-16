@@ -93,6 +93,10 @@ func runEnvironmentCustodyAdmission(ctx context.Context, b environmentKubernetes
 	if err != nil {
 		return nil, err
 	}
+	return decodeCustodyAdmission(raw, batch)
+}
+
+func decodeCustodyAdmission(raw []byte, batch environmentCustodyAdmissionBatch) ([]environmentCustodyPublicState, error) {
 	var results []environmentCustodyPublicState
 	if len(raw) > 64<<10 || decodeEnvironmentJSON(raw, &results) != nil || len(results) != len(batch.Records) {
 		return nil, environmentCreateBootstrapBlocker("native batch admission returned incomplete public identity evidence")
@@ -111,6 +115,11 @@ func runEnvironmentCustodyAdmission(ctx context.Context, b environmentKubernetes
 // Workload definitions supply the original scope and helper execution profile.
 // Verification is independent of Pod readiness and uses no live private file.
 func verifyEnvironmentCommittedCustody(runtime *deploymentCheckRuntime, until time.Time) error {
+	// A create preview has future producer outputs. Only the completed
+	// handoff can use live registration admission like an upgrade.
+	if runtime != nil {
+		runtime.completedRegistration = runtime.preflightPlan.HasCreateHandoff()
+	}
 	return verifyEnvironmentCommittedCustodyWithOutputs(runtime, until, nil)
 }
 
@@ -146,6 +155,7 @@ func verifyEnvironmentCommittedCustodyWithOutputs(runtime *deploymentCheckRuntim
 	}
 	type inspection struct {
 		job       deploymentplan.Object
+		owner     string
 		namespace string
 		batch     environmentCustodyAdmissionBatch
 	}
@@ -175,7 +185,7 @@ func verifyEnvironmentCommittedCustodyWithOutputs(runtime *deploymentCheckRuntim
 		if err != nil {
 			return err
 		}
-		jobs = append(jobs, inspection{job: job, namespace: owner.Namespace, batch: batch})
+		jobs = append(jobs, inspection{job: job, owner: key, namespace: owner.Namespace, batch: batch})
 	}
 	if len(jobs) == 0 || len(workloads) != 0 {
 		return environmentCreateBootstrapBlocker("observed OpenBao workload scope does not match its original completed generation")
@@ -185,24 +195,60 @@ func verifyEnvironmentCommittedCustodyWithOutputs(runtime *deploymentCheckRuntim
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithCancel(runtime.ctx)
-	defer cancel()
-	results := make([]error, len(jobs))
+	public := make([][]environmentCustodyPublicState, len(jobs))
+	err = runCustodyAdmissionInspections(runtime.ctx, len(jobs), func(ctx context.Context, i int) error {
+		job := jobs[i]
+		states, err := runEnvironmentCustodyAdmission(ctx, backend, job.job, job.namespace, job.batch)
+		if err == nil {
+			public[i] = states
+			return nil
+		}
+		var blocker *deploymentplan.Blocker
+		if errors.As(err, &blocker) {
+			return &deploymentplan.Blocker{ID: blocker.ID, Resource: blocker.Resource, Cause: job.owner + ": " + blocker.Cause, Next: blocker.Next}
+		}
+		var runtimeFailure *deploymentRuntimeError
+		if errors.As(err, &runtimeFailure) {
+			return &deploymentplan.Blocker{ID: "deployment.pki.custody-inspection", Resource: job.owner, Cause: runtimeFailure.Error()}
+		}
+		return &deploymentplan.Blocker{ID: "deployment.pki.custody-inspection", Resource: job.owner, Cause: "original workload custody admission failed"}
+	})
+	if err != nil || !runtime.managedRegistrationScope() {
+		return err
+	}
+	byOwner := make(map[string][]environmentCustodyPublicState, len(jobs))
+	for i, job := range jobs {
+		byOwner[job.owner] = public[i]
+	}
+	runtime.registrations, err = runtime.registrationAdmission(binding, list.Items, byOwner, until)
+	if err != nil {
+		return &deploymentValidationError{message: err.Error()}
+	}
+	return nil
+}
+
+// Record the triggering failure before cancelling other owners. Wait for every
+// running inspection so its UID-fenced cleanup completes before reporting.
+func runCustodyAdmissionInspections(parent context.Context, count int, inspect func(context.Context, int) error) error {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
 	next := make(chan int)
 	var group sync.WaitGroup
-	for range min(4, len(jobs)) {
+	for range min(4, count) {
 		group.Go(func() {
 			for i := range next {
-				job := jobs[i]
-				_, results[i] = runEnvironmentCustodyAdmission(ctx, backend, job.job, job.namespace, job.batch)
-				if results[i] != nil {
-					cancel()
+				if ctx.Err() != nil {
+					return
+				}
+				if err := inspect(ctx, i); err != nil {
+					cancel(err)
+					return
 				}
 			}
 		})
 	}
 dispatch:
-	for i := range jobs {
+	for i := range count {
 		select {
 		case next <- i:
 		case <-ctx.Done():
@@ -211,12 +257,7 @@ dispatch:
 	}
 	close(next)
 	group.Wait()
-	for _, result := range results {
-		if result != nil && !errors.Is(result, context.Canceled) {
-			return result
-		}
-	}
-	return ctx.Err()
+	return context.Cause(ctx)
 }
 
 // Only the normal-tail preflight supplies already validated producer outputs.

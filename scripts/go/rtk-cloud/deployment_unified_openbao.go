@@ -1,6 +1,7 @@
 package main
 
 import (
+	_ "embed"
 	"errors"
 	"path"
 	"regexp"
@@ -155,6 +156,9 @@ func environmentOpenBaoDependencies(env map[string]string) []deploymentplan.Obje
 	return dependencies
 }
 
+//go:embed dev-openbao-audit.sh
+var devOpenBaoAudit string
+
 func renderEnvironmentOpenBao(env map[string]string, binding environmentPodBindings) (deploymentplan.Object, error) {
 	if err := validateOpenBaoTargetProfile(env, binding); err != nil {
 		return nil, err
@@ -187,6 +191,12 @@ func renderEnvironmentOpenBao(env map[string]string, binding environmentPodBindi
 		}
 	}
 	if profile.RuntimeDir != "" {
+		if env["CLOUD_ENV_NAME"] == "dev" && profile.PIDFile == "/run/openbao-pki/private/openbao.pid" {
+			// Preserve the provider PID and start one worker on every container boot.
+			// Escape the script before Kubernetes expands the container command.
+			worker := shellQuote(strings.ReplaceAll(devOpenBaoAudit, "$", "$$"))
+			launch = "(sleep 5; exec /bin/sh -c '" + worker + "' dev-openbao-audit watch) & " + launch
+		}
 		// Kubernetes expands $$ to $ before the shell sees this command. Escape
 		// both shell PID dollars so the marker names the process that execs bao.
 		launch = "umask 077; printf '%s\\n' \"$$$$\" > " + shellQuote(profile.PIDFile) + "; " + launch

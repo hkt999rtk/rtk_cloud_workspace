@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
@@ -23,6 +24,108 @@ func fixtureLiveChecks(calls map[string]int) map[string]deploymentplan.GateCheck
 		}
 	}
 	return checks
+}
+
+func TestPreflightProofPublicationFailureRejectsPreviouslyQualifiedPlan(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause string
+	}{
+		{"write-failure", "immutable qualification payload cannot be created"},
+		{"deadline", "qualification deadline exceeded"},
+		{"canceled", "qualification canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, deps, writes := unifiedCLIProfile(t, "dev")
+				c, qualification, at := completePreflightProofFixture(t, "dev")
+				prior, err := saveEnvironmentPreflightProof(c, qualification, at)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sha := c.Plan.SHA256()
+				previous, err := loadEnvironmentPreflightProof(c.Configuration, c.Store, "upgrade", sha, at)
+				if err != nil || previous.Proof.SHA256() != prior.SHA256() {
+					t.Fatalf("previous GO must be usable before the new preflight: %v", err)
+				}
+
+				defaults := defaultUnifiedDeploymentDependencies()
+				deps.Resolve = func(string, string, string) (deploymentConfig, error) { return c.Configuration, nil }
+				deps.Compile = func(context.Context, deploymentConfig, string) (*compiledEnvironmentDeployment, error) { return c, nil }
+				deps.InvalidateProof = defaults.InvalidateProof
+				deps.PublishBindings = defaults.PublishBindings
+				deps.PublishObservations = defaults.PublishObservations
+				deps.LoadQualified = defaults.LoadQualified
+				parent, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				deps.PublishProof = func(ctx context.Context, compiled *compiledEnvironmentDeployment, q deploymentplan.Qualification) error {
+					if tc.name == "write-failure" {
+						// Occupy the new artifact's final filename after the other payloads
+						// have been written, without altering the prior GO bundle.
+						ctx = preflightPublicationCancellationContext{Context: ctx, when: func() bool {
+							paths, err := filepath.Glob(filepath.Join(filepath.Dir(previous.Directory), "qualification-*", "bindings.json"))
+							if err != nil {
+								t.Fatal(err)
+							}
+							for _, path := range paths {
+								if dir := filepath.Dir(path); dir != previous.Directory {
+									if err := os.Mkdir(filepath.Join(dir, "proof.json"), 0700); err != nil {
+										t.Fatal(err)
+									}
+								}
+							}
+							return false
+						}}
+						return defaults.PublishProof(ctx, compiled, q)
+					}
+					if err := defaults.PublishProof(ctx, compiled, q); err != nil {
+						t.Fatal("fixture did not publish GO before interruption:", err)
+					}
+					// Interrupt after GO is committed but before the publisher
+					// returns control to the CLI. The CLI must revoke this GO.
+					if tc.name == "canceled" {
+						cancel()
+					}
+					<-ctx.Done()
+					return nil
+				}
+
+				reportPath := filepath.Join(c.Store.Root, "deployment", "reports", "interrupted-proof.json")
+				var out bytes.Buffer
+				err = runUnifiedEnvironmentDeploymentWithDependencies(parent, "preflight", []string{"--environment", "dev", "--timeout", "2s", "--report", reportPath}, &out, &out, deps)
+				raw, readErr := os.ReadFile(reportPath)
+				var report unifiedDeploymentReport
+				if err != exitCode(1) || readErr != nil || json.Unmarshal(raw, &report) != nil || report.Decision != "NO-GO" ||
+					report.QualificationSHA256 != "" || !strings.Contains(out.String(), "NO-GO environment=dev") {
+					t.Fatalf("failed publication did not report NO-GO: err=%v report=%s output=%s", err, raw, out.String())
+				}
+				if len(report.Gates) != 7 {
+					t.Fatalf("expected six completed gates and one proof blocker: %+v", report.Gates)
+				}
+				for _, gate := range report.Gates[:6] {
+					if gate.Status != "PASS" {
+						t.Fatalf("publication failure must follow six passing gates: %+v", gate)
+					}
+				}
+				last := report.Gates[6]
+				if last.ID != "deployment.preflight.proof" || last.Status != "BLOCKED" || !last.Required || !strings.Contains(last.Cause, tc.cause) {
+					t.Fatalf("expected six completed gates and a proof blocker explaining %q: %+v", tc.cause, report.Gates)
+				}
+				active, err := readEnvironmentPreflightActive(c.Store)
+				if err != nil || active.Decision != "NO-GO" || active.Artifact != "" || active.Generation == prior.Generation {
+					t.Fatalf("failed preflight left an executable generation: %+v, %v", active, err)
+				}
+				if _, err := os.Stat(filepath.Join(previous.Directory, "proof.json")); err != nil {
+					t.Fatal("old proof must survive as history:", err)
+				}
+				out.Reset()
+				err = runUnifiedEnvironmentDeploymentWithDependencies(t.Context(), "upgrade", []string{"--environment", "dev", "--confirm", c.Plan.Stack, "--plan-sha256", sha}, &out, &out, deps)
+				if err != exitCode(1) || *writes != 0 || !strings.Contains(out.String(), "no active complete GO qualification matches the reviewed plan") {
+					t.Fatalf("upgrade did not reject the previously qualified plan: err=%v writes=%d output=%s", err, *writes, out.String())
+				}
+			})
+		})
+	}
 }
 
 func TestDeploymentConsumesQualifiedProofWithoutCompilationOrWholeQualification(t *testing.T) {

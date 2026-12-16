@@ -20,21 +20,25 @@ import (
 // deploymentCheckRuntime belongs to one checker invocation. Legacy callers leave
 // secretStore.checkRuntime nil and retain their existing behavior.
 type deploymentCheckRuntime struct {
-	ctx             context.Context
-	environment     string
-	requestTimeout  time.Duration
-	processTimeout  time.Duration
-	sqlTimeout      time.Duration
-	retryDelay      time.Duration
-	mu              sync.Mutex
-	cache           map[string]*deploymentCheckRead
-	preflightPlan   *deploymentplan.Plan
-	pendingHealth   map[string]bool
-	frozenBackend   *environmentKubernetesBackend
-	frozenContext   string
-	custodyRequired bool
-	custodyReader   *maintenanceRuntime
-	custodyError    error
+	ctx                   context.Context
+	environment           string
+	requestTimeout        time.Duration
+	processTimeout        time.Duration
+	sqlTimeout            time.Duration
+	retryDelay            time.Duration
+	mu                    sync.Mutex
+	cache                 map[string]*deploymentCheckRead
+	preflightPlan         *deploymentplan.Plan
+	pendingHealth         map[string]bool
+	frozenBackend         *environmentKubernetesBackend
+	frozenContext         string
+	devHealth             *devHealthChecks
+	registrations         *registrationAdmission
+	admitRegistration     func() error
+	completedRegistration bool
+	custodyRequired       bool
+	custodyReader         *maintenanceRuntime
+	custodyError          error
 }
 
 const deploymentReadMaxAttempts = 3
@@ -204,7 +208,7 @@ func secretCheckFailure(err error, message string) error {
 func secretCheckSummary(message string) error {
 	// Existing aggregate checks collect safe strings. Preserve their classification
 	// for the facade without changing legacy error text or exposing tool output.
-	for _, code := range []string{"CHECK_CANCELLED", "KUBE_TIMEOUT", "SQL_TIMEOUT", "KUBE_FORBIDDEN", "KUBE_UNAUTHORIZED", "KUBE_RATE_LIMITED", "KUBE_UNAVAILABLE", "KUBE_NOT_FOUND", "KUBE_TOOL_MISSING", "KUBE_INVALID_RESPONSE", "KUBE_INVENTORY_EMPTY", "KUBE_COMMAND_FAILED"} {
+	for _, code := range []string{"CHECK_CANCELLED", "CHECK_TIMEOUT", "KUBE_TIMEOUT", "SQL_TIMEOUT", "KUBE_FORBIDDEN", "KUBE_UNAUTHORIZED", "KUBE_RATE_LIMITED", "KUBE_UNAVAILABLE", "KUBE_NOT_FOUND", "KUBE_TOOL_MISSING", "KUBE_INVALID_RESPONSE", "KUBE_INVENTORY_EMPTY", "KUBE_COMMAND_FAILED"} {
 		if strings.Contains(message, "["+code+"]") {
 			return &deploymentRuntimeError{code, message}
 		}
@@ -223,6 +227,13 @@ func secretCheckKubectl(runtimes []*deploymentCheckRuntime, combined bool, args 
 	return runtimes[0].kubectl(combined, args...)
 }
 
+func (r *deploymentCheckRuntime) readFailure(ctx context.Context, raw []byte, err error, sql bool) *deploymentRuntimeError {
+	if r.devHealth != nil && errors.Is(r.ctx.Err(), context.DeadlineExceeded) {
+		return &deploymentRuntimeError{"CHECK_TIMEOUT", "overall health deadline reached"}
+	}
+	return classifyDeploymentRuntimeError(ctx, raw, err, sql)
+}
+
 func (r *deploymentCheckRuntime) cached(key string, load func() ([]byte, error)) ([]byte, error) {
 	r.mu.Lock()
 	entry := r.cache[key]
@@ -233,7 +244,7 @@ func (r *deploymentCheckRuntime) cached(key string, load func() ([]byte, error))
 		entry.output, entry.err = load()
 		r.mu.Lock()
 		if err := r.ctx.Err(); err != nil {
-			entry.err = classifyDeploymentRuntimeError(r.ctx, nil, err, false)
+			entry.err = r.readFailure(r.ctx, nil, err, false)
 		}
 		if entry.err != nil {
 			entry.output = nil
@@ -254,17 +265,17 @@ func (r *deploymentCheckRuntime) cached(key string, load func() ([]byte, error))
 	select {
 	case <-entry.done:
 		if err := r.ctx.Err(); err != nil {
-			return nil, classifyDeploymentRuntimeError(r.ctx, nil, err, false)
+			return nil, r.readFailure(r.ctx, nil, err, false)
 		}
 		return entry.output, entry.err
 	case <-r.ctx.Done():
-		return nil, classifyDeploymentRuntimeError(r.ctx, nil, r.ctx.Err(), false)
+		return nil, r.readFailure(r.ctx, nil, r.ctx.Err(), false)
 	}
 }
 
 func (r *deploymentCheckRuntime) kubectl(combined bool, args ...string) ([]byte, error) {
 	if err := r.ctx.Err(); err != nil {
-		return nil, classifyDeploymentRuntimeError(r.ctx, nil, err, false)
+		return nil, r.readFailure(r.ctx, nil, err, false)
 	}
 	var normalizeErr error
 	args, normalizeErr = r.frozenArguments(args)
@@ -532,7 +543,7 @@ func (r *deploymentCheckRuntime) run(combined bool, args ...string) ([]byte, err
 	action, resource := deploymentRuntimeProgressTarget(commandArgs, sql)
 	for attempt := 0; ; attempt++ {
 		if err := r.ctx.Err(); err != nil {
-			return nil, classifyDeploymentRuntimeError(r.ctx, nil, err, sql)
+			return nil, r.readFailure(r.ctx, nil, err, sql)
 		}
 		ctx, cancel := context.WithTimeout(r.ctx, timeout)
 		cmd := exec.CommandContext(ctx, lkeKubectl(), append([]string{"--request-timeout=" + requestTimeout.String()}, commandArgs...)...)
@@ -561,7 +572,7 @@ func (r *deploymentCheckRuntime) run(combined bool, args ...string) ([]byte, err
 		}()
 		var failure *deploymentRuntimeError
 		if err != nil {
-			failure = classifyDeploymentRuntimeError(ctx, stderr.Bytes(), err, sql)
+			failure = r.readFailure(ctx, stderr.Bytes(), err, sql)
 		}
 		cancel()
 		output := stdout.Bytes()
@@ -579,7 +590,7 @@ func (r *deploymentCheckRuntime) run(combined bool, args ...string) ([]byte, err
 		select {
 		case <-r.ctx.Done():
 			timer.Stop()
-			return nil, classifyDeploymentRuntimeError(r.ctx, nil, r.ctx.Err(), sql)
+			return nil, r.readFailure(r.ctx, nil, r.ctx.Err(), sql)
 		case <-timer.C:
 		}
 	}

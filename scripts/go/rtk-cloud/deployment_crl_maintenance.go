@@ -24,15 +24,23 @@ type crlMaintenanceConsumer struct {
 	Custody                                                            bool `json:"custody,omitempty"`
 }
 type crlMaintenanceInventory struct {
-	Issuers   []crlMaintenanceIssuer
-	Consumers []crlMaintenanceConsumer
-	Public    []maintenancePublicCRL
-	Required  map[string][]string
-	Restart   bool
+	Issuers       []crlMaintenanceIssuer
+	Consumers     []crlMaintenanceConsumer
+	Public        []maintenancePublicCRL
+	Required      map[string][]string
+	Restart       bool
+	ResumeIssuers map[string]bool
 }
+
+func (i crlMaintenanceInventory) includesIssuer(id string) bool {
+	return i.ResumeIssuers == nil || i.ResumeIssuers[id]
+}
+
 type crlMaintenanceOptions struct {
 	Environment, ClusterSHA string
 	Execute, Recover        bool
+	ResumePublished         string
+	RenewBefore             time.Time
 	Now                     func() time.Time
 }
 type crlMaintenanceDependencies struct {
@@ -43,6 +51,7 @@ type crlMaintenanceDependencies struct {
 	Converge func(context.Context, crlMaintenanceInventory, map[string]createRootCRLRecord) error
 }
 type crlMaintenanceStatus struct {
+	UnconfirmedLease   *deploymentplan.LeaseOwner          `json:"unconfirmed_lease,omitempty"`
 	Environment        string                              `json:"environment"`
 	CheckedAt          time.Time                           `json:"checked_at"`
 	NextExpiry         time.Time                           `json:"next_expiry"`
@@ -62,6 +71,10 @@ type crlMaintenanceJournal struct {
 	Request     createRootCRLRequest `json:"request"`
 	Signed      createRootCRLRecord  `json:"signed"`
 	Completed   bool                 `json:"completed"`
+}
+
+func crlMaintenanceJournalPath(issuerID string) string {
+	return crlMaintenanceBase + "/issuers/" + issuerID + "/current.json"
 }
 
 func maintenanceRead(store secretStore, relative string, value any) error {
@@ -128,6 +141,10 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 		o.Now = time.Now
 	}
 	now := o.Now().UTC().Truncate(time.Second)
+	renewBefore := o.RenewBefore
+	if renewBefore.IsZero() {
+		renewBefore = now.Add(crlMaintenanceLead)
+	}
 	status = crlMaintenanceStatus{Environment: o.Environment, CheckedAt: now}
 	var last crlMaintenanceStatus
 	if maintenanceRead(store, crlMaintenanceBase+"/status.json", &last) == nil && last.Environment == o.Environment {
@@ -176,7 +193,7 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 			status.NextExpiry = prior.NextUpdate
 		}
 		offline := issuer.Kind == "root" && issuer.Document["signer_provider"] == "offline"
-		due := !prior.NextUpdate.After(now.Add(crlMaintenanceLead))
+		due := !prior.NextUpdate.After(renewBefore)
 		if offline && due {
 			status.Due = true
 		}
@@ -189,15 +206,28 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 		if !offline {
 			continue
 		}
-		relative := crlMaintenanceBase + "/issuers/" + issuer.ID + "/current.json"
+		relative := crlMaintenanceJournalPath(issuer.ID)
 		var j crlMaintenanceJournal
 		err := maintenanceRead(store, relative, &j)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return status, fmt.Errorf("original CRL renewal journal cannot be read: %w", err)
 		}
 		resume := err == nil && !j.Completed
+		if o.ResumePublished != "" {
+			if !resume {
+				continue
+			}
+			if prior.Number != o.ResumePublished {
+				return status, fmt.Errorf("issuer %s: current published CRL is v%s, expected v%s [CRL_RESUME_VERSION_MISMATCH]", issuer.ID, prior.Number, o.ResumePublished)
+			}
+			if j.Signed.Digest != prior.Digest {
+				return status, fmt.Errorf("issuer %s: journal does not match the current published CRL [CRL_RESUME_NOT_PUBLISHED]", issuer.ID)
+			}
+		}
 		prepared := false
-		if !due && !resume {
+		// An unpublished journal can still belong to scheduled maintenance.
+		// A dev upgrade should resume a published successor even when fresh.
+		if !due && (!resume || (!o.RenewBefore.IsZero() && prior.Digest == j.Original.Snapshot.Prior.Digest)) {
 			continue
 		}
 		if resume {
@@ -219,7 +249,10 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 			} else if deploymentplan.Digest(j.Signed) != deploymentplan.Digest(createRootCRLRecord{}) {
 				return status, errors.New("journal contains incomplete signed metadata")
 			}
-			replace := !j.Request.NextUpdate.After(now.Add(45 * time.Minute))
+			replace := o.ResumePublished == "" && !j.Request.NextUpdate.After(now.Add(45*time.Minute))
+			if o.ResumePublished == "" && !o.RenewBefore.IsZero() && prior.Digest == j.Signed.Digest {
+				replace = due
+			}
 			if prior.Digest == j.Original.Snapshot.Prior.Digest {
 				// A revocation may commit after signing but before guarded import.
 				// Refresh unpublished candidates on every retry rather than freezing
@@ -314,6 +347,15 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 	}
 	if !o.Execute {
 		return status, nil
+	}
+	if o.ResumePublished != "" && len(journals) == 0 {
+		return status, errors.New("no incomplete published CRL journal for the selected environment [CRL_RESUME_NO_JOURNAL]")
+	}
+	if o.ResumePublished != "" {
+		inventory.ResumeIssuers = make(map[string]bool, len(journals))
+		for _, journal := range journals {
+			inventory.ResumeIssuers[journal.Original.Issuer.ID] = true
+		}
 	}
 	if d.Converge == nil {
 		return status, errors.New("native consumer convergence unavailable")

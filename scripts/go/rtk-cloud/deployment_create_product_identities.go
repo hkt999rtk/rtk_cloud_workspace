@@ -95,7 +95,14 @@ func renderEnvironmentCreateProductIdentityEnrollment(cfg deploymentConfig, p en
 	return out, nil
 }
 
+// The delivery choice is part of the signed program digest. A resumed
+// historical enrollment must still prove its original publication stages.
+func (l *environmentCreateProductIdentityLifecycle) custodyOnly(p environmentCreateProductIdentity) bool {
+	return l != nil && l.NativeRegistration && registrationFilePrefix(p.Service) != "" && p.Subject == "service:"+p.Service
+}
+
 type environmentCreateProductIdentityLifecycle struct {
+	NativeRegistration                      bool   `json:",omitempty"`
 	OpenBaoTrustProfile                     string `json:",omitempty"`
 	ParentSHA256, SourceSHA256, OwnerSHA256 string
 	Root, Intermediate                      environmentCreateRegisteredIssuer
@@ -320,6 +327,9 @@ func createNormalTailProductClaimDefinitions(cfg deploymentConfig, l *createNorm
 	cfg.Values = appendMap(cfg.Values, map[string]string{"LKE_STORAGE_CLASS": l.StorageClass})
 	claims := []deploymentplan.Definition{environmentCreateServiceClaimDefinition(cfg, l.Bootstrap.Stack+"-video-cloud", "pki-product-bootstrap-"+productIdentityScope(l)[:12])}
 	for _, product := range l.Outputs {
+		if l.custodyOnly(product) {
+			continue
+		}
 		claims = append(claims, environmentCreateServiceClaimDefinition(cfg, l.Bootstrap.Stack+"-video-cloud", product.Claim))
 	}
 	return claims, nil
@@ -452,6 +462,7 @@ func prepareEnvironmentCreateProductIdentityLifecycle(ctx context.Context, cfg d
 		}
 	}
 	plan.ParentSHA256, plan.SourceSHA256, plan.OwnerSHA256 = runtime.Execution.Journal.PlanSHA256, deploymentplan.Digest(runtime.Execution.Journal), deploymentplan.Digest(runtime.Execution.owner)
+	plan.NativeRegistration = cfg.Values["PKI_STATE_BACKEND"] == "openbao"
 	plan.Policy, plan.Outputs = policy, outputs
 	plan.Bootstrap = p
 	plan.StorageClass = firstNonEmpty(cfg.Values["LKE_STORAGE_CLASS"], "linode-block-storage-retain")

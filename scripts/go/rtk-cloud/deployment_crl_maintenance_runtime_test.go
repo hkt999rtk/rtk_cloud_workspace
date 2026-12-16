@@ -151,6 +151,75 @@ func TestCRLMaintenanceNativeDiscoveryInstallationAndRealACK(t *testing.T) {
 	}
 }
 
+func TestCRLMaintenancePublishedResumeChecksACKBeforeNativeReadback(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantCode         string
+		ack, stale, verifyOnly bool
+		wantReads              int
+	}{
+		{name: "missing ACK", wantCode: "CRL_ACK_MISSING", wantReads: 1},
+		{name: "ACK and stale loaded state", ack: true, stale: true, wantCode: "CRL_STATE_MISMATCH", wantReads: 2},
+		{name: "ACK and verified state", ack: true, wantReads: 2},
+		{name: "verify installed without ACK", verifyOnly: true, wantCode: "CRL_ACK_MISSING"},
+		{name: "verify installed with stale state", verifyOnly: true, ack: true, stale: true, wantCode: "CRL_STATE_MISMATCH", wantReads: 1},
+		{name: "verify installed with matching state", verifyOnly: true, ack: true, wantReads: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := maintenanceRuntimeTestFixture(t)
+			inventory, err := f.r.observe(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			issuer := f.item.Issuer.ID
+			inventory.ResumeIssuers = map[string]bool{issuer: true}
+			f.r.resumePublished = f.latest.Number
+			f.r.verifyInstalled = tc.verifyOnly
+			otherIssuer := "22222222-2222-4222-8222-222222222222"
+			records := map[string]createRootCRLRecord{issuer: f.latest, otherIssuer: f.latest}
+			original := f.r.commandOverride
+			batches, cacheReads := 0, 0
+			f.r.commandOverride = func(ctx context.Context, input []byte, args ...string) ([]byte, error) {
+				joined := strings.Join(args, " ")
+				if tc.verifyOnly && (strings.Contains(joined, "patch ") || strings.Contains(joined, " apply-crl")) {
+					t.Fatalf("verify-only attempted a state change: %s", joined)
+				}
+				if strings.Contains(joined, "pki_crl_acknowledgments") {
+					batches++
+					pair := "('" + issuer + "','" + f.latest.Digest + "')"
+					if !strings.Contains(joined, "(issuer_id, digest) IN ("+pair+")") || strings.Contains(joined, otherIssuer) {
+						t.Fatalf("expected one scoped acknowledgment query, got %s", joined)
+					}
+					if tc.stale {
+						f.installed.Digest = strings.Repeat("0", 64)
+					}
+					if tc.ack {
+						return json.Marshal(map[string][]string{issuer: {"actual-native-consumer"}})
+					}
+					return []byte("{}"), nil
+				}
+				if strings.HasSuffix(joined, "cat /state/root-crl.json") {
+					cacheReads++
+				}
+				return original(ctx, input, args...)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err = f.r.converge(ctx, inventory, records)
+			if tc.wantCode == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "["+tc.wantCode+"]") ||
+				!strings.Contains(err.Error(), issuer) || !strings.Contains(err.Error(), "actual-native-consumer") {
+				t.Fatalf("wrong published resume result: %v", err)
+			}
+			if batches != 1 || cacheReads != tc.wantReads {
+				t.Fatalf("acknowledgment batches=%d, cache reads=%d, expected one batch and %d cache reads", batches, cacheReads, tc.wantReads)
+			}
+		})
+	}
+}
+
 func TestCRLMaintenancePublicProjectionGuardsAndIdempotence(t *testing.T) {
 	f := maintenanceRuntimeTestFixture(t)
 	inventory, err := f.r.observe(context.Background())
@@ -265,6 +334,94 @@ func TestCRLMaintenanceExpiredRestartNeverTouchesStatefulOwner(t *testing.T) {
 	}
 }
 
+func TestCRLMaintenanceRestartReportsInterruptedReadWithServiceAndIssuer(t *testing.T) {
+	c := crlMaintenanceConsumer{Namespace: "ns", Pod: "api-old", PodUID: "original", Container: "app", ConsumerID: "api", IssuerID: "app-root"}
+	pod := deploymentplan.Object{"metadata": deploymentplan.Object{"uid": c.PodUID, "ownerReferences": []any{
+		deploymentplan.Object{"kind": "ReplicaSet", "name": "api-rs", "uid": "original-rs", "controller": true},
+	}}}
+	for _, tc := range []struct {
+		name, resource, code string
+		stop                 error
+		object               deploymentplan.Object
+		readErr              error
+	}{
+		{"pod deadline", "Pod/ns/api-old", "CRL_CONSUMER_TIMEOUT", context.DeadlineExceeded, nil, errors.New("opaque backend read failure")},
+		{"owner read timeout", "ReplicaSet/ns/api-rs", "CRL_CONSUMER_TIMEOUT", nil, nil, context.DeadlineExceeded},
+		{"pod cancellation", "Pod/ns/api-old", "CHECK_CANCELLED", context.Canceled, nil, errors.New("opaque backend read failure")},
+		{"pod API failure", "Pod/ns/api-old", "CRL_RESTART_READ_FAILED", nil, nil, errors.New("opaque backend read failure")},
+		{"pod absent", "Pod/ns/api-old", "CRL_RESTART_RESOURCE_MISSING", nil, nil, nil},
+		{"pod replaced", "Pod/ns/api-old", "CRL_CONSUMER_CHANGED", nil, deploymentplan.Object{"metadata": deploymentplan.Object{"uid": "replacement"}}, nil},
+		{"owner replaced", "ReplicaSet/ns/api-rs", "CRL_RESTART_OWNER_CHANGED", nil, deploymentplan.Object{"metadata": deploymentplan.Object{"uid": "replacement-rs"}}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			r := maintenanceRuntime{
+				commandOverride: func(context.Context, []byte, ...string) ([]byte, error) {
+					t.Fatal("issued a mutation before identifying the original resource")
+					return nil, nil
+				},
+				readOverride: func(_ context.Context, id string) (deploymentplan.Object, error) {
+					if id != tc.resource {
+						return pod, nil
+					}
+					if tc.stop == context.Canceled {
+						cancel()
+					}
+					return tc.object, tc.readErr
+				},
+			}
+			if tc.stop == context.DeadlineExceeded {
+				deadline, stopDeadline := context.WithDeadline(ctx, time.Now())
+				defer stopDeadline()
+				ctx = deadline
+			}
+			err := r.restartExpiredConsumers(ctx, crlMaintenanceInventory{Consumers: []crlMaintenanceConsumer{c}}, nil)
+			if err == nil || !strings.Contains(err.Error(), "service api") || !strings.Contains(err.Error(), "issuer app-root") ||
+				!strings.Contains(err.Error(), "["+tc.code+"]") || strings.Contains(err.Error(), "opaque backend read failure") {
+				t.Fatalf("wrong restart diagnosis: %v", err)
+			}
+			if tc.code != "CRL_CONSUMER_CHANGED" && strings.Contains(err.Error(), "original Pod changed") {
+				t.Fatalf("reported an unobserved Pod change: %v", err)
+			}
+		})
+	}
+}
+
+func TestCRLMaintenanceReadbackAndAckReportInterruptedConsumer(t *testing.T) {
+	for _, step := range []string{"installed state readback", "acknowledgment query"} {
+		t.Run(step, func(t *testing.T) {
+			f := maintenanceRuntimeTestFixture(t)
+			inventory, err := f.r.observe(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			original := f.r.commandOverride
+			cacheReads := 0
+			f.r.commandOverride = func(ctx context.Context, input []byte, args ...string) ([]byte, error) {
+				joined := strings.Join(args, " ")
+				if strings.HasSuffix(joined, "cat /state/root-crl.json") {
+					cacheReads++
+				}
+				if step == "installed state readback" && cacheReads == 2 ||
+					step == "acknowledgment query" && strings.Contains(joined, "pki_crl_acknowledgments") {
+					cancel()
+					return nil, errors.New("opaque backend read failure")
+				}
+				return original(ctx, input, args...)
+			}
+			err = f.r.converge(ctx, inventory, map[string]createRootCRLRecord{f.item.Issuer.ID: f.latest})
+			if err == nil || !strings.Contains(err.Error(), step+" interrupted") ||
+				!strings.Contains(err.Error(), "actual-native-consumer") || !strings.Contains(err.Error(), f.item.Issuer.ID) ||
+				!strings.Contains(err.Error(), "[CHECK_CANCELLED]") || strings.Contains(err.Error(), "opaque backend read failure") {
+				t.Fatalf("wrong verification diagnosis: %v", err)
+			}
+		})
+	}
+}
+
 func TestCRLMaintenanceStaticClientCertificateUsesNativeReceipt(t *testing.T) {
 	f := maintenanceRuntimeTestFixture(t)
 	var state struct {
@@ -352,6 +509,21 @@ func TestCRLMaintenancePendingDeploymentRestartPreservesConfigurationAndRetries(
 	}
 }
 
+func TestCRLMaintenancePublicBundleMatchesNativeIssuerOrderAndDelimiters(t *testing.T) {
+	projection := maintenancePublicCRL{Producer: "pkimanagement", Issuers: []string{"root", "intermediate"}}
+	records := map[string]createRootCRLRecord{
+		"root":         {PEM: "root PEM\n"},
+		"intermediate": {PEM: "intermediate PEM"},
+	}
+	bundle, err := maintenancePublicBundle(projection, records)
+	if err != nil || bundle != "intermediate PEM\nroot PEM\n" {
+		t.Fatalf("native bundle differs: %q, %v", bundle, err)
+	}
+	if projection.Issuers[0] != "root" {
+		t.Fatal("mutated the observed manifest order")
+	}
+}
+
 func TestCRLMaintenanceNativePublicExportUsesOriginalWriterAndPVC(t *testing.T) {
 	f := maintenanceRuntimeTestFixture(t)
 	podSpec := deploymentplan.Map(f.pod["spec"])
@@ -378,7 +550,11 @@ func TestCRLMaintenanceNativePublicExportUsesOriginalWriterAndPVC(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := map[string]createRootCRLRecord{f.item.Issuer.ID: f.latest}
+	// OpenBao can return a valid PEM CRL without a trailing newline. The
+	// native writer adds it when publishing the same signed record.
+	registryRecord := f.latest
+	registryRecord.PEM = strings.TrimSuffix(registryRecord.PEM, "\n")
+	records := map[string]createRootCRLRecord{f.item.Issuer.ID: registryRecord}
 	if err := f.r.publishPublicCRLs(context.Background(), []maintenancePublicCRL{projection}, records); err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
@@ -12,7 +13,7 @@ import (
 )
 
 func TestCustodyInspectionJobExecutionFencesOriginalJobPodAndCleanup(t *testing.T) {
-	for _, mode := range []string{"success", "lost-create-response", "lost-delete-response", "foreign-pod", "bad-public-output", "replaced-job-after-log", "failed-job"} {
+	for _, mode := range []string{"success", "lost-create-response", "lost-delete-response", "foreign-pod", "bad-public-output", "replaced-job-after-log", "job-read-forbidden", "missing-job", "failed-job"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg, store, _, _ := createStateFixture(t, "dev")
 			fixture := t.TempDir()
@@ -38,6 +39,17 @@ func TestCustodyInspectionJobExecutionFencesOriginalJobPodAndCleanup(t *testing.
 			if err != nil && strings.Contains(err.Error(), "private-error-marker") {
 				t.Fatal("private helper output leaked")
 			}
+			if code := map[string]string{
+				"replaced-job-after-log": "PKI_CUSTODY_JOB_UID_CHANGED",
+				"job-read-forbidden":     "KUBE_FORBIDDEN",
+				"missing-job":            "PKI_CUSTODY_JOB_MISSING",
+				"failed-job":             "BackoffLimitExceeded",
+			}[mode]; code != "" {
+				var blocker *deploymentplan.Blocker
+				if !errors.As(err, &blocker) || !strings.HasPrefix(blocker.Resource, "Job/"+ref.Namespace+"/pki-custody-inspect-") || !strings.Contains(blocker.Cause, "["+code+"]") {
+					t.Fatalf("expected original Job and code %s, got %v", code, err)
+				}
+			}
 			raw, readErr := os.ReadFile(filepath.Join(fixture, "delete.json"))
 			var deletion struct {
 				Preconditions map[string]string `json:"preconditions"`
@@ -60,7 +72,7 @@ func TestCustodyInspectionJobExecutionFencesOriginalJobPodAndCleanup(t *testing.
 func installCustodyInspectionProcessFixture(t *testing.T, fixture, mode string) {
 	t.Helper()
 	script := `#!/usr/bin/env python3
-import sys,json,os,copy,uuid
+import sys,json,os,copy,time,uuid
 from pathlib import Path
 root=Path(os.environ['RTK_INSPECTION_FIXTURE']); mode=os.environ['RTK_INSPECTION_MODE']; args=sys.argv[1:]
 selected=''
@@ -81,6 +93,8 @@ def load(name): return json.loads(file(name).read_text())
 if 'create' in args:
  count=root/'creates';count.write_text(str((int(count.read_text()) if count.exists() else 0)+1))
  job=json.load(sys.stdin);selected=job['metadata']['name'];job['metadata']['uid']=str(uuid.uuid4()) if mode=='public-pooled' else '11111111-1111-4111-8111-111111111111';job['metadata']['resourceVersion']='1';job['status']={'conditions':[{'type':'Complete','status':'True'}]};save('job.json',job)
+ if mode=='failed-job':
+  job['status']={'conditions':[{'type':'FailureTarget','status':'True','reason':'BackoffLimitExceeded','message':'private-error-marker'}]};save('job.json',job)
  with (root/'created-recipes.jsonl').open('a') as history:history.write(json.dumps(job)+'\n')
  pod={'apiVersion':'v1','kind':'Pod','metadata':{'name':'original-inspection-pod-'+selected if mode=='public-pooled' else 'original-inspection-pod','namespace':job['metadata']['namespace'],'uid':str(uuid.uuid4()) if mode=='public-pooled' else '22222222-2222-4222-8222-222222222222','ownerReferences':[{'kind':'Job','name':job['metadata']['name'],'uid':job['metadata']['uid'],'controller':True}],'labels':job['spec']['template']['metadata']['labels']},'spec':copy.deepcopy(job['spec']['template']['spec']),'status':{'phase':'Succeeded'}}
  if mode=='foreign-pod':pod['metadata']['ownerReferences'][0]['uid']='foreign-job'
@@ -91,7 +105,8 @@ if 'create' in args:
 elif 'get' in args:
  kind=args[args.index('get')+1]
  if kind.lower()=='job':
-  if file('job.json').exists():print(json.dumps(load('job.json')))
+  if mode=='job-read-forbidden':print('Error from server (Forbidden): private-error-marker',file=sys.stderr);sys.exit(1)
+  if mode!='missing-job' and file('job.json').exists():print(json.dumps(load('job.json')))
  elif kind.lower()=='secret':print(json.dumps(load('mirror.json')))
  elif kind=='pods':
   if 'app.kubernetes.io/name=postgresql' in args and (root/'sql-latest.json').exists():print(json.dumps({'items':[{'metadata':{'name':'postgresql-0'}}]}))
@@ -101,13 +116,19 @@ elif 'get' in args:
  else:sys.exit(90)
 elif 'wait' in args:
  if '--for=delete' in args:sys.exit(0)
- sys.exit(1 if mode=='failed-job' else 0)
+ if mode=='failed-job':time.sleep(10)
+ sys.exit(0)
 elif 'exec' in args:
  if 'cat' in args and (root/'forbid-app-cat').exists():sys.exit(92)
  if 'psql' in args and (root/'sql-latest.json').exists():
   print(json.dumps(load('sql-latest.json')));sys.exit(0)
  save('exec.json',args)
  save('input.json',sys.stdin.read() if '-i' in args else '')
+ if (root/'fail-public-exec').exists():
+  failure=(root/'fail-public-exec').read_text()
+  if failure=='forbidden':print('Error from server (Forbidden): private-error-marker',file=sys.stderr);sys.exit(1)
+  if failure=='oversized':print('x' * (2 << 20))
+  sys.exit(0)
  if mode=='public-exec-failed':sys.exit(1)
  if mode=='public-replaced-after-exec':
   job=load('job.json');job['metadata']['uid']='33333333-3333-4333-8333-333333333333';save('job.json',job)
@@ -137,6 +158,10 @@ else:sys.exit(91)
 }
 
 func TestProductCustodyObservationAcceptsCurrentNativeProofWithoutReadingOldMirrorKeyOrPVC(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { observeRenewedProductIdentity(t, false) })
+	t.Run("native", func(t *testing.T) { observeRenewedProductIdentity(t, true) })
+}
+func observeRenewedProductIdentity(t *testing.T, native bool) {
 	_, bootstrap, _, service := createServiceRecipeFixture(t, "dev")
 	cfg, store, operator, artifact := createStateFixture(t, "dev")
 	e, err := startEnvironmentCreateExecution(context.Background(), cfg, artifact, operator, time.Now().UTC())
@@ -161,7 +186,7 @@ func TestProductCustodyObservationAcceptsCurrentNativeProofWithoutReadingOldMirr
 	if err != nil {
 		t.Fatal(err)
 	}
-	l := &createNormalTailProductLifecycle{ParentSHA256: e.Journal.PlanSHA256, Root: service.Root, Bootstrap: bootstrap, Outputs: outputs}
+	l := &createNormalTailProductLifecycle{NativeRegistration: native, ParentSHA256: e.Journal.PlanSHA256, Root: service.Root, Bootstrap: bootstrap, Outputs: outputs}
 	source := deploymentplan.Object{"securityContext": environmentCreateServicePodSecurity(), "serviceAccountName": ref.ServiceAccount, "containers": []any{deploymentplan.Object{"name": "enroll", "image": bootstrap.Image, "securityContext": environmentCreateServiceContainerSecurity(), "env": environmentCreateEnv(map[string]string{"PKI_CLIENT_IDENTITY_STATE": ref.StatePath, "PKI_STATE_RECORD_PREFIX": "dev/" + ref.Generation + "/" + ref.Owner, "PKI_STATE_BACKEND": "openbao", "PKI_STATE_KV_MOUNT": ref.Mount})}}}
 	owner := deploymentplan.Object{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": deploymentplan.Object{"name": "original-shadow-enrollment", "namespace": ref.Namespace}, "spec": deploymentplan.Object{"template": deploymentplan.Object{"metadata": deploymentplan.Object{}, "spec": source}}}
 	child, err := deploymentplan.Compile(deploymentplan.Inputs{Environment: cfg.Environment, Stack: bootstrap.Stack, Operation: "scoped", ConfigurationSHA256: deploymentplan.Digest(cfg), ReleaseSHA256: deploymentplan.Digest(bootstrap.Image), BindingsSHA256: deploymentplan.Digest(ref)}, []deploymentplan.Definition{{Object: owner, Phase: "bootstrap"}}, nil)
@@ -205,11 +230,29 @@ func TestProductCustodyObservationAcceptsCurrentNativeProofWithoutReadingOldMirr
 	mirrorUID := "44444444-4444-4444-8444-444444444444"
 	mirror := deploymentplan.Object{"apiVersion": "v1", "kind": "Secret", "metadata": deploymentplan.Object{"name": strings.Split(outputs[0].ID, "/")[2], "namespace": ref.Namespace, "uid": mirrorUID}, "immutable": true, "data": deploymentplan.Object{"stale-bootstrap-mirror": "unused-private-delivery"}}
 	raw, _ := json.Marshal(mirror)
-	if err := os.WriteFile(filepath.Join(fixture, "mirror.json"), raw, 0600); err != nil {
-		t.Fatal(err)
+	if !native {
+		if err := os.WriteFile(filepath.Join(fixture, "mirror.json"), raw, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	installed := &environmentProductIdentitySession{Ceremony: service, Outputs: []environmentProductIdentityReceipt{{ResourceID: outputs[0].ID, Subject: outputs[0].Subject, SecretUID: mirrorUID, CertificateSHA256: strings.Repeat("f", 64), Custody: ref}}}
 	runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: ref.Generation, Custody: binding, Backend: environmentKubernetesBackend{Store: store, KubeconfigContent: []byte("isolated-custody-observer")}}
+	if native {
+		receipt := &installed.Outputs[0]
+		receipt.SecretUID = ""
+		receipt.EnrollmentUID = journal.Owners[deploymentplan.ID(owner)]
+		if err := verifyProductIdentityOutputs(context.Background(), cfg, runtime, l, installed); err == nil {
+			t.Fatal("missing original proof was accepted")
+		}
+		proof := environmentProductIdentityProof{Subject: receipt.Subject, OwnerUID: receipt.EnrollmentUID, StateSHA256: strings.Repeat("d", 64), Row: managedSessionClient{Subject: receipt.Subject, Fingerprint: receipt.CertificateSHA256}}
+		encoded, err := json.Marshal(proof)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.write(productIdentityProofPath(l, "shadow"), encoded, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := verifyProductIdentityOutputs(context.Background(), cfg, runtime, l, installed); err != nil {
 		t.Fatal("current KV identity was blocked by old delivery mirror, fingerprint or claim", err)
 	}

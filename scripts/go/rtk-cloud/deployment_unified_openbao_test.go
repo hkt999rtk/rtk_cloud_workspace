@@ -229,3 +229,29 @@ func TestSharedOpenBaoPreservesRotatingLocalReviewerOnlyInPrimaryContainer(t *te
 		})
 	}
 }
+
+func TestDevAuditWorkerOnlyForManagedDev(t *testing.T) {
+	for _, name := range []string{"dev", "staging"} {
+		for _, managed := range []bool{false, true} {
+			env, release, live := existingFileOpenBaoFixture(name, managed)
+			bindings, err := observeEnvironmentBindings(name, release, live)
+			if err != nil {
+				t.Fatal(err)
+			}
+			obj, err := renderEnvironmentOpenBao(env, bindings.Pods[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			primary := deploymentplan.Map(certIssuerObjectList(environmentPKIPod(obj)["containers"])[0])
+			command := certIssuerObjectList(primary["command"])[2].(string)
+			expanded := strings.ReplaceAll(command, "$$", "$")
+			has := strings.Contains(expanded, "dev-openbao-audit watch")
+			if has != (name == "dev" && managed) {
+				t.Fatalf("wrong worker for %s managed=%v", name, managed)
+			}
+			if has && (!strings.Contains(expanded, shellQuote(devOpenBaoAudit)) || !strings.Contains(command, `"$$$$" > /run/openbao-pki/private/openbao.pid`) || !strings.HasSuffix(command, "exec bao server -config=/openbao/config/extraconfig-from-values.hcl")) {
+				t.Fatal("rotation lost PID, escaped shell script or server exec")
+			}
+		}
+	}
+}

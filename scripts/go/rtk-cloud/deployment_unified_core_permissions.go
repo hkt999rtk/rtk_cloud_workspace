@@ -228,25 +228,31 @@ func validateCoreIdentityInitializer(object deploymentplan.Object, image string)
 	return nil
 }
 
-func coreCRLParentPrepared(object, c deploymentplan.Object, state string) bool {
+func validateCoreServiceCRLState(object, c deploymentplan.Object, state string) error {
+	identity := mqttFoundationEnv(c, "VIDEO_CLOUD_CONTROLLER_IDENTITY_STATE")
 	if mqttFoundationEnv(c, "PKI_STATE_BACKEND") == "openbao" {
-		_, cacheOK := environmentCustodyMemoryRelativeFile(object, c, "service-identity", state)
-		_, identityOK := environmentCustodyMemoryRelativeFile(object, c, "service-identity", mqttFoundationEnv(c, "VIDEO_CLOUD_CONTROLLER_IDENTITY_STATE"))
-		return cacheOK && identityOK
+		// OpenBao projects the Service CRL cache separately from the private client identity.
+		if _, ok := environmentCustodyMemoryRelativeFile(object, c, "service-state", state); !ok {
+			return coreMQTTTransportBlocker(deploymentplan.ID(object), "Service client CRL state requires the original writable service-state memory mount")
+		}
+		if !coreMQTTIdentityFile(object, c, identity) {
+			return coreIdentityPermissionBlocker(object, "original scoped OpenBao identity projection is unavailable")
+		}
+		return nil
 	}
 	relative, valid := managedMQTTPVCRelativeFile(object, c, "service-identity", state)
 	if !valid {
-		return false
+		return coreMQTTTransportBlocker(deploymentplan.ID(object), "Service client CRL state is outside the original writable identity PVC")
 	}
-	identityRelative, valid := managedMQTTPVCRelativeFile(object, c, "service-identity", mqttFoundationEnv(c, "VIDEO_CLOUD_CONTROLLER_IDENTITY_STATE"))
-	if !valid {
-		return false
-	}
+	identityRelative, valid := managedMQTTPVCRelativeFile(object, c, "service-identity", identity)
 	parent := "."
 	if nativeCoreCRLDirectory(object, c, identityRelative) {
 		parent = "private/crl"
 	}
-	return path.Dir(relative) == parent
+	if !valid || path.Dir(relative) != parent {
+		return coreIdentityPermissionBlocker(object, "Service CRL persistence parent is not covered by the reviewed directory permission initializer")
+	}
+	return nil
 }
 
 func nativeCoreCRLDirectory(object, c deploymentplan.Object, identityRelative string) bool {

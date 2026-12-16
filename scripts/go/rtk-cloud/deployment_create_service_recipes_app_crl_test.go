@@ -247,6 +247,64 @@ func TestApplicationCRLInitializationAgainstFinalRenderedWorkloads(t *testing.T)
 			if err != nil {
 				t.Fatal("project workload fixture:", err)
 			}
+			t.Run("upgrade-api-service-crls", func(t *testing.T) {
+				api := deploymentplan.Clone(createRecipeObject(t, projectedWorkloads, "Deployment/"+p.Stack+"-video-cloud/video-cloud-api"))
+				app := managedNamedField(environmentPKIPod(api)["containers"], "app")
+				file, err := coreMQTTFile(api, app, "account-manager-crls", "crls.json")
+				if err != nil {
+					t.Fatal(err)
+				}
+				cm := createRecipeObject(t, final, "ConfigMap/"+p.Stack+"-video-cloud/"+file.reference)
+				var entries []struct {
+					StatePath string `json:"state_path"`
+				}
+				raw := deploymentplan.String(deploymentplan.Map(cm["data"])[file.key])
+				if err := json.Unmarshal([]byte(raw), &entries); err != nil || len(entries) == 0 {
+					t.Fatal("missing create CRL entries", err)
+				}
+				for _, entry := range entries {
+					if err := validateCoreServiceCRLState(api, app, entry.StatePath); err != nil {
+						t.Errorf("upgrade rejected create CRL %s: %v", entry.StatePath, err)
+					}
+				}
+				identity := mqttFoundationEnv(app, "VIDEO_CLOUD_CONTROLLER_IDENTITY_STATE")
+				if validateCoreServiceCRLState(api, app, identity) == nil {
+					t.Error("accepted a CRL at the private identity path")
+				}
+				setting := managedNamedField(app["env"], "VIDEO_CLOUD_CONTROLLER_IDENTITY_STATE")
+				setting["value"] = entries[0].StatePath
+				if validateCoreServiceCRLState(api, app, entries[0].StatePath) == nil {
+					t.Error("accepted private identity state on the CRL mount")
+				}
+				setting["value"] = identity
+				managedNamedField(app["volumeMounts"], "service-state")["readOnly"] = true
+				if validateCoreServiceCRLState(api, app, entries[0].StatePath) == nil {
+					t.Error("accepted read-only CRL state")
+				}
+			})
+			logObject := createRecipeObject(t, projectedWorkloads, "Deployment/"+p.Stack+"-video-cloud/video-cloud-logingester")
+			logContainer := managedNamedField(environmentPKIPod(logObject)["containers"], "app")
+			for _, tc := range []struct{ domain, config, stateRole, otherRole string }{
+				{"mqtt", "pki-create-mqtt-consumer-trust", "mqtt-bundle-state", "service-state"},
+				{"service", "pki-create-service-consumer-crls", "service-state", "mqtt-bundle-state"},
+			} {
+				t.Run("upgrade-"+tc.domain, func(t *testing.T) {
+					cm := createRecipeObject(t, final, "ConfigMap/"+p.Stack+"-video-cloud/"+tc.config)
+					raw := deploymentplan.String(deploymentplan.Map(cm["data"])["crls.json"])
+					if err := validateEnvironmentLogCRLManifest(logObject, logContainer, raw, environment, tc.domain); err != nil {
+						t.Fatal("upgrade rejected the create manifest", err)
+					}
+					mounts := logContainer["volumeMounts"]
+					base := deploymentplan.String(managedNamedField(mounts, tc.stateRole)["mountPath"])
+					for _, wrongRole := range []string{tc.otherRole, "mqtt-pki-state"} {
+						wrongBase := deploymentplan.String(managedNamedField(mounts, wrongRole)["mountPath"])
+						wrong := strings.ReplaceAll(raw, base+"/", wrongBase+"/")
+						if wrong == raw || validateEnvironmentLogCRLManifest(logObject, logContainer, wrong, environment, tc.domain) == nil {
+							t.Fatalf("upgrade did not reject CRL paths on %s", wrongRole)
+						}
+					}
+				})
+			}
 			recoveryJobs, err := renderEnvironmentCreateApplicationCRLInitialization(t.Context(), cfg, p, runtime, service, projectedWorkloads, allowed)
 			if err != nil {
 				t.Fatal("recover projected workload manifests:", err)

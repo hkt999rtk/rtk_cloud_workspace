@@ -68,7 +68,7 @@ func validateEnvironmentManagedMQTTPlacement(b environmentIdentityBindings, p en
 	if role == "shadow" {
 		secret = shadowWorkerIdentitySecretName
 	}
-	if mqttFoundationMountedSecret(o, c, "/etc/video_cloud/platform-service") != secret || !environmentPreflightDigest.MatchString(mqttFoundationEnv(c, "VIDEO_CLOUD_MQTT_SERVER_PKI_ROOT_SHA256")) {
+	if (!nativeRegistrationProjection(o, c, role) && mqttFoundationMountedSecret(o, c, "/etc/video_cloud/platform-service") != secret) || !environmentPreflightDigest.MatchString(mqttFoundationEnv(c, "VIDEO_CLOUD_MQTT_SERVER_PKI_ROOT_SHA256")) {
 		return fail()
 	}
 	volumes, err := environmentPKINamedFields(environmentPKIPod(o)["volumes"])

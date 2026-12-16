@@ -95,8 +95,13 @@ func TestNativeCoreCRLAliasPreparesOnlyItsExistingPrivateDirectory(t *testing.T)
 	if deploymentplan.Digest(environmentPKIPod(object)["volumes"]) != before {
 		t.Fatal("native cache custody changed during permission preparation")
 	}
-	if !coreCRLParentPrepared(object, app, "/var/lib/pki-service/private/crl/outbound-root.json") || coreCRLParentPrepared(object, app, "/var/lib/pki-service/elsewhere/outbound-root.json") || coreCRLParentPrepared(object, app, "/var/lib/pki-service/outbound-root.json") {
-		t.Fatal("native cache accepted an unprepared directory or moved cached files to volume root")
+	if err := validateCoreServiceCRLState(object, app, "/var/lib/pki-service/private/crl/outbound-root.json"); err != nil {
+		t.Fatal(err)
+	}
+	for _, state := range []string{"/var/lib/pki-service/elsewhere/outbound-root.json", "/var/lib/pki-service/outbound-root.json"} {
+		if validateCoreServiceCRLState(object, app, state) == nil {
+			t.Fatalf("accepted unprepared CRL parent for %s", state)
+		}
 	}
 }
 

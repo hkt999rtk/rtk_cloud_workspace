@@ -11,7 +11,7 @@ import (
 
 // An original bootstrap snapshot is immutable history. Later TLS resources and
 // authenticated short-lived sessions may advance without replacing that file.
-func validateFreshBootstrapBindingsContinuity(environment, parent, scope string, outputs []environmentCreateProductIdentity, original, current environmentIdentityBindings) error {
+func validateFreshBootstrapBindingsContinuity(environment, parent, scope string, l *createNormalTailProductLifecycle, original, current environmentIdentityBindings) error {
 	bad := func() error {
 		return environmentCreateBootstrapBlocker("original fresh bootstrap bindings differ from current permanent identities")
 	}
@@ -29,10 +29,22 @@ func validateFreshBootstrapBindingsContinuity(environment, parent, scope string,
 		return bad()
 	}
 	preserved := func(id string) bool { return original.Owners[id] != "" && original.Owners[id] == current.Owners[id] }
-	if !preserved("StatefulSet/"+original.Stack+"-secrets/openbao") || len(outputs) == 0 {
+	if !preserved("StatefulSet/"+original.Stack+"-secrets/openbao") || l == nil || len(l.Outputs) == 0 {
 		return bad()
 	}
-	for _, output := range outputs {
+	for _, output := range l.Outputs {
+		if l.custodyOnly(output) {
+			found := false
+			for _, owner := range original.Custody.Owners {
+				if owner.ID == environmentCustodyProductWorkload(output.Service) && owner.Namespace == original.Stack+"-video-cloud" && owner.ServiceAccount == owner.ID && len(owner.Clients) == 1 && owner.Clients[0].Subject == output.Subject && owner.Clients[0].StatePath == environmentCreateServiceOwnerIdentityPath(output.Service, "client.json") {
+					found = true
+				}
+			}
+			if !found {
+				return bad()
+			}
+			continue
+		}
 		if !preserved(output.ID) {
 			return bad()
 		}
@@ -77,7 +89,7 @@ func writeOrReuseFreshBootstrapBindings(ctx context.Context, cfg deploymentConfi
 	if createOpenBaoACKCompletionRead(store, relative, &original) != nil {
 		return bad()
 	}
-	if err := validateFreshBootstrapBindingsContinuity(cfg.Environment, e.Journal.PlanSHA256, productIdentityScope(&program.Lifecycle), program.Lifecycle.Outputs, original, current); err != nil {
+	if err := validateFreshBootstrapBindingsContinuity(cfg.Environment, e.Journal.PlanSHA256, productIdentityScope(&program.Lifecycle), &program.Lifecycle, original, current); err != nil {
 		return err
 	}
 	return e.Check(ctx)

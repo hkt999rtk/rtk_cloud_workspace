@@ -51,6 +51,10 @@ func publicationReadFailure(message string, err error) error {
 }
 
 func readEnvironmentPublication(ctx context.Context, repo string, runID int64, revision string, backup bool, run func(context.Context, string, ...string) ([]byte, error)) ([]byte, int, error) {
+	return readEnvironmentPublicationWithPin(ctx, repo, runID, revision, backup, run, nil)
+}
+
+func readEnvironmentPublicationWithPin(ctx context.Context, repo string, runID int64, revision string, backup bool, run environmentReleaseCommand, pin *createVersionPublication) ([]byte, int, error) {
 	if runID <= 0 || !deploymentUpgradeSHA.MatchString(revision) || run == nil {
 		return nil, 0, errors.New("exact publication source and reader required")
 	}
@@ -70,6 +74,18 @@ func readEnvironmentPublication(ctx context.Context, repo string, runID int64, r
 	}
 	if json.Unmarshal(raw, &source) != nil || source.ID != runID || source.HeadSHA != revision || source.HeadBranch == "" || (source.Event != "push" && source.Event != "workflow_dispatch") || source.Status != "completed" || source.Conclusion != "success" || source.Attempt < 1 {
 		return nil, 0, errors.New("deployment.release.publication: exact successful publication attempt cannot be verified")
+	}
+	if pin != nil {
+		wantPath := ".github/workflows/release.yml"
+		if backup {
+			wantPath = ".github/workflows/postgres-backup-image.yml"
+		}
+		if source.Path != wantPath || pin.Branch != "" && source.HeadBranch != pin.Branch {
+			return nil, 0, errors.New("recorded publication workflow or branch differs")
+		}
+		if source.Attempt != pin.Attempt {
+			return nil, 0, errors.New("recorded publication attempt differs")
+		}
 	}
 	runRaw := append([]byte(nil), raw...)
 	// An explicitly selected repair publication is not a latest-main lookup.
@@ -128,6 +144,9 @@ func readEnvironmentPublication(ctx context.Context, repo string, runID int64, r
 	evidence, err := publicationJSON(raw, file)
 	if err != nil {
 		return nil, 0, err
+	}
+	if pin != nil && environmentPreflightBytesSHA256(evidence) != pin.ManifestSHA {
+		return nil, 0, errors.New("recorded publication manifest SHA-256 differs")
 	}
 	captureEnvironmentPublicationProof(ctx, repo, runID, source.Attempt, revision, id, name, backup, runRaw, inventoryRaw, raw, evidence)
 	return evidence, source.Attempt, nil

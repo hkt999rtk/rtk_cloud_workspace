@@ -1439,6 +1439,22 @@ missing publication blocks that enabled component. Installation reuses existing
 state, with no bootstrap command. The PID file, shared process namespace and
 managed readiness marker remain wired for certificate reload.
 
+The managed dev file backend starts one audit worker in the existing provider
+container. The renderer embeds `scripts/go/rtk-cloud/dev-openbao-audit.sh` in
+the launch command and preserves the provider PID across exec. The worker uses
+the existing audit PVC and UID without API credentials or additional RBAC.
+Every five minutes it checks space and rotates `/openbao/audit/audit.jsonl`
+at 256 MiB. It renames the file to `rotation.pending` on that volume and
+signals the PID in `/run/openbao-pki/private/openbao.pid` only after checking
+the executable and file descriptor. It waits for the provider to reopen the
+active file and release the old inode. It verifies the decompressed archive
+against the source and syncs it before removing the pending file. Failure
+leaves the source for the next tick. One lock protects the watcher and a
+second serializes maintenance. Check provider logs for `openbao-audit` errors.
+The [retention rules](deployment-secrets-governance.md#dev-openbao-audit-retention)
+apply only to dev. The offline test runs with
+`sh scripts/go/rtk-cloud/dev-openbao-audit-test.sh` against the pinned image.
+
 The planner preserves the verified immutable StatefulSet selector, headless
 service name and original data/audit claim templates after checking maintained
 sizes and policy. It does not import the live mutable workload spec. For an
@@ -1553,7 +1569,7 @@ deployment consume the same maintained setting.
 The core-API-plus-`otaregistrar` deployment topology is retired. Its enablement
 setting, Deployment/Service templates, rollout branches and network access
 entries are removed. `otaservice` is the sole supported OTA process/registration
-owner. The shared `ota-service-platform-identity` Secret and `ota-service-0`
+owner. The file-backed `ota-service-platform-identity` Secret and `ota-service-0`
 instance remain unchanged; ordinary retirement cannot delete their credentials
 or OTA persistent data.
 
@@ -1623,6 +1639,12 @@ without starting the service or accessing identities, databases or the network.
 ordering as Account Manager's digest and reads the original UID-fenced Account
 Manager database with frozen identity. It checks same-version immutable content,
 certificate-bound workload/instance approval and existing publication metadata.
+For OpenBao upgrades, compatibility runs the approval query after PKI
+has checked the current time and the upgrade cutoff and rechecked ownership.
+The query uses the issuer of the exact admitted `service:ota` certificate.
+The issuer fingerprint is held in memory for that check and plan digest only.
+Missing evidence blocks the query. The immediate execution recheck obtains
+fresh evidence. The compatibility Secret supplies no issuer for this path.
 Preflight changes no registry record, publication or service status and requires
 no OTA readiness. Native registration, lease renewal, heartbeats and Ready evidence
 belong to post-deploy acceptance.
@@ -3257,7 +3279,7 @@ use 0700 directories and 0600 files.
 | `deployment/reports/dev-flow-reorganization-<date>.md` | Operator records verified causes, repair and regression evidence for human review; it is not deployment completion evidence. |
 
 Fresh product sessions and remaining-product sessions share the same enrollment,
-mirror and native registration ACK mechanisms. Finalization follows installation;
+custody verification and native registration ACK mechanisms. Finalization follows installation;
 the final acceptance target omits transition-only ACK settings. Historical
 bootstrap plans, original CA material, existing runtime credentials and completed
 migration receipts are not rewritten to match the new program.
@@ -3410,6 +3432,22 @@ current CRL, and a distinct process reading the accepted history after natural
 expiry. The test retains the ordinary target, five product ACKs, cleanup fault
 recovery, final compiler and original closure. Synthetic native boundaries and
 actual deployment evidence are recorded separately.
+
+### Dev upgrade PKI Doctor
+
+The [dev PKI Doctor](deployment-operations.md#dev-upgrade-pki-doctor) checks
+the existing generation before upgrade compilation. It shares the maintenance
+runtime and the formal admission record builder. A scoped in-Pod reader checks
+one batch per owner. Images missing the reader or database configuration use
+the existing temporary admission Job with the original workload scope.
+Diagnostic responses cannot substitute for formal gate results. The dev
+NetworkPolicy selects only enabled registration workloads in the same namespace
+for the worker renewal rule on CertIssuer TCP 18445.
+
+The dev CRL runner writes `pki-doctor-day` and replaces `pki-doctor.log` in
+`~/.config/rtk_cloud/dev/deployment/crl/schedule/`. The runner reads the UTC
+day to avoid duplicate diagnostics. Operators read the report and exit code.
+A failed diagnostic cannot replay CRL maintenance or change its exit status.
 
 ### Environment CRL maintenance scheduler
 
@@ -3808,9 +3846,22 @@ mount, state-path key and credential Root. The original enrollment child plan
 and journal in the canonical environment's `deployment/rollback/<sha>/` supply
 the execution profile even after that enrollment Deployment retires. Inspection
 does not need its container, Controller HTTP, or the finalized bootstrap session.
-It accepts genuine current renewal rather than comparing the current leaf with
-an old bootstrap delivery mirror; mirror ownership remains checked while the
-declared consumer still mounts that resource.
+For MQTT Foundation, Shadow Worker, OTA, Video Storage and WebRTC, new OpenBao
+programs bind the accepted enrollment Deployment UID and public issuance in
+`deployment/create/<parent>/bootstrap/product-identities/<scope>/service/identity-<role>.json`
+and record the logical custody reference and enrollment UID in the same scope's
+`installed.json`. The old Secret resource name remains a stable roster key.
+No private key leaves the workload to populate that Secret. Resume checks the
+original enrollment against its journal. Current inspection accepts an admitted
+renewal under the same authority. Historical programs still prove the delivery
+stages recorded in their original scope.
+
+Upgrade compares the original and proposed native workload settings, then
+admits only the removal of the matching read-only registration volume and
+its three file settings. The original OpenBao role, record, trust and owner
+remain mandatory. Health and upgrade verify the current key, public issuance
+and Account Manager listener. Existing Secrets stay available for rollback.
+File-backed clients and LogIngester keep their own delivery contracts.
 
 The inspection command reads committed KV state and native SQL issuance,
 current signed CRLs and Root distrust policy, and emits only public metadata.

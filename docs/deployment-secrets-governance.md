@@ -94,6 +94,7 @@ not invent another workspace, worktree, external-disk or OS-specific location.
 | Completed-session current-owner acceptance | `deployment/create/<parent>/session-retain/<binding>/candidate.json` stores the original native baselines and exact all-retain recipe. The continuation qualifier produces it; deployment, historical alias and superseded-source readers consume it. Bindings include full original qualification, failed plan/journal and selected completed-session hashes. Ordinary `stage-inputs/` and `deployment/rollback/` hold the real accepted successor; explicit parent supersession receipts retain the original failed child bytes. No identity is created; missing executed material is not regenerated. Directories 0700, files 0600. |
 | Interrupted workload forward correction | Original execution `normal-tail-workload-forward.json` and the ordinary forward child records preserve and bind the original target, failed journal and exact corrected private workload target. The normal executor produces the forward child journal and composite logical-workload receipt; ownership, volume, recovery and final-verification readers authenticate both histories. Original plans/journals, keys, Secrets and PVC identities remain unchanged. Directories 0700, files 0600. |
 | Approved remaining-duration caller selection | `deployment/repairs/<repair>/caller-window.json` is private operational data, exclusively written by the approved launcher and read on every retry. It binds the proposal, original admission, selected start and fixed total/deadline; it is explicitly not a program admission. Preserve incomplete or expired records for diagnosis rather than selecting a new clock. Directories0700, files0600. |
+| OpenBao registration enrollment for MQTT Foundation, Shadow Worker, OTA, Video Storage and WebRTC | The enrollment producer writes public issuance, owner UID and state hash to `deployment/create/<parent>/bootstrap/product-identities/<scope>/service/identity-<role>.json` and the enrollment UID, fingerprint and logical OpenBao reference to `deployment/create/<parent>/bootstrap/product-identities/<scope>/installed.json`. Resume and completion authenticate both against the original enrollment journal. The private key stays under workload custody. Consumers mount memory and public Service trust. Historical Secret-backed receipts retain their original UID checks. Upgrade preserves existing Secrets for rollback. |
 | Normal-tail product session expiry recovery | `deployment/create/<parent>/bootstrap/product-identities/<scope>/service/session-renewal/{source,observed,completed,cleanup-source,cleanup-completed}.json` binds the expired original session, original key/CSR hashes and same permanent product owners to a genuinely produced distinct temporary session. Producer, effective-session resolver, cleanup and final-verification readers verify the exact source, accepted children, genuine native tombstone and the exact original Secret/ConfigMap UID-and-resource-version deletion intents and observed-absence receipts. A missing object without an earlier matching pending intent is not cleanup evidence. On the original PVC, renewal uses a distinct public-certificate path; finalization preserves the old public certificate before native cleanup removes its exact temporary key/CSR. Original private keys/CSR remain on their existing PVC until genuine finalization; permanent identity bytes and earlier session records are preserved. Directories0700, files0600. |
 | Product session workload successor | Original execution `normal-tail-product-session-forward.json` and ordinary child journals bind the unchanged started zero-write forward to an exact ACK-session/cleanup correction. Shared ownership/allocation/recovery and independent final readers require genuine accepted successor evidence and explicit failed-source supersession; no historical child is relabeled accepted. Directories0700, files0600. |
 | Rejected unstarted workload input | Original execution `rejected/<raw-sha256>.json` preserves the exact private derived descriptor before its source-derived correction. The fenced correction producer writes it; recovery and audit readers verify it. A parent intent, child input/rollback directory or matching lease prevents this correction. Original native plans/journals, admission and deadline remain unchanged. Directories 0700, files 0600. |
@@ -958,7 +959,7 @@ never creates another identity or stores keys in configuration.
 ### VideoStorage lifecycle references
 
 The enabled independent VideoStorage candidate retains its original credential
-Secret references, registration identity/file mappings, clip key, media bucket
+Secret references, registration custody or file-backed identity, clip key, media bucket
 and prefix, and durable state. Candidate qualification checks the role's complete
 direct-upload/S3/PostgreSQL/registration inputs without changing Core's separately
 maintained direct-upload flag or copying/regenerating credential material.
@@ -1773,6 +1774,20 @@ is not successful qualification or native deployment completion. Directories
 remain `0700`, files `0600`, and synthetic test credentials remain in isolated
 fixture stores.
 
+### Dev PKI Doctor
+
+The standalone and scheduled checks use the selected generation's existing
+custody binding. Inspection uses the owner's original scope and read-only
+Registry access. Private keys stay inside the scoped reader. The diagnostic
+reports service, subject, step, safe code and public issuer digest when known.
+Renewal logs omit raw transport errors, requests and credential material.
+
+The dev CRL runner produces the UTC marker `pki-doctor-day` for its next run
+and the latest operator report `pki-doctor.log` under
+`~/.config/rtk_cloud/dev/deployment/crl/schedule/` (directory `0700`, files
+`0600`). Neither file grants deployment authority. Standalone diagnosis does
+not create, invalidate or replace a GO proof.
+
 ### Environment CRL maintenance and host scheduling
 
 Existing-environment CRL renewal consumes the original selected environment's
@@ -1836,6 +1851,15 @@ records, authenticated by dedicated Kubernetes roles; runtime consumers use
 private temporary projections (0700 directories, 0600 files). Signing/admission
 remains with the original PKI engines/registry. Private projections, credentials
 and tokens must not appear in progress, receipts, Git or cloud_env/.
+
+Repeated online CRL and Root synchronization can reuse a verified KV result
+for up to one minute per custody instance and projection. The scope, kind,
+local file digest and complete controller evidence must match. Hits do not
+extend the deadline. The consumer still checks the current issuer, signature
+and freshness for CRLs and installs the evidence before ACK. A KV-only change
+may take this interval plus the next poll to be observed. Changed evidence,
+restoration, inspection, provisioning and terminal checks consult KV directly.
+This optimization does not apply to credentials, identity leases or login.
 
 Public trust-cache producers/consumers use the same selected workload KV
 scope at `<environment>/<generation>/<workload>/public/<sha256(original-state-path)>`
@@ -2000,3 +2024,21 @@ All local operation directories are 0700, files 0600. The common environment
 path helpers own these locations. Matching OpenBao/registry backup and restore
 remain part of validating the newly created generation, without adding an old
 runtime backup gate for explicitly discarded cloud data.
+
+## Dev OpenBao audit retention
+
+The dev file audit device keeps `log_raw=false`. Access to the audit PVC is
+restricted to the existing provider. The [dev audit worker](cloud-deployment-architecture.md#existing-openbao-configuration-baseline)
+writes private gzip files under `/openbao/audit/rotated/<mtime>-<inode>.gz`.
+It removes oldest completed rotations above 24 files or at 70% volume use,
+retaining at least the newest archive. It never prunes the active file,
+pending source, other workloads or off-volume history. If unrelated data
+keeps the volume full, investigate separately. Do not disable auditing.
+
+For incident recovery, the operator can retain an independent copy under
+`~/.config/rtk_cloud/dev/deployment/archives/openbao-audit-<incident>/`.
+Use the resolved environment store, directory mode 0700 and file mode 0600.
+The operator writes ordered gzip parts and `verified.json` with the Pod UID,
+inode, size, part count and SHA-256 of the original stream. Recovery readers
+verify the concatenated decompressed parts against that digest. This copy
+requires separate retention review and is outside scheduled PVC pruning.

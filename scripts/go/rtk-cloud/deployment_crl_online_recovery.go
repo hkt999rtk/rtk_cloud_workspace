@@ -10,7 +10,7 @@ import (
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
-func maintenanceOnlineArguments(environment string, issuer environmentCreateRegisteredIssuer, prior createRootCRLRecord, now time.Time) ([]string, bool, error) {
+func maintenanceOnlineArguments(environment string, issuer environmentCreateRegisteredIssuer, prior createRootCRLRecord, now, renewBefore time.Time) ([]string, bool, error) {
 	if issuer.Document["signer_provider"] != "openbao" {
 		return nil, false, nil
 	}
@@ -20,9 +20,7 @@ func maintenanceOnlineArguments(environment string, issuer environmentCreateRegi
 	if _, err := validateMaintenanceCRL(environment, issuer, prior, false, now); err != nil {
 		return nil, false, err
 	}
-	// Match the native worker's one-hour refresh lead; healthy workers continue
-	// normal renewal without an extra provider call on every scheduled run.
-	if prior.NextUpdate.After(now.Add(time.Hour)) {
+	if prior.NextUpdate.After(renewBefore) {
 		return nil, false, nil
 	}
 	pin := deploymentplan.String(issuer.Document["certificate_fingerprint_sha256"])
@@ -55,7 +53,12 @@ func (r *maintenanceRuntime) recoverOnline(ctx context.Context, inventory crlMai
 			return err
 		}
 		records[issuer.ID] = current.Prior
-		args, due, err := maintenanceOnlineArguments(r.cfg.Environment, issuer, current.Prior, time.Now().UTC())
+		now := time.Now().UTC()
+		renewBefore := r.renewBefore
+		if renewBefore.IsZero() {
+			renewBefore = now.Add(time.Hour)
+		}
+		args, due, err := maintenanceOnlineArguments(r.cfg.Environment, issuer, current.Prior, now, renewBefore)
 		if err != nil {
 			return err
 		}

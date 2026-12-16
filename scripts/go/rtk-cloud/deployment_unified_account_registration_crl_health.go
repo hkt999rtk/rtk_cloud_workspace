@@ -279,6 +279,22 @@ func verifyAccountRegistrationPublicCRLRuntime(store secretStore, now time.Time,
 			}
 		}
 	}
+	if rt := store.checkRuntime; rt.managedRegistrationScope() {
+		if rt.admitRegistration != nil {
+			if err := rt.admitRegistration(); err != nil {
+				return err
+			}
+		}
+		if rt.registrations == nil {
+			return errors.New("missing managed registration admission")
+		}
+		if len(rt.registrations.clients) > 0 {
+			if (selected != "" || declared) && (selected != accountRegistrationCRLRefreshProfile || !declared) {
+				return errors.New("Account Manager public CRL export and selected profile differ")
+			}
+			return rt.verifyManagedRegistrationAt(rt.ctx, store, now, declared)
+		}
+	}
 	if selected == "" && !declared {
 		return nil
 	}

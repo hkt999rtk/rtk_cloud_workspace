@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 	"strings"
 )
@@ -16,9 +17,25 @@ func (r *maintenanceRuntime) restartExpiredConsumers(ctx context.Context, invent
 	digest := deploymentplan.Digest(records)
 	owners := map[string]deploymentplan.Object{}
 	for _, c := range inventory.Consumers {
-		pod, err := r.read(ctx, "Pod/"+c.Namespace+"/"+c.Pod)
-		if err != nil || pod == nil || deploymentplan.String(deploymentplan.Map(pod["metadata"])["uid"]) != c.PodUID {
-			return errors.New("CRL restart original Pod changed")
+		read := func(id string) (deploymentplan.Object, error) {
+			object, err := r.read(ctx, id)
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			if err != nil {
+				return nil, maintenanceCRLConsumerFailure(c, "restart could not read "+id, "CRL_RESTART_READ_FAILED", err)
+			}
+			if object == nil {
+				return nil, maintenanceCRLConsumerFailure(c, "restart resource is missing "+id, "CRL_RESTART_RESOURCE_MISSING", nil)
+			}
+			return object, nil
+		}
+		pod, err := read("Pod/" + c.Namespace + "/" + c.Pod)
+		if err != nil {
+			return err
+		}
+		if deploymentplan.String(deploymentplan.Map(pod["metadata"])["uid"]) != c.PodUID {
+			return maintenanceCRLConsumerFailure(c, "restart original Pod changed", "CRL_CONSUMER_CHANGED", nil)
 		}
 		object := pod
 		for depth := 0; depth < 2; depth++ {
@@ -42,9 +59,12 @@ func (r *maintenanceRuntime) restartExpiredConsumers(ctx context.Context, invent
 				return errors.New("CRL recovery requires an existing managed workload owner")
 			}
 			id := kind + "/" + c.Namespace + "/" + name
-			parent, err := r.read(ctx, id)
-			if err != nil || parent == nil || deploymentplan.Map(parent["metadata"])["uid"] != owner["uid"] {
-				return errors.New("CRL workload owner changed")
+			parent, err := read(id)
+			if err != nil {
+				return err
+			}
+			if deploymentplan.Map(parent["metadata"])["uid"] != owner["uid"] {
+				return maintenanceCRLConsumerFailure(c, "restart original owner changed "+id, "CRL_RESTART_OWNER_CHANGED", nil)
 			}
 			if kind != "ReplicaSet" {
 				owners[id] = parent
@@ -70,14 +90,14 @@ func (r *maintenanceRuntime) restartExpiredConsumers(ctx context.Context, invent
 			patch, _ := json.Marshal([]map[string]any{{"op": "test", "path": "/metadata/uid", "value": meta["uid"]}, {"op": "test", "path": "/metadata/resourceVersion", "value": meta["resourceVersion"]}, {"op": "add", "path": "/spec/template/metadata/annotations", "value": next}})
 			parts := strings.Split(id, "/")
 			if _, err := r.command(ctx, nil, "--namespace", parts[1], "patch", strings.ToLower(parts[0]), parts[2], "--type=json", "--patch", string(patch)); err != nil {
-				return errors.New("CRL recovery workload restart rejected")
+				return fmt.Errorf("CRL recovery workload restart rejected for %s", id)
 			}
 		}
 	}
 	for id := range owners {
 		parts := strings.Split(id, "/")
 		if _, err := r.command(ctx, nil, "--namespace", parts[1], "rollout", "status", strings.ToLower(parts[0])+"/"+parts[2], "--timeout=180s"); err != nil {
-			return errors.New("CRL consumer restart did not become ready; preserve renewed state and inspect original startup")
+			return fmt.Errorf("CRL consumer restart did not become ready for %s; preserve renewed state and inspect original startup", id)
 		}
 	}
 	return nil

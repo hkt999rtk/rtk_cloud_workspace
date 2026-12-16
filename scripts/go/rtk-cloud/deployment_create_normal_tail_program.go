@@ -162,7 +162,9 @@ func createNormalTailProductOutputContracts(cfg deploymentConfig, p *createNorma
 		if deploymentplan.Digest(base) != deploymentplan.Digest(expected[i]) || output.RootID != p.Root.ID || output.RootSHA256 != p.Root.RootFingerprint || output.PolicySHA256 != deploymentplan.Digest(p.Policy) || !slices.Contains(p.Policy.ServiceClientIDs, output.Subject) || outputs[output.ID] != "" || p.RequiresSuccessor && output.IssuerID != "" || !p.RequiresSuccessor && output.IssuerID != p.Intermediate.ID {
 			return nil, environmentCreateBootstrapBlocker("product output differs from its exact enabled subject, original Root or native issuer policy")
 		}
-		outputs[output.ID] = deploymentplan.Digest(output)
+		if !p.custodyOnly(output) {
+			outputs[output.ID] = deploymentplan.Digest(output)
+		}
 	}
 	return outputs, nil
 }

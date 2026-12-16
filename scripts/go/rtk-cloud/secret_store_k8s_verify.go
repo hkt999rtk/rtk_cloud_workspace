@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -253,8 +254,71 @@ type liveDeploymentBootstrapReport struct {
 	LegacyCallerConstraint bool                               `json:"legacy_caller_constraint"`
 }
 
+func verifyRuntimeSecretPairs(store secretStore, secrets liveSecretList, now time.Time) []string {
+	stack := "video-cloud-" + store.Environment
+	var failures []string
+	var activeSecrets, activeClients map[string]bool
+	var referenceErr error
+	referencesLoaded := false
+	loadReferences := func() {
+		if referencesLoaded {
+			return
+		}
+		referencesLoaded = true
+		activeSecrets, activeClients, referenceErr = liveRuntimeSecretReferences(store)
+		if referenceErr != nil {
+			failures = append(failures, referenceErr.Error())
+		}
+	}
+	for _, secret := range secrets.Items {
+		if secret.Metadata.Namespace != stack && !strings.HasPrefix(secret.Metadata.Namespace, stack+"-") {
+			continue
+		}
+		label := secret.Metadata.Namespace + "/" + secret.Metadata.Name
+		if err := verifyLiveAccountManagerEnvironment(store.Environment, secret.Metadata.Namespace, secret.Metadata.Name, secret.Data); err != nil {
+			failures = append(failures, err.Error())
+		}
+		for _, pair := range [][2]string{{"tls.crt", "tls.key"}, {"client.crt", "client.key"}, {"cert.pem", "key.pem"}} {
+			certEncoded, certOK := secret.Data[pair[0]]
+			keyEncoded, keyOK := secret.Data[pair[1]]
+			if !certOK && !keyOK {
+				continue
+			}
+			if pair[0] == "client.crt" && store.checkRuntime.managedRegistrationScope() && strings.HasSuffix(secret.Metadata.Name, "-platform-identity") {
+				loadReferences()
+				if referenceErr == nil && store.checkRuntime.unusedRegistrationMirror("Secret/"+label, activeClients) {
+					continue
+				}
+			}
+			if !certOK || !keyOK {
+				failures = append(failures, fmt.Sprintf("%s has incomplete %s/%s pair", label, pair[0], pair[1]))
+				continue
+			}
+			certPEM, certErr := base64.StdEncoding.DecodeString(certEncoded)
+			keyPEM, keyErr := base64.StdEncoding.DecodeString(keyEncoded)
+			identity, pairErr := tls.X509KeyPair(certPEM, keyPEM)
+			if certErr != nil || keyErr != nil || pairErr != nil || len(identity.Certificate) == 0 {
+				failures = append(failures, fmt.Sprintf("%s has an invalid or mismatched %s/%s pair", label, pair[0], pair[1]))
+				continue
+			}
+			leaf, parseErr := x509.ParseCertificate(identity.Certificate[0])
+			if parseErr != nil {
+				failures = append(failures, fmt.Sprintf("%s %s is not currently valid", label, pair[0]))
+				continue
+			}
+			if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+				loadReferences()
+				if referenceErr != nil || activeSecrets["Secret/"+label] {
+					failures = append(failures, fmt.Sprintf("%s %s is not currently valid", label, pair[0]))
+				}
+			}
+		}
+	}
+	return failures
+}
+
 // verifySecretStoreK8SRuntime is a read-only live check. It validates every
-// certificate/key pair stored in a Secret owned by the selected stack and makes
+// in-scope certificate/key pair, excluding proven unused registration copies, and makes
 // PKI-backed workload readiness part of health verification. Preflight instead
 // verifies reviewed original owners and records workload health as pending;
 // availability cannot prove a PVC-backed identity's validity. Adopted CRL
@@ -281,55 +345,8 @@ func verifySecretStoreK8SRuntime(store secretStore, now time.Time) error {
 	if json.Unmarshal(secretRaw, &secrets) != nil {
 		return errors.New("live Kubernetes Secret metadata is invalid")
 	}
-	var failures []string
+	failures := verifyRuntimeSecretPairs(store, secrets, now)
 	var registryBlocker *deploymentplan.Blocker
-	var activeSecrets map[string]bool
-	var referenceErr error
-	referencesLoaded := false
-	for _, secret := range secrets.Items {
-		if secret.Metadata.Namespace != stack && !strings.HasPrefix(secret.Metadata.Namespace, stack+"-") {
-			continue
-		}
-		label := secret.Metadata.Namespace + "/" + secret.Metadata.Name
-		if err := verifyLiveAccountManagerEnvironment(store.Environment, secret.Metadata.Namespace, secret.Metadata.Name, secret.Data); err != nil {
-			failures = append(failures, err.Error())
-		}
-		for _, pair := range [][2]string{{"tls.crt", "tls.key"}, {"client.crt", "client.key"}, {"cert.pem", "key.pem"}} {
-			certEncoded, certOK := secret.Data[pair[0]]
-			keyEncoded, keyOK := secret.Data[pair[1]]
-			if !certOK && !keyOK {
-				continue
-			}
-			if !certOK || !keyOK {
-				failures = append(failures, fmt.Sprintf("%s has incomplete %s/%s pair", label, pair[0], pair[1]))
-				continue
-			}
-			certPEM, certErr := base64.StdEncoding.DecodeString(certEncoded)
-			keyPEM, keyErr := base64.StdEncoding.DecodeString(keyEncoded)
-			identity, pairErr := tls.X509KeyPair(certPEM, keyPEM)
-			if certErr != nil || keyErr != nil || pairErr != nil || len(identity.Certificate) == 0 {
-				failures = append(failures, fmt.Sprintf("%s has an invalid or mismatched %s/%s pair", label, pair[0], pair[1]))
-				continue
-			}
-			leaf, parseErr := x509.ParseCertificate(identity.Certificate[0])
-			if parseErr != nil {
-				failures = append(failures, fmt.Sprintf("%s %s is not currently valid", label, pair[0]))
-				continue
-			}
-			if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
-				if !referencesLoaded {
-					activeSecrets, referenceErr = liveRuntimeSecretReferences(store)
-					referencesLoaded = true
-					if referenceErr != nil {
-						failures = append(failures, referenceErr.Error())
-					}
-				}
-				if referenceErr != nil || activeSecrets["Secret/"+label] {
-					failures = append(failures, fmt.Sprintf("%s %s is not currently valid", label, pair[0]))
-				}
-			}
-		}
-	}
 
 	namespace := stack + "-video-cloud"
 	serviceClientController, serviceClientRegistryConfigured := false, false
@@ -414,6 +431,16 @@ func verifySecretStoreK8SRuntime(store secretStore, now time.Time) error {
 	if serviceClientController && serviceClientRegistryConfigured {
 		if err := verifyLiveDeploymentBootstrapSessions(kubeconfig, stack+"-platform", now, store.checkRuntime); err != nil {
 			failures = append(failures, err.Error())
+		}
+	}
+	if rt := store.checkRuntime; rt != nil && rt.devHealth != nil {
+		failures = append(failures, rt.devHealth.finish()...)
+		if rt.ctx.Err() != nil {
+			code := "CHECK_TIMEOUT"
+			if errors.Is(rt.ctx.Err(), context.Canceled) {
+				code = "CHECK_CANCELLED"
+			}
+			failures = append(failures, "PKI health inspection stopped at the overall check deadline or cancellation ["+code+"]")
 		}
 	}
 	if len(failures) == 0 {

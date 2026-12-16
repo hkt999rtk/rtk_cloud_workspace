@@ -6,11 +6,22 @@ import (
 	"strings"
 )
 
-// Only native Kubernetes IDs are safe in ordinary reports; filesystem paths,
-// arbitrary process diagnostics and secrets must never appear here.
+// Match native Kubernetes IDs without accepting paths or process diagnostics.
 var deploymentDiagnosticResourcePattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9.]{0,62}/([a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)?/[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$`)
 
 func safeDeploymentDiagnosticResource(value string) string {
+	// These database names are public schema-owner roles; never expose a DSN.
+	switch value {
+	case "Database/rtk_account_manager", "Database/rtk_billing":
+		return value
+	}
+	if dns, ok := strings.CutPrefix(value, "DNS/"); ok {
+		name, kind, _ := strings.Cut(dns, "/")
+		if (kind == "A" || kind == "AAAA" || kind == "CNAME") && validateManagedDNSHostname(name) == nil {
+			return value
+		}
+		return ""
+	}
 	// Dependency blockers carry several IDs. Keep the complete bounded list
 	// only after every item passes the existing native ID and kind checks.
 	if len(value) > 64<<10 {

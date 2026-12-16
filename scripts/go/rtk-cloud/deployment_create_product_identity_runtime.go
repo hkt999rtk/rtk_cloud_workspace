@@ -258,7 +258,15 @@ func executeProductIdentitySuccessor(ctx context.Context, cfg deploymentConfig, 
 	return result, runtime.Execution.Check(ctx)
 }
 
+func (l *environmentCreateProductIdentityLifecycle) validProductOwner(output environmentCreateProductIdentity, r environmentProductIdentityReceipt) bool {
+	if l.custodyOnly(output) {
+		return r.SecretUID == "" && r.ClaimUID == "" && r.Custody != nil && environmentBootstrapOwnerUUID.MatchString(r.EnrollmentUID)
+	}
+	return r.EnrollmentUID == "" && environmentBootstrapOwnerUUID.MatchString(r.SecretUID)
+}
+
 type environmentProductIdentityReceipt struct {
+	EnrollmentUID                                               string `json:"enrollment_uid,omitempty"`
 	ResourceID, Subject, SecretUID, ClaimUID, CertificateSHA256 string
 	Custody                                                     *environmentCustodyStateReference `json:"workload_custody,omitempty"`
 }
@@ -817,15 +825,8 @@ func productIdentityMaterial(raw, inspected []byte, product environmentCreatePro
 		} `json:"current,omitempty"`
 		Pending json.RawMessage `json:"pending,omitempty"`
 	}
-	var proof struct {
-		Subject     string `json:"subject"`
-		Fingerprint string `json:"fingerprint"`
-		PublicKey   string `json:"public_key_sha256"`
-		Root        string `json:"root_sha256"`
-		State       string `json:"state_sha256"`
-		Pending     bool   `json:"pending"`
-	}
-	if decodeEnvironmentJSON(raw, &state) != nil || decodeEnvironmentJSON(inspected, &proof) != nil || state.Version != 1 || state.Subject != product.Subject || state.Domain != "" || len(state.DNSNames) != 0 || state.Current == nil || len(state.Pending) != 0 && string(state.Pending) != "null" || proof.Pending || proof.Subject != product.Subject || proof.Root != service.Root.RootFingerprint || proof.State != environmentPreflightBytesSHA256(raw) {
+	var proof environmentCustodyPublicState
+	if decodeEnvironmentJSON(raw, &state) != nil || decodeEnvironmentJSON(inspected, &proof) != nil || state.Version != 1 || state.Subject != product.Subject || state.Domain != "" || len(state.DNSNames) != 0 || state.Current == nil || len(state.Pending) != 0 && string(state.Pending) != "null" || proof.Pending || proof.Subject != product.Subject || proof.RootSHA256 != service.Root.RootFingerprint || proof.StateSHA256 != environmentPreflightBytesSHA256(raw) {
 		return bad()
 	}
 	pair, err := tls.X509KeyPair([]byte(state.Current.Chain), []byte(state.Current.PrivateKey))
@@ -836,6 +837,25 @@ func productIdentityMaterial(raw, inspected []byte, product environmentCreatePro
 	if err != nil {
 		return bad()
 	}
+
+	if state.Current.InstalledAt.IsZero() || state.Current.InstalledAt.After(now) {
+		return bad()
+	}
+	if err := validateProductPublicIdentity(proof, leaf, pair.Certificate[1:], product, service, row, now); err != nil {
+		return nil, err
+	}
+	return map[string]string{"client.crt": state.Current.Chain, "client.key": state.Current.PrivateKey, "server-ca.crt": service.Root.Certificate}, nil
+}
+
+// inspect validates possession inside the workload. Bind its public report
+// to the authenticated issuance, CSR and original authorities without a key export.
+func validateProductPublicIdentity(proof environmentCustodyPublicState, leaf *x509.Certificate, parents [][]byte, product environmentCreateProductIdentity, service environmentCreateServiceCeremony, row managedSessionClient, now time.Time) error {
+	bad := func() error {
+		return environmentCreateBootstrapBlocker("registration custody, public issuance or original lineage differs")
+	}
+	if leaf == nil || proof.Pending || proof.Subject != product.Subject || proof.RootSHA256 != service.Root.RootFingerprint || !environmentPreflightDigest.MatchString(proof.StateSHA256) {
+		return bad()
+	}
 	ica, err := parseFirstCertificatePEM([]byte(service.Intermediate.Certificate))
 	if err != nil {
 		return bad()
@@ -844,7 +864,7 @@ func productIdentityMaterial(raw, inspected []byte, product environmentCreatePro
 	if err != nil {
 		return bad()
 	}
-	if leaf.Subject.CommonName != product.Subject || leaf.IsCA || leaf.KeyUsage != x509.KeyUsageDigitalSignature || !slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}) || len(leaf.Subject.Names) != 1 || len(leaf.DNSNames)+len(leaf.IPAddresses)+len(leaf.EmailAddresses)+len(leaf.URIs) != 0 || leaf.CheckSignatureFrom(ica) != nil || ica.CheckSignatureFrom(root) != nil || root.CheckSignatureFrom(root) != nil || !slices.Equal(pair.Certificate[1], ica.Raw) || !slices.Equal(pair.Certificate[2], root.Raw) || leaf.NotBefore.After(now) || !leaf.NotAfter.After(now) || proof.Fingerprint != environmentPreflightBytesSHA256(leaf.Raw) || proof.PublicKey != environmentPreflightBytesSHA256(leaf.RawSubjectPublicKeyInfo) || row.Subject != product.Subject || row.Issuer != service.Intermediate.ID || row.Status != "succeeded" || row.Revoked != nil || row.Fingerprint != proof.Fingerprint || row.Caller != "service:deployment-bootstrap" || row.Request == "" {
+	if leaf.Subject.CommonName != product.Subject || leaf.IsCA || leaf.KeyUsage != x509.KeyUsageDigitalSignature || !slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}) || len(leaf.Subject.Names) != 1 || len(leaf.DNSNames)+len(leaf.IPAddresses)+len(leaf.EmailAddresses)+len(leaf.URIs) != 0 || leaf.CheckSignatureFrom(ica) != nil || ica.CheckSignatureFrom(root) != nil || root.CheckSignatureFrom(root) != nil || parents != nil && (len(parents) != 2 || !slices.Equal(parents[0], ica.Raw) || !slices.Equal(parents[1], root.Raw)) || environmentPreflightBytesSHA256(root.Raw) != proof.RootSHA256 || leaf.NotBefore.After(now) || !leaf.NotAfter.After(now) || proof.Fingerprint != environmentPreflightBytesSHA256(leaf.Raw) || proof.PublicKeySHA256 != environmentPreflightBytesSHA256(leaf.RawSubjectPublicKeyInfo) || row.Subject != product.Subject || row.Issuer != service.Intermediate.ID || row.Status != "succeeded" || row.Revoked != nil || row.Fingerprint != proof.Fingerprint || row.Caller != "service:deployment-bootstrap" || row.Request == "" {
 		return bad()
 	}
 	registered, err := parseFirstCertificatePEM([]byte(row.Certificate))
@@ -856,7 +876,7 @@ func productIdentityMaterial(raw, inspected []byte, product environmentCreatePro
 		return bad()
 	}
 	csr, err := x509.ParseCertificateRequest(request.Bytes)
-	if err != nil || csr.CheckSignature() != nil || csr.Subject.CommonName != product.Subject || !bytes.Equal(csr.RawSubjectPublicKeyInfo, leaf.RawSubjectPublicKeyInfo) || len(csr.DNSNames)+len(csr.IPAddresses)+len(csr.URIs)+len(csr.EmailAddresses) != 0 || state.Current.InstalledAt.IsZero() || state.Current.InstalledAt.After(now) {
+	if err != nil || csr.CheckSignature() != nil || csr.Subject.CommonName != product.Subject || !bytes.Equal(csr.RawSubjectPublicKeyInfo, leaf.RawSubjectPublicKeyInfo) || len(csr.DNSNames)+len(csr.IPAddresses)+len(csr.URIs)+len(csr.EmailAddresses) != 0 {
 		return bad()
 	}
 	for _, extension := range leaf.Extensions {
@@ -871,5 +891,5 @@ func productIdentityMaterial(raw, inspected []byte, product environmentCreatePro
 	if _, err = leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: intermediates, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
 		return bad()
 	}
-	return map[string]string{"client.crt": state.Current.Chain, "client.key": state.Current.PrivateKey, "server-ca.crt": service.Root.Certificate}, nil
+	return nil
 }

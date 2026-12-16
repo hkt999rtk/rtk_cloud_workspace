@@ -53,3 +53,10 @@ func TestOpenBaoStartupFailureRetainsSafeNativeBoundary(t *testing.T) {
 		})
 	}
 }
+
+func TestStartupCRLMetadataMismatchCannotSelectExpiryRecovery(t *testing.T) {
+	err := classifyOpenBaoStartupCommandError([]string{"exec", "--", "/app/openbaopkihost", "prepare-startup"}, []byte("OpenBao startup CRL metadata differs\ncommand terminated with exit code 1"))
+	if err == nil || err.CheckCode() == "OPENBAO_STARTUP_CRL_INVALID" {
+		t.Fatal("metadata mismatch must not select the expired-intermediate recovery path")
+	}
+}

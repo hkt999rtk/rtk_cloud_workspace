@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
+	"slices"
 	"strings"
 	"time"
 )
@@ -144,13 +145,24 @@ func (r *maintenanceRuntime) publicProjection(ctx context.Context, pod, c deploy
 }
 
 func maintenancePublicBundle(p maintenancePublicCRL, records map[string]createRootCRLRecord) (string, error) {
+	ids := p.Issuers
+	if p.Producer != "" {
+		// The native producer orders records by issuer ID, independently of the manifest.
+		ids = slices.Clone(ids)
+		slices.Sort(ids)
+	}
 	var b strings.Builder
-	for _, id := range p.Issuers {
+	for index, id := range ids {
 		record, ok := records[id]
 		if !ok {
 			return "", errors.New("public CRL projection authority missing")
 		}
 		b.WriteString(record.PEM)
+		// The native writer terminates each record with a newline. Static
+		// projections also need a delimiter between adjacent PEM records.
+		if (p.Producer != "" || index+1 < len(ids)) && !strings.HasSuffix(record.PEM, "\n") {
+			b.WriteByte('\n')
+		}
 	}
 	return b.String(), nil
 }
@@ -198,8 +210,15 @@ func (r *maintenanceRuntime) verifyPublicCRLs(ctx context.Context, projections [
 			return err
 		}
 		raw, err := r.command(ctx, nil, "--namespace", p.Namespace, "exec", "pod/"+p.Pod, "--container", p.Container, "--", "cat", p.Path)
-		if err != nil || string(raw) != expected {
-			return fmt.Errorf("public CRL projection %s/%s/%s not reloaded", p.Namespace, p.Pod, p.Path)
+		source := fmt.Sprintf("public CRL projection for Pod/%s/%s container %s at %s issuers %s", p.Namespace, p.Pod, p.Container, p.Path, strings.Join(p.Issuers, ","))
+		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("%s readback interrupted: %w", source, ctx.Err())
+			}
+			return &deploymentRuntimeError{"CRL_PUBLIC_PROJECTION_READ_FAILED", source + " could not be read"}
+		}
+		if string(raw) != expected {
+			return &deploymentRuntimeError{"CRL_PUBLIC_PROJECTION_MISMATCH", source + " not reloaded"}
 		}
 		pod, err := r.read(ctx, "Pod/"+p.Namespace+"/"+p.Pod)
 		if err != nil || deploymentplan.String(deploymentplan.Map(pod["metadata"])["uid"]) != p.PodUID {

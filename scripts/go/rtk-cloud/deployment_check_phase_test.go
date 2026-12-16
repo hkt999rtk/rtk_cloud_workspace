@@ -177,7 +177,7 @@ chmod +x "$3"
 		script, phase string
 		readOnly      bool
 	}{
-		{"check-deployment-preflight.sh", deploymentCheckPreDeploy, true},
+		{"check-deployment-preflight.sh", deploymentCheckPreDeploy, false},
 		{"check-deployment-health.sh", deploymentCheckPostDeploy, true},
 		{"check-deployment-credentials.sh", deploymentCheckPostDeploy, false},
 	} {
