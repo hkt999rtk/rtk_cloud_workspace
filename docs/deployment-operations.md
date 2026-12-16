@@ -1610,15 +1610,37 @@ Missing required evidence or an incompatible storage/identity/schema change
 keeps this entry NO-GO with repair instructions. A compatible existing `file`
 OpenBao update does not require conversion to Raft. Selecting a different backend
 requires its separately verified storage/seal migration; ordinary rollout never
-initializes replacement CA or seal state. With `OnDelete`, preflight only checks
-named Pod restart permissions and conditional deletion admission in server dry-run
-for an update action.
-Deployment performs the checked revision restart and stops if the replacement
-remains sealed/unhealthy or ownership changes; it never deletes PVCs or generates
-unseal credentials. A retained `OnDelete` OpenBao target instead uses a read-only
+initializes replacement CA or seal state. Before an `OnDelete` upgrade, verify
+named Pod restart and exec access, conditional delete admission in server
+dry-run, original create evidence, single-share Shamir status and bound volumes.
+The executor rechecks these conditions before restart and unseals the verified
+replacement once if needed. It stops on owner drift or unverified readiness.
+A retained `OnDelete` OpenBao target uses a read-only
 execution check of original ownership, target Pod revision, declared containers
 and Running/Ready. It does not call the unsupported native rollout-status command
 or perform a restart/unseal. Preflight does not require future Pod readiness.
+
+### Recover a sealed OpenBao Pod after an interrupted upgrade
+
+Use this only for the original single-writer Pod on the target revision after
+the upgrade recorded the OpenBao StatefulSet write and failed its rollout.
+The first command checks the failed plan and current owner without mutation.
+Review the selected environment and digest before executing the second command.
+
+```sh
+bash scripts/deploy-environment.sh recover-openbao-root --environment NAME \
+  --failed-plan-sha256 FAILED_SHA
+bash scripts/deploy-environment.sh recover-openbao-root --environment NAME \
+  --failed-plan-sha256 FAILED_SHA --execute --review-sha256 REVIEW_SHA \
+  --confirm video-cloud-NAME
+bash scripts/check-deployment-health.sh --environment NAME
+```
+
+Recovery takes the normal cluster execution Lease and checks the local execution
+fence. It never replaces the Pod or modifies the failed deployment journal.
+Inspect [the private intent and completion evidence](deployment-secrets-governance.md#openbao-upgrade-unseal)
+if interrupted. Confirm the provider is Ready and the health report passes.
+A later deployment still requires a new reviewed qualification of the partial state.
 
 ## CertIssuer Route Convergence
 

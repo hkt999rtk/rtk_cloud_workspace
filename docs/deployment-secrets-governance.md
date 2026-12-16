@@ -2025,6 +2025,28 @@ path helpers own these locations. Matching OpenBao/registry backup and restore
 remain part of validating the newly created generation, without adding an old
 runtime backup gate for explicitly discarded cloud data.
 
+## OpenBao upgrade unseal
+
+Use the selected environment store only. Directories require `0700` and files
+require `0600`. The completed create producer owns `openbao/init.json`,
+`openbao/unseal-key` and the `openbao-initialize` receipt in
+`deployment/create/executions/<create-sha>/<execution>/journal.json`. The
+upgrade checker and executor and `recover-openbao-root` require one matching
+completed receipt for the original StatefulSet UID and initialization digest.
+They never recreate a share or use a root token to unseal. The share travels
+through stdin to the verified provider container over the frozen Kubernetes
+connection. Keep it out of arguments, reports, command output and journals.
+
+Under `deployment/rollback/<plan-sha>/`, the executor produces `plan.json`
+and `journal.json` for failed-plan qualification. Both unseal paths create
+`openbao-unseal-<pod-uid>-intent.json` before submitting a share and
+`openbao-unseal-<pod-uid>-complete.json` after checking the original owner
+and initialized, unsealed status. They contain only plan and initialization
+digests, controller and Pod UIDs and revision. An existing intent blocks a
+second submission. If the exact provider is already unsealed, the matching
+intent can be reconciled without a write to OpenBao. Preserve uncertain
+evidence and investigate before any further action.
+
 ## Dev OpenBao audit retention
 
 The dev file audit device keeps `log_raw=false`. Access to the audit PVC is

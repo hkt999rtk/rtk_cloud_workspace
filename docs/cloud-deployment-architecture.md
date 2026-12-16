@@ -1459,12 +1459,28 @@ The planner preserves the verified immutable StatefulSet selector, headless
 service name and original data/audit claim templates after checking maintained
 sizes and policy. It does not import the live mutable workload spec. For an
 `OnDelete` update, preflight verifies named Pod restart permissions and native
-UID/resourceVersion conditional deletion admission with `dryRun=All`; it does not
-restart Pods. Deployment replaces only the checked controller's old Pod revision,
-one ordinal at a time, and waits for the target containers to be ready. Controller
-or Pod owner drift, admission rejection, an unexpected replacement or an unhealthy
-or sealed replacement stops execution. No PVC is deleted and no unseal credentials
-are generated.
+UID/resourceVersion conditional deletion admission with `dryRun=All`. For a
+single-writer upgrade, preflight and the immediate recheck also verify exec
+access, the original initialized and unsealed single-share Shamir provider,
+bound claims and original creation custody. Repeat these guards under the
+execution owner immediately before conditional deletion. No preflight probe
+restarts a Pod or submits a share.
+
+Only the admitted replacement can receive the original share. The executor
+checks the StatefulSet, Pod UID, revision, containers, bound volumes and
+execution Lease. TLS startup and Ready share the existing rollout deadline.
+An initialized sealed replacement receives at most one write per plan and Pod.
+An unsealed replacement needs no write. Ownership changes, unsupported topology,
+missing proof and uncertain writes stop execution. PVCs and identities survive.
+
+For the selected environment under `~/.config/rtk_cloud/<environment>/`, the
+completed creation journal at `deployment/create/executions/<create-sha>/<execution>/journal.json`
+binds the controller UID and `openbao/init.json` digest to `openbao/unseal-key`.
+Upgrade and scoped recovery write and read
+`deployment/rollback/<plan-sha>/openbao-unseal-<pod-uid>-intent.json` and the
+matching `-complete.json`. The scoped command also reads the original
+`plan.json` and `journal.json` there and preserves the failed deployment outcome.
+See [custody rules](deployment-secrets-governance.md#openbao-upgrade-unseal).
 
 A retained OpenBao `OnDelete` target uses a read-only execution wait rather than
 native `kubectl rollout status`, which only supports `RollingUpdate`. The wait

@@ -29,6 +29,7 @@ type environmentKubernetesBackend struct {
 	KubeconfigContent       []byte
 	RolloutTimeout          time.Duration
 	SchemaWorkspace         string
+	openBaoBeforeRestart    func(context.Context) error
 	OpenBaoReplacementReady func(context.Context, deploymentplan.Object, deploymentplan.Object) error
 	custodyJobs             *environmentCustodyJobPool
 }

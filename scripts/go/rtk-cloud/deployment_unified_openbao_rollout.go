@@ -106,6 +106,7 @@ func (b environmentKubernetesBackend) waitOnDeleteOpenBao(ctx context.Context, r
 	var retainedGeneration float64
 	for ordinal := envObjectReplicas(resource.Desired) - 1; ordinal >= 0; ordinal-- {
 		deletedUID := ""
+		replacementUID := ""
 		retainedUID := ""
 		preparedUID := ""
 		for {
@@ -156,6 +157,13 @@ func (b environmentKubernetesBackend) waitOnDeleteOpenBao(ctx context.Context, r
 			}
 			podMeta := deploymentplan.Map(pod["metadata"])
 			uid := deploymentplan.String(podMeta["uid"])
+			// Pin the first replacement even while Pending. A second Pod needs a fresh review.
+			if b.openBaoBeforeRestart != nil && deletedUID != "" {
+				if replacementUID != "" && replacementUID != uid {
+					return openBaoRecoveryError("replacement Pod UID changed during OpenBao rollout")
+				}
+				replacementUID = uid
+			}
 			actual := deploymentplan.String(deploymentplan.Map(podMeta["labels"])["controller-revision-hash"])
 			if retained {
 				if retainedUID != "" && retainedUID != uid {
@@ -176,6 +184,11 @@ func (b environmentKubernetesBackend) waitOnDeleteOpenBao(ctx context.Context, r
 				if deletedUID != "" {
 					return errors.New("deployment.execution.openbao: replacement Pod has an unexpected revision")
 				}
+				if b.openBaoBeforeRestart != nil {
+					if err := b.openBaoBeforeRestart(ctx); err != nil {
+						return err
+					}
+				}
 				// Recheck the exact controller immediately before the conditional delete.
 				if _, err := readController(); err != nil {
 					return err
@@ -185,7 +198,10 @@ func (b environmentKubernetesBackend) waitOnDeleteOpenBao(ctx context.Context, r
 				}
 				deletedUID = uid
 			} else if uid != deletedUID {
-				if b.OpenBaoReplacementReady != nil && uid != preparedUID && deploymentplan.Map(pod["status"])["phase"] == "Running" {
+				// An upgrade can only unseal the replacement of the Pod it retired.
+				// Create has its own admission and initialization journal.
+				allowed := !retained && (b.openBaoBeforeRestart == nil || deletedUID != "")
+				if allowed && b.OpenBaoReplacementReady != nil && uid != preparedUID && deploymentplan.Map(pod["status"])["phase"] == "Running" {
 					if err := b.OpenBaoReplacementReady(ctx, controller, pod); err != nil {
 						return err
 					}
