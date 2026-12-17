@@ -628,6 +628,37 @@ own qualification/publication and integrated health;
 [`Plan.Execute`](../scripts/go/rtk-cloud/internal/deploymentplan/execute.go)
 owns admission, writes, final verification, journaling and fence cleanup.
 
+### Resume failed dev acceptance for a retained upgrade
+
+Use this command only when the original dev upgrade reached final health
+acceptance, every planned action was `retain`, and the complete ordered journal
+records `failed=deployment.post-deploy` with no in-flight operation. Review the
+failed deployment report and the original plan and journal before proceeding.
+Keep the original source checkout at the qualified revision and path. If the
+recovery tool was built from a later revision, pass the original checkout to
+`--workspace`. Use the same canonical dev store.
+
+```sh
+bash scripts/deploy-environment.sh resume-acceptance --environment dev \
+  --confirm video-cloud-dev --workspace ORIGINAL_CHECKOUT \
+  --plan-sha256 REVIEWED_PLAN_SHA256 --journal-sha256 REVIEWED_JOURNAL_SHA256 \
+  --failed-report ABSOLUTE_PATH_TO_FAILED_UPGRADE_REPORT
+```
+
+Use the SHA-256 of the original private journal bytes. The report must be
+under `~/.config/rtk_cloud/dev/deployment/reports/`. The original qualification
+must still be the active generation. Its validity is checked at the original
+admission time only for this recovery. An expired GO cannot authorize deployment.
+Stop on changed inputs, credentials, release, owner or baseline. Do not remove
+the failed journal or refresh the active pointer to work around a mismatch.
+
+The command acquires the standard execution locks, checks every retained
+resource before and after workload and health acceptance, and releases its
+locks. It never applies the plan or runs full preflight. Check exit zero,
+`accepted=true completed=true` and the printed private verification receipt.
+The failed report and journal remain unchanged. A standalone health pass cannot
+substitute for this receipt.
+
 ## Select the Operation First
 
 | Scenario | Correct entry point | Modifies cloud resources? |

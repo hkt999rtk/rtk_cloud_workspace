@@ -24,6 +24,24 @@ func loadQualifiedEnvironmentDeployment(ctx context.Context, cfg deploymentConfi
 // Read only the current canonical inputs and frozen artifacts. Loading a GO
 // never invokes renderers, CI selection, image pulls or candidate startup.
 func hydrateQualifiedEnvironmentDeployment(ctx context.Context, cfg deploymentConfig, store secretStore, artifact *environmentPreflightArtifact) (*compiledEnvironmentDeployment, error) {
+	c, err := prepareEnvironmentTarget(ctx, cfg, store, artifact)
+	if err != nil {
+		return nil, err
+	}
+	c.Proof = &artifact.Proof
+	observed, err := c.FenceInventory(ctx, c.Plan)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkQualifiedEnvironmentBaselines(ctx, c.Plan, observed, c.Backend.Read); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// Reconstruct only the frozen target and selected identity. The caller owns
+// the admission boundary and must fence current inputs before using it.
+func prepareEnvironmentTarget(ctx context.Context, cfg deploymentConfig, store secretStore, artifact *environmentPreflightArtifact) (*compiledEnvironmentDeployment, error) {
 	store.selectedConfig = &cfg
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -48,14 +66,7 @@ func hydrateQualifiedEnvironmentDeployment(ctx context.Context, cfg deploymentCo
 	if err != nil {
 		return nil, err
 	}
-	c := &compiledEnvironmentDeployment{Plan: artifact.Plan, Release: artifact.Release, Bindings: artifact.Bindings, Store: store, Backend: backend, Configuration: cfg, Proof: &artifact.Proof, PreflightGeneration: artifact.Proof.Generation, SourceCommand: localEnvironmentReleaseSourceCommand}
-	observed, err := c.FenceInventory(ctx, c.Plan)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkQualifiedEnvironmentBaselines(ctx, c.Plan, observed, c.Backend.Read); err != nil {
-		return nil, err
-	}
+	c := &compiledEnvironmentDeployment{Plan: artifact.Plan, Release: artifact.Release, Bindings: artifact.Bindings, Store: store, Backend: backend, Configuration: cfg, PreflightGeneration: artifact.Proof.Generation, SourceCommand: localEnvironmentReleaseSourceCommand}
 	return c, nil
 }
 

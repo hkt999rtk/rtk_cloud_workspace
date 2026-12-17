@@ -408,6 +408,17 @@ Lease acquisition. Unaccepted/partial execution, uncertain acceptance, any
 non-`retain` action or current owner drift remains NO-GO. An old accepted journal
 alone cannot establish completion of the current invocation.
 
+[Dev retained upgrade acceptance](deployment-operations.md#resume-failed-dev-acceptance-for-a-retained-upgrade)
+is a separate recovery for an observed final health failure after all retained
+resources completed. It cannot admit a new deployment or continue partial writes.
+
+For `deployment.execution.permissions`, distinguish the target operation from
+the API call that reviews it. Only a valid negative SelfSubjectAccessReview
+indicates that the operation is denied or not allowed. Authentication, review
+submission, transport, evaluation and malformed response failures remain NO-GO
+with distinct sanitized codes. Do not infer missing workload permissions from
+an unsuccessful review request.
+
 Read failures retain a safe resource/error code and only
 classified transient API GETs retry at most three attempts, as specified below.
 
