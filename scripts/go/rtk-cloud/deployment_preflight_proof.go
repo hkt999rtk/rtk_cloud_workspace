@@ -269,6 +269,18 @@ func saveEnvironmentPreflightProofContext(ctx context.Context, c *compiledEnviro
 }
 
 func loadEnvironmentPreflightProof(cfg deploymentConfig, store secretStore, operation, sha string, now time.Time) (*environmentPreflightArtifact, error) {
+	artifact, err := readEnvironmentPreflightArtifact(cfg, store, operation, sha)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateEnvironmentPreflightProof(artifact.Proof, cfg, artifact.Plan, now); err != nil {
+		return nil, err
+	}
+	return artifact, nil
+}
+
+// Read and bind immutable payloads. This alone never authorizes deployment.
+func readEnvironmentPreflightArtifact(cfg deploymentConfig, store secretStore, operation, sha string) (*environmentPreflightArtifact, error) {
 	if store.Environment != cfg.Environment || !environmentPreflightDigest.MatchString(sha) || operation != "create" && operation != "upgrade" {
 		return nil, environmentPreflightProofBlocker("exact selected environment, operation and reviewed plan digest are required")
 	}
@@ -293,9 +305,6 @@ func loadEnvironmentPreflightProof(cfg deploymentConfig, store secretStore, oper
 	if artifact.Proof.SHA256() != active.ProofSHA256 || artifact.Proof.Generation != active.Generation || artifact.Proof.PlanSHA256 != sha || artifact.Proof.Operation != operation || artifact.Plan.SHA256() != sha || deploymentplan.Digest(artifact.Release) != artifact.Proof.ReleaseSHA256 || deploymentplan.Digest(artifact.Bindings) != artifact.Proof.BindingsSHA256 || artifact.Release.Environment != cfg.Environment || artifact.Release.Stack != artifact.Plan.Stack || artifact.Bindings.Environment != cfg.Environment || artifact.Bindings.Stack != artifact.Plan.Stack {
 		return nil, environmentPreflightProofBlocker("active qualification payload hashes or environment bindings do not match")
 	}
-	if err := validateEnvironmentPreflightProof(artifact.Proof, cfg, artifact.Plan, now); err != nil {
-		return nil, err
-	}
 	if err := validateEnvironmentPreflightReleaseProofs(artifact.Proof, artifact.Release); err != nil {
 		return nil, err
 	}
@@ -311,6 +320,14 @@ func loadEnvironmentPreflightProof(cfg deploymentConfig, store secretStore, oper
 }
 
 func validateEnvironmentPreflightProof(proof environmentPreflightProof, cfg deploymentConfig, plan *deploymentplan.Plan, now time.Time) error {
+	checker, err := environmentPreflightCheckerSHA256()
+	if err != nil {
+		return err
+	}
+	return validateQualificationAt(proof, cfg, plan, now, checker)
+}
+
+func validateQualificationAt(proof environmentPreflightProof, cfg deploymentConfig, plan *deploymentplan.Plan, now time.Time, checker string) error {
 	validity, err := environmentPreflightValidity(cfg.Values)
 	if err != nil {
 		return err
@@ -319,8 +336,7 @@ func validateEnvironmentPreflightProof(proof environmentPreflightProof, cfg depl
 	if err != nil {
 		return err
 	}
-	checker, err := environmentPreflightCheckerSHA256()
-	if err != nil || plan == nil || plan.Version != deploymentplan.Version || len(plan.Resources) == 0 || proof.Schema != environmentPreflightProofSchema || !environmentPreflightDigest.MatchString(proof.Generation) || proof.CheckerVersion != environmentPreflightCheckerVersion || proof.CheckerSHA256 != checker || proof.Environment != cfg.Environment || proof.Environment != plan.Environment || proof.Stack != plan.Stack || proof.Stack != cfg.Values["CLOUD_STACK_NAME"] || proof.Operation != plan.Operation || proof.PlanSHA256 != plan.SHA256() || proof.ConfigurationSHA256 != plan.ConfigurationSHA256 || proof.MaintainedConfigSHA256 != deploymentplan.Digest(cfg) || proof.InputsSHA256 != deploymentplan.Digest(plan.Inputs) || proof.ReleaseSHA256 != plan.ReleaseSHA256 || proof.BindingsSHA256 != plan.BindingsSHA256 || !environmentPreflightDigest.MatchString(proof.ClusterSHA256) || !environmentPreflightDigest.MatchString(proof.KubernetesIdentitySHA256) {
+	if !environmentPreflightDigest.MatchString(checker) || plan == nil || plan.Version != deploymentplan.Version || len(plan.Resources) == 0 || proof.Schema != environmentPreflightProofSchema || !environmentPreflightDigest.MatchString(proof.Generation) || proof.CheckerVersion != environmentPreflightCheckerVersion || proof.CheckerSHA256 != checker || proof.Environment != cfg.Environment || proof.Environment != plan.Environment || proof.Stack != plan.Stack || proof.Stack != cfg.Values["CLOUD_STACK_NAME"] || proof.Operation != plan.Operation || proof.PlanSHA256 != plan.SHA256() || proof.ConfigurationSHA256 != plan.ConfigurationSHA256 || proof.MaintainedConfigSHA256 != deploymentplan.Digest(cfg) || proof.InputsSHA256 != deploymentplan.Digest(plan.Inputs) || proof.ReleaseSHA256 != plan.ReleaseSHA256 || proof.BindingsSHA256 != plan.BindingsSHA256 || !environmentPreflightDigest.MatchString(proof.ClusterSHA256) || !environmentPreflightDigest.MatchString(proof.KubernetesIdentitySHA256) {
 		return environmentPreflightProofBlocker("qualification schema, checker, environment or exact input hashes no longer match")
 	}
 	if err := environmentPreflightProofTimingError(proof, now); err != nil {

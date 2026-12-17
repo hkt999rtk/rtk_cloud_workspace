@@ -192,7 +192,7 @@ func TestPlanAccessReviewsSelectFirstSortedDenialRegardlessOfCompletionOrder(t *
 	defer cancel()
 	err := backend.CheckPlanAccess(ctx, plan)
 	var blocker *deploymentplan.Blocker
-	if !errors.As(err, &blocker) || blocker.ID != "deployment.execution.permissions" || blocker.Resource != "deployments/video-cloud-dev-platform/app" || blocker.Cause != "selected deployment identity lacks verified get permission for the planned resource" {
+	if !errors.As(err, &blocker) || blocker.ID != "deployment.execution.permissions" || blocker.Resource != "deployments/video-cloud-dev-platform/app" || blocker.Cause != "selected deployment identity is not authorized for get [KUBE_ACCESS_NOT_ALLOWED]" {
 		t.Fatal("completion order selected a different permission denial", err)
 	}
 	if strings.Contains(err.Error(), "credential=") {
@@ -254,5 +254,51 @@ func TestPlanAccessReviewCancellationWaitsForLaunchedSubprocesses(t *testing.T) 
 	assertPlanAccessPrivateFilesRemoved(t, backend)
 	if err := backend.CheckPlanAccess(ctx, plan); !errors.Is(err, context.Canceled) || observed.Load() != launched {
 		t.Fatal("an already canceled context invoked a review", err, observed.Load())
+	}
+}
+
+func TestPlanAccessReviewFailureClassification(t *testing.T) {
+	for _, tc := range []struct{ name, reply, code string }{
+		{"allowed", `{"status":{"allowed":true}}`, ""},
+		{"no-decision", `{"status":{"allowed":false,"reason":"credential=private"}}`, "KUBE_ACCESS_NOT_ALLOWED"},
+		{"denied", `{"status":{"allowed":false,"denied":true}}`, "KUBE_ACCESS_DENIED"},
+		{"evaluation", `{"status":{"allowed":true,"evaluationError":"credential=private"}}`, "KUBE_ACCESS_EVALUATION"},
+		{"missing", `{"status":{}}`, "KUBE_INVALID_RESPONSE"},
+		{"contradiction", `{"status":{"allowed":true,"denied":true}}`, "KUBE_INVALID_RESPONSE"},
+		{"broken", "credential=private", "KUBE_INVALID_RESPONSE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _ := planAccessReviewFixture(t, func(w http.ResponseWriter, r *http.Request, p environmentAccessRequirement) {
+				w.Write([]byte(tc.reply))
+			})
+			err := b.checkEnvironmentAccess(t.Context(), environmentAccessRequirement{Group: "apps", Resource: "daemonsets", Namespace: "video-cloud-dev-billing", Verb: "list"}, "")
+			if tc.code == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			var block *deploymentplan.Blocker
+			if !errors.As(err, &block) || block.Resource != "daemonsets/video-cloud-dev-billing/collection" || !strings.Contains(block.Cause, tc.code) || !strings.Contains(block.Cause, "list") || strings.Contains(err.Error(), "credential=") {
+				t.Errorf("wrong review classification: %v", err)
+			}
+		})
+	}
+}
+
+func TestPlanAccessReviewCommandFailure(t *testing.T) {
+	for code, err := range map[string]error{
+		"CHECK_CANCELLED": context.Canceled, "KUBE_TIMEOUT": context.DeadlineExceeded,
+		"KUBE_UNAUTHORIZED":   &deploymentRuntimeError{"KUBE_UNAUTHORIZED", "credential=private"},
+		"KUBE_FORBIDDEN":      &deploymentRuntimeError{"KUBE_FORBIDDEN", "credential=private"},
+		"KUBE_RATE_LIMITED":   &deploymentRuntimeError{"KUBE_RATE_LIMITED", "credential=private"},
+		"KUBE_UNAVAILABLE":    &deploymentRuntimeError{"KUBE_UNAVAILABLE", "credential=private"},
+		"KUBE_COMMAND_FAILED": errors.New("credential=private"),
+	} {
+		e := classifyAccessReview(environmentAccessRequirement{Resource: "pods", Namespace: "ns", Name: "one", Verb: "create"}, "exec", []byte(`{"status":{"allowed":true}}`), err)
+		var b *deploymentplan.Blocker
+		if !errors.As(e, &b) || b.Resource != "pods/exec/ns/one" || !strings.Contains(b.Cause, code) || strings.Contains(e.Error(), "credential=") || strings.Contains(e.Error(), "RBAC") {
+			t.Errorf("%s: %v", code, e)
+		}
 	}
 }

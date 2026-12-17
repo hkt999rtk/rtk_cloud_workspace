@@ -929,6 +929,18 @@ invocation completion. Use 0700 directories and 0600 files. Partial or
 unaccepted executions, changed owners and any non-`retain`
 action remain outside this path. `deployment.execution.recovery` progress
 distinguishes this verification from acquiring the Lease.
+The separate dev `resume-acceptance` operation reads the failed report in
+`deployment/reports/`, active proof and immutable payloads in
+`deployment/preflight/`, `deployment/identity-bindings.json` and exact
+`deployment/rollback/<plan-sha256>/{plan,journal}.json` in the selected store.
+It binds the original admission, six gates and five successful execution
+rechecks to that failed final health gate. Only a complete all-retained upgrade
+can enter this operation. It shares execution ownership, readiness, resource
+and input verification with the normal executor. Successful cleanup precedes
+publication and readback of a distinct
+`deployment/recovery/acceptance-<unique>/verification.json` receipt.
+See [the recovery procedure](deployment-operations.md#resume-failed-dev-acceptance-for-a-retained-upgrade).
+
 Failed cleanup reports NO-GO and retains any existing local fence/owner record;
 an unconfirmed Lease acquisition can leave only cluster ownership before local
 evidence exists. Crashes that bypass cleanup and older retained fences require original-owner

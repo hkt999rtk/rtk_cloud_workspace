@@ -312,7 +312,7 @@ type Journal struct {
 // Execute requires the current plan, real qualification and a private rollback
 // root. It never automatically reverts schema, PKI state or a concurrent update.
 func (p *Plan) Execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, phaseFences ...PhaseFence) (resultErr error) {
-	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, false, phaseFences...)
+	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, false, "", phaseFences...)
 }
 
 // ExecuteResumable continues only recorded, successful resource writes of the
@@ -320,10 +320,22 @@ func (p *Plan) Execute(ctx context.Context, backend Backend, expectedDigest, pri
 // or business transaction. An uncertain in-flight write always needs separate
 // reconciliation; an absent owner never authorizes adoption or recreation.
 func (p *Plan) ExecuteResumable(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, phaseFences ...PhaseFence) error {
-	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, true, phaseFences...)
+	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, true, "", phaseFences...)
 }
 
-func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, resumable bool, phaseFences ...PhaseFence) (resultErr error) {
+// ResumeRetainedAcceptance has no apply path. Its caller verifies original
+// admission and publishes separate evidence only after ownership cleanup.
+func (p *Plan) ResumeRetainedAcceptance(ctx context.Context, backend Backend, planSHA, journalSHA, root string, fence, accept func(context.Context, *Plan) error) error {
+	if p == nil || p.Version != Version || p.Operation != "upgrade" || p.Environment == "" || p.Stack != "video-cloud-"+p.Environment || journalSHA == "" || planSHA != p.SHA256() || !filepath.IsAbs(root) {
+		return existingExecutionEvidenceBlocker()
+	}
+	if _, err := p.retainedEvidence(filepath.Join(root, "deployment", "rollback", planSHA), journalSHA); err != nil {
+		return err
+	}
+	return p.execute(ctx, backend, planSHA, root, fence, fence, accept, false, journalSHA)
+}
+
+func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, resumable bool, failedJournalSHA string, phaseFences ...PhaseFence) (resultErr error) {
 	if expectedDigest == "" || expectedDigest != p.SHA256() {
 		return blocked("deployment.plan", "", "reviewed plan digest does not match", "repeat preflight and use its exact plan SHA-256")
 	}
@@ -390,8 +402,10 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			admission = p.recordedTarget(prior.journal)
 		}
 	}
-	if err := admission.Admit(ctx, backend); err != nil {
-		return err
+	if failedJournalSHA == "" {
+		if err := admission.Admit(ctx, backend); err != nil {
+			return err
+		}
 	}
 	if err := finishProgress(true); err != nil {
 		return err
@@ -537,9 +551,9 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			}
 			return p.saveAcceptedTargetVerification(privateRoot, fresh.journalRaw, owner, false)
 		}
-	} else if !errors.Is(journalErr, os.ErrNotExist) || !errors.Is(planErr, os.ErrNotExist) {
+	} else if failedJournalSHA != "" || !errors.Is(journalErr, os.ErrNotExist) || !errors.Is(planErr, os.ErrNotExist) {
 		emitProgress("", "recovery")
-		evidence, err := p.acceptedRetainEvidence(directory)
+		evidence, err := p.retainedEvidence(directory, failedJournalSHA)
 		if err != nil {
 			return err
 		}
@@ -556,7 +570,11 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			if err := lease.Check(ctx); err != nil {
 				return blocked("deployment.execution.lease", "", "execution ownership changed during retained-target revalidation", "review actual state and preserve the original accepted execution evidence")
 			}
-			if outcome, err := p.ReconcileOutcome(ctx, backend, evidence.journal); err != nil {
+			if failedJournalSHA != "" {
+				if err := p.verifyJournalTarget(ctx, backend, evidence.journal); err != nil {
+					return err
+				}
+			} else if outcome, err := p.ReconcileOutcome(ctx, backend, evidence.journal); err != nil {
 				return err
 			} else if outcome != "accepted-target" {
 				return existingExecutionEvidenceBlocker()
@@ -593,7 +611,7 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 		if err := check(); err != nil {
 			return err
 		}
-		fresh, err := p.acceptedRetainEvidence(directory)
+		fresh, err := p.retainedEvidence(directory, failedJournalSHA)
 		if err != nil || !bytes.Equal(evidence.planRaw, fresh.planRaw) || !bytes.Equal(evidence.journalRaw, fresh.journalRaw) {
 			return existingExecutionEvidenceBlocker()
 		}
@@ -611,6 +629,9 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 		}
 		if p.SHA256() != expectedDigest {
 			return blocked("deployment.inputs", "", "reviewed plan changed before retained-target verification was recorded", "repeat qualification and preserve the original accepted execution evidence")
+		}
+		if failedJournalSHA != "" {
+			return finishProgress(true)
 		}
 		if err := p.saveAcceptedTargetVerification(privateRoot, evidence.journalRaw, owner, true); err != nil {
 			return err
@@ -968,12 +989,12 @@ type retainedExecutionEvidence struct {
 }
 
 func existingExecutionEvidenceBlocker() error {
-	return blocked("deployment.recovery", "", "this plan already has execution evidence that cannot be revalidated as a complete accepted retained target", "inspect the private journal and produce a newly qualified plan; never overwrite or continue an earlier partial execution")
+	return blocked("deployment.recovery", "", "this plan already has execution evidence that cannot be revalidated as a complete accepted retained target", "inspect the private journal and qualify recovery separately; preserve partial execution evidence")
 }
 
-// Only an exact, already accepted all-retain plan may be checked again. This
-// proves a current outcome without changing the original execution's evidence.
-func (p *Plan) acceptedRetainEvidence(directory string) (retainedExecutionEvidence, error) {
+// Ordinary execution still requires a previously accepted target. Only the
+// separate acceptance command supplies a reviewed failed journal hash.
+func (p *Plan) retainedEvidence(directory, failedJournalSHA string) (retainedExecutionEvidence, error) {
 	var evidence retainedExecutionEvidence
 	if len(p.Resources) == 0 {
 		return evidence, existingExecutionEvidenceBlocker()
@@ -999,10 +1020,27 @@ func (p *Plan) acceptedRetainEvidence(directory string) (retainedExecutionEviden
 	}
 	var extra any
 	canonicalJournal, encodeErr := json.Marshal(evidence.journal)
-	if decoder.Decode(&extra) != io.EOF || encodeErr != nil || !bytes.Equal(journalRaw, canonicalJournal) || !evidence.journal.Accepted || !evidence.journal.AcceptanceStarted || evidence.journal.PlanSHA256 != p.SHA256() || evidence.journal.Failed != "" || evidence.journal.InFlight != "" || len(evidence.journal.Completed) != len(p.Resources) || len(evidence.journal.Owners) != len(p.Resources) {
+	if decoder.Decode(&extra) != io.EOF || encodeErr != nil || !bytes.Equal(journalRaw, canonicalJournal) || !evidence.journal.AcceptanceStarted || evidence.journal.PlanSHA256 != p.SHA256() || evidence.journal.InFlight != "" || len(evidence.journal.Completed) != len(p.Resources) || len(evidence.journal.Owners) != len(p.Resources) {
 		return evidence, existingExecutionEvidenceBlocker()
 	}
 	evidence.planRaw, evidence.journalRaw = planRaw, journalRaw
+	j := evidence.journal
+	if failedJournalSHA == "" {
+		if !j.Accepted || j.Failed != "" {
+			return evidence, existingExecutionEvidenceBlocker()
+		}
+	} else {
+		if j.Accepted || j.Failed != "deployment.post-deploy" || len(j.RejectedCreates) != 0 || fmt.Sprintf("%x", sha256.Sum256(journalRaw)) != failedJournalSHA {
+			return evidence, existingExecutionEvidenceBlocker()
+		}
+		seen := map[string]bool{}
+		for i, r := range p.Resources {
+			if r.ID == "" || seen[r.ID] || r.UID == "" || j.Completed[i] != r.ID || j.Owners[r.ID] != r.UID {
+				return evidence, existingExecutionEvidenceBlocker()
+			}
+			seen[r.ID] = true
+		}
+	}
 	return evidence, nil
 }
 
@@ -1101,23 +1139,8 @@ func (p *Plan) ReconcileOutcome(ctx context.Context, backend Backend, journal Jo
 		if !journal.AcceptanceStarted || journal.Failed != "" || len(seen) != len(p.Resources) {
 			return "", errors.New("complete accepted execution evidence required")
 		}
-		for _, r := range p.Resources {
-			if err := backend.Wait(ctx, r); err != nil {
-				return "", blocked("deployment.recovery", r.ID, "accepted target is no longer ready", "repair and reverify actual target health while retaining ownership fences")
-			}
-			current, err := backend.Read(ctx, r.ID)
-			if r.Action == "retire" {
-				if err != nil || current != nil {
-					return "", preserveReadBlocker(err, blocked("deployment.drift", r.ID, "retired resource is present or unreadable", "retain fences; never remove a concurrent replacement owner"))
-				}
-			} else if err != nil || current == nil || journal.Owners[r.ID] == "" || (r.UID != "" && journal.Owners[r.ID] != r.UID) || String(Map(current["metadata"])["uid"]) != journal.Owners[r.ID] || !Matches(r.Desired, current) {
-				return "", preserveReadBlocker(err, blocked("deployment.drift", r.ID, "accepted target or ownership changed", "retain fences and requalify the actual target; never overwrite a concurrent owner"))
-			}
-			if r.Action == "retain" {
-				if _, err := r.Body(current); err != nil {
-					return "", err
-				}
-			}
+		if err := p.verifyJournalTarget(ctx, backend, journal); err != nil {
+			return "", err
 		}
 		return "accepted-target", nil
 	}
@@ -1134,6 +1157,33 @@ func (p *Plan) ReconcileOutcome(ctx context.Context, backend Backend, journal Jo
 		}
 	}
 	return "no-resource-writes", nil
+}
+
+// Both accepted-target revalidation and explicit all-retain recovery
+// require current readiness, exact original owners, desired state and baselines.
+func (p *Plan) verifyJournalTarget(ctx context.Context, backend Backend, journal Journal) error {
+	for _, r := range p.Resources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := backend.Wait(ctx, r); err != nil {
+			return blocked("deployment.recovery", r.ID, "recorded target is no longer ready", "repair and reverify actual target health while retaining ownership fences")
+		}
+		current, err := backend.Read(ctx, r.ID)
+		if r.Action == "retire" {
+			if err != nil || current != nil {
+				return preserveReadBlocker(err, blocked("deployment.drift", r.ID, "retired resource is present or unreadable", "retain fences; never remove a concurrent replacement owner"))
+			}
+		} else if err != nil || current == nil || journal.Owners[r.ID] == "" || (r.UID != "" && journal.Owners[r.ID] != r.UID) || String(Map(current["metadata"])["uid"]) != journal.Owners[r.ID] || !Matches(r.Desired, current) {
+			return preserveReadBlocker(err, blocked("deployment.drift", r.ID, "recorded target or ownership changed", "retain fences and requalify the actual target; never overwrite a concurrent owner"))
+		}
+		if r.Action == "retain" {
+			if _, err := r.Body(current); err != nil {
+				return err
+			}
+		}
+	}
+	return ctx.Err()
 }
 
 func (p *Plan) Verify(ctx context.Context, backend Backend) error {
