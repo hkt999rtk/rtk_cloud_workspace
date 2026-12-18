@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -105,7 +106,7 @@ func TestPKIDoctorAggregatesIndependentOwners(t *testing.T) {
 	r := &maintenanceRuntime{cfg: deploymentConfig{Environment: "dev", Values: map[string]string{"CLOUD_STACK_NAME": "video-cloud-dev", "PKI_STATE_LEASE_DURATION": "30s", "OTA_SERVICE_REGISTRATION_ENABLED": "true", "WEBRTC_SERVICE_REGISTRATION_ENABLED": "true", "VIDEO_STORAGE_SERVICE_REGISTRATION_ENABLED": "true"}}}
 	binding := &environmentCustodyBinding{Generation: generation, ServiceRootSHA256: root}
 	sources := map[string]M{}
-	inv := doctorInventory{generation: generation, now: now, leases: map[string]M{}}
+	inv := doctorInventory{generation: generation, now: now, leaseDate: now, leases: map[string]M{}}
 	for _, name := range registrationRenewalWorkloads(r.cfg.Values) {
 		prefix := "dev/" + generation + "/" + name
 		uid := "pod-" + name
@@ -142,9 +143,51 @@ func TestPKIDoctorAggregatesIndependentOwners(t *testing.T) {
 	if err := check(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	failing = true
+	// A client behind the cluster must not reject every fresh renewal.
+	inv.now = now.Add(-4 * time.Second)
+	if err := check(t.Context()); err != nil {
+		t.Fatalf("local clock four seconds behind: %v", err)
+	}
+	// A fast client would see every current owner as already expired.
+	inv.now = now.Add(35 * time.Second)
+	if err := check(t.Context()); err != nil {
+		t.Fatalf("fast local clock: %v", err)
+	}
 	k := "Lease/" + ns + "/" + environmentCustodyLeaseName("dev/"+generation+"/video-cloud-webrtcservice", "/state/client.json")
 	spec := deploymentplan.Map(inv.leases[k]["spec"])
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration
+		ok     bool
+	}{
+		{"covers last full second", -29 * time.Second, true},
+		{"expires during sampled second", -29*time.Second - time.Nanosecond, false},
+		{"exactly expired", -30 * time.Second, false},
+		{"genuinely stale", -32 * time.Second, false},
+		{"future within skew", 4 * time.Second, true},
+		{"future boundary", 10 * time.Second, true},
+		{"future outside tolerance", 10*time.Second + time.Nanosecond, false},
+	} {
+		// A slow local clock would accept the expired samples.
+		inv.now = now.Add(-4 * time.Second)
+		spec["renewTime"] = now.Add(tc.offset).Format(time.RFC3339Nano)
+		err := check(t.Context())
+		if (err == nil) != tc.ok || err != nil && !strings.Contains(err.Error(), "LEASE_STALE_OR_INVALID") {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+	}
+	inv.now = now
+	spec["renewTime"] = "malformed"
+	if e := check(t.Context()); e == nil || !strings.Contains(e.Error(), "LEASE_STALE_OR_INVALID") {
+		t.Fatal(e)
+	}
+	spec["renewTime"] = now.Format(time.RFC3339Nano)
+	spec["leaseDurationSeconds"] = float64(31)
+	if e := check(t.Context()); e == nil || !strings.Contains(e.Error(), "LEASE_STALE_OR_INVALID") {
+		t.Fatal(e)
+	}
+	spec["leaseDurationSeconds"] = float64(30)
+	failing = true
 	spec["renewTime"] = now.Add(-30 * time.Second).Format(time.RFC3339Nano)
 	err := check(t.Context())
 	if err == nil || strings.Contains(err.Error(), "private") {
@@ -156,6 +199,7 @@ func TestPKIDoctorAggregatesIndependentOwners(t *testing.T) {
 		}
 	}
 	failing = false
+	spec["renewTime"] = now.Add(4 * time.Second).Format(time.RFC3339Nano)
 	spec["holderIdentity"] = "wrong:holder"
 	if err = check(t.Context()); err == nil || !strings.Contains(err.Error(), "LEASE_HOLDER_MISMATCH") {
 		t.Fatal(err)
@@ -342,7 +386,7 @@ func TestPKIDoctorPublishedServerAndSharedPod(t *testing.T) {
 				lease["holderIdentity"] = "pod1:holder"
 				lease["renewTime"] = now.Format(time.RFC3339Nano)
 			}
-			inv := doctorInventory{generation: digest, now: now, pods: []M{pod}, leases: map[string]M{"Lease/" + ns + "/" + environmentCustodyLeaseName(prefix, "/state/server.json"): {"spec": lease}}}
+			inv := doctorInventory{generation: digest, now: now, leaseDate: now, pods: []M{pod}, leases: map[string]M{"Lease/" + ns + "/" + environmentCustodyLeaseName(prefix, "/state/server.json"): {"spec": lease}}}
 			failTLS := false
 			probed := false
 			r.commandOverride = func(ctx context.Context, in []byte, args ...string) ([]byte, error) {
@@ -382,6 +426,14 @@ func TestPKIDoctorPublishedServerAndSharedPod(t *testing.T) {
 				t.Fatal(e)
 			}
 			failTLS = false
+			lease["renewTime"] = now.Add(11 * time.Second).Format(time.RFC3339Nano)
+			if e := inspect(); e == nil || !strings.Contains(e.Error(), "EXPORT_LEASE_NOT_RELEASED") {
+				t.Fatal(e)
+			}
+			lease["renewTime"] = now.Add(4 * time.Second).Format(time.RFC3339Nano)
+			if e := inspect(); e != nil {
+				t.Fatal(e)
+			}
 			lease["holderIdentity"] = "other:holder"
 			if e := inspect(); e == nil || !strings.Contains(e.Error(), "EXPORT_LEASE_NOT_RELEASED") {
 				t.Fatal(e)
@@ -462,8 +514,13 @@ func TestPKIDoctorStopsAtSharedFailureAndPreservesReadOnlyMode(t *testing.T) {
 }
 
 func TestPKIDoctorSnapshotRequiresBothInventories(t *testing.T) {
-	for _, failure := range []string{"pods", "leases.coordination.k8s.io", ""} {
-		r := &maintenanceRuntime{}
+	stamp := time.Now().UTC().Truncate(time.Second).Add(4 * time.Second)
+	backend := doctorClockFixture(t, http.StatusOK, stamp.Format(http.TimeFormat))
+	for _, failure := range []string{"pods", "leases.coordination.k8s.io", "lease-clock", ""} {
+		r := &maintenanceRuntime{backend: backend}
+		if failure == "lease-clock" {
+			r.backend.KubeconfigContent = nil
+		}
 		var reads []string
 		r.commandOverride = func(_ context.Context, _ []byte, args ...string) ([]byte, error) {
 			kind := args[1]
@@ -477,11 +534,15 @@ func TestPKIDoctorSnapshotRequiresBothInventories(t *testing.T) {
 			return []byte(`{"items":[{"kind":"Lease","metadata":{"namespace":"ns","name":"original"}}]}`), nil
 		}
 		inv, err := r.doctorSnapshot(t.Context(), "generation", true)
-		if failure != "" {
+		if failure == "lease-clock" {
+			if err == nil || !strings.Contains(err.Error(), "LEASE_CLOCK_UNAVAILABLE") || len(inv.pods) != 0 || len(inv.leases) != 0 {
+				t.Fatal(err, inv)
+			}
+		} else if failure != "" {
 			if err == nil || !strings.Contains(err.Error(), "step="+failure) || len(inv.pods) != 0 || reads[len(reads)-1] != failure {
 				t.Fatal(failure, reads, err)
 			}
-		} else if err != nil || len(inv.pods) != 1 || inv.leases["Lease/ns/original"] == nil || inv.generation != "generation" || !inv.maintain || inv.now.IsZero() {
+		} else if err != nil || len(inv.pods) != 1 || inv.leases["Lease/ns/original"] == nil || inv.generation != "generation" || !inv.maintain || inv.now.IsZero() || !inv.leaseDate.Equal(stamp) {
 			t.Fatal(inv, err)
 		}
 	}
