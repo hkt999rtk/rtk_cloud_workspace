@@ -241,7 +241,6 @@ func TestRetainedAcceptanceIsolatedCommand(t *testing.T) {
 	writeSyntheticPreflightJSON(t, filepath.Join(dir, "plan.json"), p)
 	writeSyntheticPreflightJSON(t, filepath.Join(dir, "journal.json"), j)
 	fake := t.TempDir()
-	writeSyntheticPreflightJSON(t, filepath.Join(fake, "service"), obj)
 	python, err := exec.LookPath("python3")
 	if err != nil {
 		t.Fatal(err)
@@ -255,8 +254,10 @@ if a[0]=="get":
  k=a[1]
  if k=="Lease":
   if lease.exists(): print(lease.read_text())
- elif k=="Service":print((root/"service").read_text())
- elif k=="namespace":print(json.dumps({"items":[{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"video-cloud-dev-platform","uid":"ns"}}]}))
+ elif k=="Service":sys.exit(4) # already covered by the full inventory
+ elif k=="namespace":
+  with (root/"inventories").open("a") as log:log.write("1")
+  print(json.dumps({"items":[{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"video-cloud-dev-platform","uid":"ns"}}]}))
  elif k.startswith("deployment,"):print(json.dumps({"items":[json.loads((root/"service").read_text())]}))
  elif k.startswith("clusterrole,") or k=="validatingwebhookconfiguration":print('{"items":[]}')
  else:sys.exit(2)
@@ -282,8 +283,16 @@ else:sys.exit(3)
 	t.Setenv("PATH", fake+string(os.PathListSeparator)+os.Getenv("PATH"))
 	args := []string{"--environment", "dev", "--workspace", cfg.Workspace, "--confirm", stack, "--plan-sha256", sha, "--journal-sha256", deploymentplan.Digest(j), "--failed-report", report}
 	calls := 0
-	for _, pass := range []bool{false, true} {
-		err := runRetainedAcceptanceWithCheck(args, func(ctx context.Context, target *compiledEnvironmentDeployment) error {
+	for _, mode := range []string{"health-failed", "drift", "pass"} {
+		pass := mode == "pass"
+		writeSyntheticPreflightJSON(t, filepath.Join(fake, "service"), obj)
+		if err := os.WriteFile(filepath.Join(fake, "inventories"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		err := runRetainedAcceptanceWithCheck(args, func(ctx context.Context, target *compiledEnvironmentDeployment, live []deploymentplan.Object) error {
+			if len(live) != 2 || deploymentplan.ID(live[1]) != target.Plan.Resources[0].ID {
+				t.Fatal("missing same-phase workload collection")
+			}
 			calls++
 			if target.Proof != nil || target.Plan.SHA256() != sha {
 				t.Fatal("changed target or deployment authority granted")
@@ -291,13 +300,34 @@ else:sys.exit(3)
 			if _, err := os.Stat(filepath.Join(fake, "lease")); err != nil {
 				t.Fatal(err)
 			}
-			if !pass {
-				return errors.New("simulated health failure")
+			switch mode {
+			case "health-failed":
+				// This Service-only fixture must fail actual workload acceptance
+				// without listing the same inventory a second time.
+				return target.Backend.checkTargetWorkloads(ctx, target.Plan, live)
+			case "drift":
+				changed := deploymentplan.Clone(obj)
+				deploymentplan.Map(changed["spec"])["type"] = "NodePort"
+				writeSyntheticPreflightJSON(t, filepath.Join(fake, "service"), changed)
 			}
 			return nil
 		})
 		if (err == nil) != pass {
-			t.Fatalf("pass=%v: %v", pass, err)
+			t.Fatalf("%s: %v", mode, err)
+		}
+		if mode == "drift" {
+			var blocker *deploymentplan.Blocker
+			if !errors.As(err, &blocker) || blocker.ID != "deployment.drift" || blocker.Resource != deploymentplan.ID(obj) {
+				t.Fatalf("wrong drift rejection: %v", err)
+			}
+		}
+		// One qualification plus one inventory per completed readiness pass.
+		want := 3
+		if mode == "health-failed" {
+			want = 2
+		}
+		if raw, readErr := os.ReadFile(filepath.Join(fake, "inventories")); readErr != nil || len(raw) != want {
+			t.Fatalf("%s: inventories=%d, want %d: %v", mode, len(raw), want, readErr)
 		}
 		paths, _ := filepath.Glob(filepath.Join(store.Root, "deployment", "recovery", "acceptance-*", "verification.json"))
 		if (len(paths) == 1) != pass {
@@ -307,7 +337,7 @@ else:sys.exit(3)
 			t.Fatal("execution locks remain")
 		}
 	}
-	if calls != 2 {
+	if calls != 3 {
 		t.Fatal("unexpected health calls", calls)
 	}
 }

@@ -25,6 +25,7 @@ import (
 )
 
 type environmentKubernetesBackend struct {
+	parallelRetained        bool
 	Store                   secretStore
 	KubeconfigContent       []byte
 	RolloutTimeout          time.Duration
@@ -44,6 +45,13 @@ func (b environmentKubernetesBackend) nativeEnvironmentBackend() environmentKube
 // Deployment mutations retain the plan's dependency and phase ordering.
 func (b environmentKubernetesBackend) AdmissionConcurrency() int {
 	return environmentDeploymentCheckConcurrency
+}
+
+func (b environmentKubernetesBackend) RetainedCheckConcurrency() int {
+	if b.parallelRetained {
+		return environmentDeploymentCheckConcurrency
+	}
+	return 1
 }
 
 func (b environmentKubernetesBackend) AdmissionProgress(ctx context.Context, checked, total int) {
@@ -620,10 +628,14 @@ func (b environmentKubernetesBackend) Wait(ctx context.Context, resource deploym
 		if b.RolloutTimeout <= 0 {
 			return &deploymentplan.Blocker{ID: "deployment.configuration.rollout-timeout", Resource: resource.ID, Cause: "a positive shared rollout timeout is required", Next: "set DEPLOYMENT_ROLLOUT_TIMEOUT_SECONDS in the common architecture configuration and repeat full preflight"}
 		}
-		restore := environmentExecutionWaitProgress(ctx, resource.Phase)
+		// Concurrent waits share the recovery stage. Per-resource display
+		// changes could restore another worker's stage or spawn extra GETs.
+		if !b.parallelRetained {
+			restore := environmentExecutionWaitProgress(ctx, resource.Phase)
+			defer func() { restore(resultErr) }()
+		}
 		// Explicit returns replace this value; a panic cannot report readiness OK.
 		resultErr = errors.New("resource readiness wait did not complete")
-		defer func() { restore(resultErr) }()
 		defer func() { resultErr = environmentRolloutFailure(ctx, resource, resultErr, b.RolloutTimeout) }()
 	}
 	waitTimeout := fmt.Sprintf("--timeout=%ds", int64(b.RolloutTimeout/time.Second))

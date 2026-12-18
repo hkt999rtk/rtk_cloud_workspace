@@ -218,24 +218,49 @@ func (p *Plan) admitParallel(ctx context.Context, backend Backend, parallel Para
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	workers := min(concurrency, maxAdmissionConcurrency, len(p.Resources))
 	parallel.AdmissionProgress(ctx, 0, len(p.Resources))
-	if workers == 0 {
-		return nil
+	return p.parallelChecks(ctx, concurrency, func(r Resource) error {
+		return admitResource(ctx, backend, r)
+	}, func(completed int) { parallel.AdmissionProgress(ctx, completed, len(p.Resources)) })
+}
+
+// Dispatch a bounded prefix in plan order and join all started checks before
+// returning. Only the coordinator reports progress or selects a failure.
+func (p *Plan) parallelChecks(ctx context.Context, concurrency int, check func(Resource) error, progress func(int)) error {
+	workers := min(concurrency, MaxCheckConcurrency, len(p.Resources))
+	if len(p.Resources) == 0 {
+		return ctx.Err()
+	}
+	if concurrency <= 1 {
+		for i, r := range p.Resources {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			err := check(r)
+			if progress != nil {
+				progress(i + 1)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return ctx.Err()
 	}
 	type result struct {
 		index int
 		err   error
 	}
 	jobs := make(chan int)
-	results := make(chan result, workers)
+	// A worker must hand its result to the coordinator before taking
+	// another job. A buffered failure could otherwise let it keep working.
+	results := make(chan result)
 	var joined sync.WaitGroup
 	for worker := 0; worker < workers; worker++ {
 		joined.Add(1)
 		go func() {
 			defer joined.Done()
 			for index := range jobs {
-				results <- result{index, admitResource(ctx, backend, p.Resources[index])}
+				results <- result{index, check(p.Resources[index])}
 			}
 		}()
 	}
@@ -268,7 +293,9 @@ func (p *Plan) admitParallel(ctx context.Context, backend Backend, parallel Para
 			errorsByIndex[finished.index] = finished.err
 			failed = failed || finished.err != nil
 			// Callbacks run only in the caller, after one check settles.
-			parallel.AdmissionProgress(ctx, completed, len(p.Resources))
+			if progress != nil {
+				progress(completed)
+			}
 		case <-cancelled:
 			cancelled = nil
 		}
@@ -325,14 +352,18 @@ func (p *Plan) ExecuteResumable(ctx context.Context, backend Backend, expectedDi
 
 // ResumeRetainedAcceptance has no apply path. Its caller verifies original
 // admission and publishes separate evidence only after ownership cleanup.
-func (p *Plan) ResumeRetainedAcceptance(ctx context.Context, backend Backend, planSHA, journalSHA, root string, fence, accept func(context.Context, *Plan) error) error {
+func (p *Plan) ResumeRetainedAcceptance(ctx context.Context, backend Backend, planSHA, journalSHA, root string, inventory PhaseFence, accept func(context.Context, *Plan) error) error {
 	if p == nil || p.Version != Version || p.Operation != "upgrade" || p.Environment == "" || p.Stack != "video-cloud-"+p.Environment || journalSHA == "" || planSHA != p.SHA256() || !filepath.IsAbs(root) {
 		return existingExecutionEvidenceBlocker()
 	}
 	if _, err := p.retainedEvidence(filepath.Join(root, "deployment", "rollback", planSHA), journalSHA); err != nil {
 		return err
 	}
-	return p.execute(ctx, backend, planSHA, root, fence, fence, accept, false, journalSHA)
+	qualify := func(ctx context.Context, plan *Plan) error {
+		_, err := inventory(ctx, plan)
+		return err
+	}
+	return p.execute(ctx, backend, planSHA, root, qualify, qualify, accept, false, journalSHA, inventory)
 }
 
 func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, resumable bool, failedJournalSHA string, phaseFences ...PhaseFence) (resultErr error) {
@@ -561,8 +592,30 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if p.SHA256() != expectedDigest || fence(ctx, p) != nil || p.SHA256() != expectedDigest {
-				return blocked("deployment.inputs", "", "reviewed inputs changed during retained-target revalidation", "repeat qualification and preserve the original accepted execution evidence")
+			inputsChanged := blocked("deployment.inputs", "", "reviewed inputs changed during retained-target revalidation", "repeat qualification and preserve the original accepted execution evidence")
+			if p.SHA256() != expectedDigest {
+				return inputsChanged
+			}
+			var observed map[string]Object
+			var fenceErr error
+			if failedJournalSHA != "" {
+				// Only this all-retain path can wait concurrently. Take the
+				// snapshot after every wait settles, on each side of acceptance.
+				if err := lease.Check(ctx); err != nil {
+					return blocked("deployment.execution.lease", "", "execution ownership changed before retained readiness checks", "preserve the original execution evidence")
+				}
+				if err := p.waitRetained(ctx, backend); err != nil {
+					return err
+				}
+				if p.SHA256() != expectedDigest {
+					return inputsChanged
+				}
+				observed, fenceErr = phaseFences[0](ctx, p)
+			} else {
+				fenceErr = fence(ctx, p)
+			}
+			if fenceErr != nil || p.SHA256() != expectedDigest {
+				return inputsChanged
 			}
 			if err := ctx.Err(); err != nil {
 				return err
@@ -571,7 +624,7 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 				return blocked("deployment.execution.lease", "", "execution ownership changed during retained-target revalidation", "review actual state and preserve the original accepted execution evidence")
 			}
 			if failedJournalSHA != "" {
-				if err := p.verifyJournalTarget(ctx, backend, evidence.journal); err != nil {
+				if err := p.checkRetained(ctx, backend, evidence.journal, observed); err != nil {
 					return err
 				}
 			} else if outcome, err := p.ReconcileOutcome(ctx, backend, evidence.journal); err != nil {
@@ -1159,31 +1212,73 @@ func (p *Plan) ReconcileOutcome(ctx context.Context, backend Backend, journal Jo
 	return "no-resource-writes", nil
 }
 
-// Both accepted-target revalidation and explicit all-retain recovery
-// require current readiness, exact original owners, desired state and baselines.
+// Concurrent dry runs alone do not imply concurrency-safe readiness waits.
+type ParallelRetainedBackend interface {
+	RetainedCheckConcurrency() int
+}
+
+func retainedConcurrency(backend Backend) int {
+	if b, ok := backend.(ParallelRetainedBackend); ok {
+		return b.RetainedCheckConcurrency()
+	}
+	return 1
+}
+
+func waitJournalResource(ctx context.Context, backend Backend, r Resource) error {
+	if err := backend.Wait(ctx, r); err != nil {
+		return blocked("deployment.recovery", r.ID, "recorded target is no longer ready", "repair and reverify actual target health while retaining ownership fences")
+	}
+	return nil
+}
+
+func (p *Plan) waitRetained(ctx context.Context, backend Backend) error {
+	return p.parallelChecks(ctx, retainedConcurrency(backend), func(r Resource) error {
+		return waitJournalResource(ctx, backend, r)
+	}, nil)
+}
+
+func (p *Plan) checkRetained(ctx context.Context, backend Backend, journal Journal, observed map[string]Object) error {
+	return p.parallelChecks(ctx, retainedConcurrency(backend), func(r Resource) error {
+		return checkJournalResource(ctx, backend, journal, r, observed)
+	}, nil)
+}
+
+// General reconciliation may include retirements and writes. Keep its
+// resource-by-resource readiness and independent read ordering.
 func (p *Plan) verifyJournalTarget(ctx context.Context, backend Backend, journal Journal) error {
 	for _, r := range p.Resources {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := backend.Wait(ctx, r); err != nil {
-			return blocked("deployment.recovery", r.ID, "recorded target is no longer ready", "repair and reverify actual target health while retaining ownership fences")
+		if err := waitJournalResource(ctx, backend, r); err != nil {
+			return err
 		}
-		current, err := backend.Read(ctx, r.ID)
-		if r.Action == "retire" {
-			if err != nil || current != nil {
-				return preserveReadBlocker(err, blocked("deployment.drift", r.ID, "retired resource is present or unreadable", "retain fences; never remove a concurrent replacement owner"))
-			}
-		} else if err != nil || current == nil || journal.Owners[r.ID] == "" || (r.UID != "" && journal.Owners[r.ID] != r.UID) || String(Map(current["metadata"])["uid"]) != journal.Owners[r.ID] || !Matches(r.Desired, current) {
-			return preserveReadBlocker(err, blocked("deployment.drift", r.ID, "recorded target or ownership changed", "retain fences and requalify the actual target; never overwrite a concurrent owner"))
-		}
-		if r.Action == "retain" {
-			if _, err := r.Body(current); err != nil {
-				return err
-			}
+		if err := checkJournalResource(ctx, backend, journal, r, nil); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()
+}
+
+func checkJournalResource(ctx context.Context, backend Backend, journal Journal, r Resource, observed map[string]Object) error {
+	current, found := observed[r.ID]
+	var err error
+	if !found {
+		current, err = backend.Read(ctx, r.ID)
+	}
+	if r.Action == "retire" {
+		if err != nil || current != nil {
+			return preserveReadBlocker(err, blocked("deployment.drift", r.ID, "retired resource is present or unreadable", "retain fences; never remove a concurrent replacement owner"))
+		}
+	} else if err != nil || current == nil || journal.Owners[r.ID] == "" || (r.UID != "" && journal.Owners[r.ID] != r.UID) || String(Map(current["metadata"])["uid"]) != journal.Owners[r.ID] || !Matches(r.Desired, current) {
+		return preserveReadBlocker(err, blocked("deployment.drift", r.ID, "recorded target or ownership changed", "retain fences and requalify the actual target; never overwrite a concurrent owner"))
+	}
+	if r.Action == "retain" {
+		if _, err := r.Body(current); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (p *Plan) Verify(ctx context.Context, backend Backend) error {

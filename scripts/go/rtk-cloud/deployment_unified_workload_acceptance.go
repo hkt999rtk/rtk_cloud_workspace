@@ -20,11 +20,24 @@ import (
 // Use the execution's frozen API identity and complete native inventory. This
 // verifies runtime workloads, not PKI or representative business acceptance.
 func (b environmentKubernetesBackend) CheckTargetWorkloads(ctx context.Context, plan *deploymentplan.Plan) error {
+	return b.checkTargetWorkloads(ctx, plan, nil)
+}
+
+func (b environmentKubernetesBackend) checkTargetWorkloads(ctx context.Context, plan *deploymentplan.Plan, initial []deploymentplan.Object) error {
 	if plan == nil || plan.Environment != b.Store.Environment || plan.Operation == "scoped" {
 		return targetWorkloadBlocker("", "complete selected environment plan required")
 	}
 	return waitTargetWorkloadReadiness(ctx, b.RolloutTimeout, time.Second, func(ctx context.Context) error {
-		objects, err := b.TargetWorkloadInventory(ctx, plan)
+		// Consume the post-wait collection once. A retry must observe live
+		// Pods and controllers again, including OnDelete revision evidence.
+		objects := initial
+		initial = nil
+		var err error
+		if objects == nil {
+			objects, err = b.TargetWorkloadInventory(ctx, plan)
+		} else {
+			objects, err = appendOnDeleteInitRevisions(ctx, plan, objects, b.Read)
+		}
 		if err != nil {
 			return targetWorkloadBlocker("", "complete native workload inventory is unavailable")
 		}

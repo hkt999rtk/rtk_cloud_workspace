@@ -58,7 +58,7 @@ func (b environmentKubernetesBackend) waitJobTerminal(ctx context.Context, resou
 func (b environmentKubernetesBackend) waitWithRolloutProgress(ctx context.Context, resource deploymentplan.Resource, wait func() error) error {
 	_, reporting := ctx.Value(environmentProgressKey{}).(*environmentProgress)
 	kind := deploymentplan.String(resource.Desired["kind"])
-	if !reporting || resource.Action == "retire" || kind != "Deployment" && kind != "StatefulSet" && kind != "DaemonSet" {
+	if b.parallelRetained || !reporting || resource.Action == "retire" || kind != "Deployment" && kind != "StatefulSet" && kind != "DaemonSet" {
 		return wait()
 	}
 	observations, cancel := context.WithCancel(ctx)

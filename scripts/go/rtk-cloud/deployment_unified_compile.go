@@ -627,6 +627,12 @@ func environmentFenceFailure(err error, id, cause string) error {
 }
 
 func (c *compiledEnvironmentDeployment) FenceInventory(ctx context.Context, plan *deploymentplan.Plan) (map[string]deploymentplan.Object, error) {
+	return c.fenceInventory(ctx, plan, nil)
+}
+
+// Keep the exact collection for a same-phase workload probe. The indexed
+// observations can also contain individual owner lookups outside that list.
+func (c *compiledEnvironmentDeployment) fenceInventory(ctx context.Context, plan *deploymentplan.Plan, collection *[]deploymentplan.Object) (map[string]deploymentplan.Object, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -735,6 +741,9 @@ func (c *compiledEnvironmentDeployment) FenceInventory(ctx context.Context, plan
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if collection != nil {
+		*collection = live
 	}
 	return observed, nil
 }
