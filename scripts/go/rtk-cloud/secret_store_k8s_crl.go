@@ -181,14 +181,18 @@ func verifyMountedPKICRLManifestsAt(kubeconfig, namespace, environment string, d
 								entry.Backend = setting.Value
 							}
 						}
+						var batch *devHealthChecks
+						if entry.Backend == "openbao" && len(runtimes) > 0 && runtimes[0] != nil {
+							batch = runtimes[0].devHealth
+						}
 						check := func() error {
-							if err := verifyLivePKICRLEvidence(kubeconfig, namespace, environment, target, spec.container, entry, validUntil, runtimes...); err != nil {
+							if err := checkLivePKICRLEvidence(kubeconfig, namespace, environment, target, spec.container, entry, validUntil, batch, runtimes...); err != nil {
 								return fmt.Errorf("%s issuer %s: %w", spec.setting, entry.Issuer.ID, err)
 							}
 							return nil
 						}
-						if entry.Backend == "openbao" && len(runtimes) > 0 && runtimes[0] != nil && runtimes[0].devHealth != nil {
-							runtimes[0].devHealth.submit(runtimes[0].ctx, check)
+						if batch != nil {
+							batch.submitCRL(runtimes[0].ctx, target, check)
 						} else if err := check(); err != nil {
 							return err
 						}
@@ -398,6 +402,10 @@ func custodyCRLReadFailure(err error) error {
 // The selected durable state is checked against the registry's latest signed CRL
 // and the exact workload receipt. A valid ConfigMap alone is not acceptance.
 func verifyLivePKICRLEvidence(kubeconfig, namespace, environment, target, container string, entry livePKICRLManifestEntry, validUntil time.Time, runtimes ...*deploymentCheckRuntime) error {
+	return checkLivePKICRLEvidence(kubeconfig, namespace, environment, target, container, entry, validUntil, nil, runtimes...)
+}
+
+func checkLivePKICRLEvidence(kubeconfig, namespace, environment, target, container string, entry livePKICRLManifestEntry, validUntil time.Time, batch *devHealthChecks, runtimes ...*deploymentCheckRuntime) error {
 	consumer := target
 	// Receipt membership is an enrollment purpose, not a Pod display name.
 	for _, owner := range environmentCreateApplicationOwners() {
@@ -462,23 +470,42 @@ func verifyLivePKICRLEvidence(kubeconfig, namespace, environment, target, contai
 	if !livePKIIssuerIDPattern.MatchString(entry.Issuer.ID) {
 		return fmt.Errorf("CRL issuer ID is invalid")
 	}
-	platformNamespace := "video-cloud-" + environment + "-platform"
-	podsRaw, err := secretCheckKubectl(runtimes, false, "--kubeconfig", kubeconfig, "-n", platformNamespace, "get", "pods", "-l", "app.kubernetes.io/name=postgresql", "-o", "json")
-	var pods livePodList
-	if err != nil || json.Unmarshal(podsRaw, &pods) != nil || len(pods.Items) == 0 || pods.Items[0].Metadata.Name == "" {
-		return secretCheckFailure(err, "cannot read PostgreSQL Pod for CRL receipt verification")
+	key, version := crlACKKey{entry.Issuer.ID, consumer}, crlACKVersion{state.CRL.Digest, state.CRL.Number}
+	if batch != nil && batch.jobs != nil {
+		return batch.expectACK(key, version)
 	}
-	query := fmt.Sprintf(`SELECT json_build_object('digest',digest,'number',number::text,'ack',EXISTS(SELECT 1 FROM pki_crl_acknowledgments a WHERE a.issuer_id=c.issuer_id AND a.digest=c.digest AND a.consumer_id='%s')) FROM pki_crls c WHERE c.issuer_id='%s'::uuid ORDER BY c.number DESC LIMIT 1`, consumer, entry.Issuer.ID)
-	row, err := secretCheckKubectl(runtimes, false, "--kubeconfig", kubeconfig, "-n", platformNamespace, "exec", pods.Items[0].Metadata.Name, "--", "psql", "-U", "postgres", "-d", "video_cloud", "-At", "-c", query)
+	return verifySingleCRLRegistryACK(kubeconfig, environment, key, version, runtimes...)
+}
+
+func verifySingleCRLRegistryACK(kubeconfig, environment string, key crlACKKey, version crlACKVersion, runtimes ...*deploymentCheckRuntime) error {
+	query := fmt.Sprintf(`SELECT json_build_object('digest',digest,'number',number::text,'ack',EXISTS(SELECT 1 FROM pki_crl_acknowledgments a WHERE a.issuer_id=c.issuer_id AND a.digest=c.digest AND a.consumer_id='%s')) FROM pki_crls c WHERE c.issuer_id='%s'::uuid ORDER BY c.number DESC LIMIT 1`, key.Consumer, key.Issuer)
+	row, err := readCRLRegistry(kubeconfig, environment, query, runtimes...)
+	if err != nil {
+		return err
+	}
 	var latest struct {
 		Digest string `json:"digest"`
 		Number string `json:"number"`
 		Ack    bool   `json:"ack"`
 	}
-	if err != nil || json.Unmarshal(bytes.TrimSpace(row), &latest) != nil || latest.Digest != state.CRL.Digest || latest.Number != state.CRL.Number || !latest.Ack {
-		return secretCheckFailure(err, "installed CRL is not the latest acknowledged registry record")
+	if json.Unmarshal(bytes.TrimSpace(row), &latest) != nil || latest.Digest != version.Digest || latest.Number != version.Number || !latest.Ack {
+		return secretCheckFailure(nil, "installed CRL is not the latest acknowledged registry record")
 	}
 	return nil
+}
+
+func readCRLRegistry(kubeconfig, environment, query string, runtimes ...*deploymentCheckRuntime) ([]byte, error) {
+	platformNamespace := "video-cloud-" + environment + "-platform"
+	podsRaw, err := secretCheckKubectl(runtimes, false, "--kubeconfig", kubeconfig, "-n", platformNamespace, "get", "pods", "-l", "app.kubernetes.io/name=postgresql", "-o", "json")
+	var pods livePodList
+	if err != nil || json.Unmarshal(podsRaw, &pods) != nil || len(pods.Items) == 0 || pods.Items[0].Metadata.Name == "" {
+		return nil, secretCheckFailure(err, "cannot read PostgreSQL Pod for CRL receipt verification")
+	}
+	row, err := secretCheckKubectl(runtimes, false, "--kubeconfig", kubeconfig, "-n", platformNamespace, "exec", pods.Items[0].Metadata.Name, "--", "psql", "-U", "postgres", "-d", "video_cloud", "-At", "-c", query)
+	if err != nil {
+		return nil, secretCheckFailure(err, "installed CRL is not the latest acknowledged registry record")
+	}
+	return row, nil
 }
 
 func livePKICRLStateOnPVC(deployment liveDeployment, containerName, path string) bool {

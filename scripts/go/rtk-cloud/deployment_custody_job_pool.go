@@ -18,23 +18,55 @@ type environmentCustodyJobHandle struct {
 // One operation owns the helpers; only recipes and verified handles are reused.
 // Every RPC still executes natively and checks the original Job and Pod twice.
 type environmentCustodyJobPool struct {
-	mu     sync.Mutex
-	parent context.Context
-	jobs   map[string]*environmentCustodyJobHandle
-	closed bool
+	mu       sync.Mutex
+	parent   context.Context
+	jobs     map[string]*custodyJobSlot
+	readOnly bool
+	serial   sync.Mutex
+	active   sync.WaitGroup
+	closed   bool
+}
+
+type custodyJobSlot struct {
+	sync.Mutex
+	helper *environmentCustodyJobHandle
 }
 
 func (p *environmentCustodyJobPool) run(ctx context.Context, b environmentKubernetesBackend, job deploymentplan.Object, namespace string, args []string, input []byte) ([]byte, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || len(args) != 4 || (args[0] != "inspect-public-crl" && args[0] != "apply-public-crl") {
+	// Maintenance keeps its original global write ordering. Independent
+	// health readers serialize only within the same authenticated recipe.
+	if !p.readOnly {
+		p.serial.Lock()
+		defer p.serial.Unlock()
+	}
+	if len(args) != 4 || (args[0] != "inspect-public-crl" && args[0] != "apply-public-crl") ||
+		p.readOnly && (args[0] != "inspect-public-crl" || input != nil) {
 		return nil, environmentCreateBootstrapBlocker("active original public custody operation is required")
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	key := deploymentplan.Digest(deploymentplan.Object{"environment": b.Store.Environment, "store": b.Store.Root, "kubeconfig_sha256": environmentPreflightBytesSHA256(b.KubeconfigContent), "namespace": namespace, "job": job})
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil, environmentCreateBootstrapBlocker("custody helper pool already closed")
 	}
 	if p.parent == nil {
 		p.parent = ctx
+	}
+	if p.jobs == nil {
+		p.jobs = map[string]*custodyJobSlot{}
+	}
+	slot := p.jobs[key]
+	if slot == nil {
+		slot = &custodyJobSlot{}
+		p.jobs[key] = slot
+	}
+	p.active.Add(1)
+	p.mu.Unlock()
+	defer p.active.Done()
+	slot.Lock()
+	defer slot.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if err := p.parent.Err(); err != nil {
 		return nil, err
@@ -48,8 +80,7 @@ func (p *environmentCustodyJobPool) run(ctx context.Context, b environmentKubern
 		callCtx, end = context.WithDeadline(callCtx, deadline)
 		defer end()
 	}
-	key := deploymentplan.Digest(deploymentplan.Object{"environment": b.Store.Environment, "store": b.Store.Root, "kubeconfig_sha256": environmentPreflightBytesSHA256(b.KubeconfigContent), "namespace": namespace, "job": job})
-	if helper := p.jobs[key]; helper != nil {
+	if helper := slot.helper; helper != nil {
 		bounded, end := context.WithTimeout(callCtx, b.RolloutTimeout)
 		defer end()
 		return helper.invoke(bounded, args, input)
@@ -64,10 +95,7 @@ func (p *environmentCustodyJobPool) run(ctx context.Context, b environmentKubern
 	}
 	b.custodyJobs = nil
 	return runEnvironmentCustodyJobOnce(callCtx, b, job, namespace, args, input, func(helper *environmentCustodyJobHandle) {
-		if p.jobs == nil {
-			p.jobs = map[string]*environmentCustodyJobHandle{}
-		}
-		p.jobs[key] = helper
+		slot.helper = helper
 	})
 }
 
@@ -78,9 +106,16 @@ func (p *environmentCustodyJobPool) Close(ctx context.Context) error {
 		return nil
 	}
 	p.closed = true
-	jobs := p.jobs
+	slots := p.jobs
 	p.jobs = nil
 	p.mu.Unlock()
+	p.active.Wait()
+	var jobs []*environmentCustodyJobHandle
+	for _, slot := range slots {
+		if slot.helper != nil {
+			jobs = append(jobs, slot.helper)
+		}
+	}
 	// Helpers are independent UID-bound resources. Keep cleanup bounded without
 	// serializing every controller deletion into the operation's tail latency.
 	limit := make(chan struct{}, 4)

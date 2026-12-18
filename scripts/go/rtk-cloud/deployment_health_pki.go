@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
@@ -12,6 +13,13 @@ import (
 // The dev health task owns submission and drains all results, including after
 // a timeout. Every in-flight reader must finish its UID-fenced Job cleanup.
 type devHealthChecks struct {
+	// Only the submitting goroutine owns these queues.
+	consumers []string
+	queued    map[string][]func()
+	mu        sync.Mutex
+	stages    map[string]*devHealthStage
+	acks      crlACKBatch
+	jobs      *environmentCustodyJobPool
 	slots     chan struct{}
 	pending   []<-chan error
 	inventory []deploymentplan.Object
@@ -37,7 +45,35 @@ func (h *devHealthChecks) submit(ctx context.Context, check func() error) {
 	}()
 }
 
+// Start one reader per consumer immediately. Extra paths for the same
+// helper would occupy slots waiting for its mutex. Dispatch them round-robin
+// once every consumer has had a chance to start.
+func (h *devHealthChecks) submitCRL(ctx context.Context, target string, check func() error) {
+	if h.queued == nil {
+		h.queued = make(map[string][]func())
+	}
+	if _, ok := h.queued[target]; !ok {
+		h.consumers = append(h.consumers, target)
+		h.queued[target] = nil
+		h.submit(ctx, check)
+		return
+	}
+	h.queued[target] = append(h.queued[target], func() { h.submit(ctx, check) })
+}
+
 func (h *devHealthChecks) finish() []string {
+	for len(h.queued) > 0 {
+		for _, target := range h.consumers {
+			queue := h.queued[target]
+			if len(queue) == 0 {
+				delete(h.queued, target)
+				continue
+			}
+			queue[0]()
+			h.queued[target] = queue[1:]
+		}
+	}
+	h.consumers = nil
 	var problems []string
 	for _, result := range h.pending {
 		if err := <-result; err != nil {
@@ -56,7 +92,9 @@ func (r *deploymentCheckRuntime) healthDiscoveryReader() *maintenanceRuntime {
 		if h.inventory == nil {
 			// No expired export required the full consumer inventory. Fetch
 			// just the three controller kinds once for this invocation.
-			raw, err := r.custodyReader.command(r.ctx, nil, "get", "pods,replicasets,deployments", "--all-namespaces", "-o", "json")
+			ctx, end := h.stage(r.ctx, "discovery")
+			defer end()
+			raw, err := r.custodyReader.command(ctx, nil, "get", "pods,replicasets,deployments", "--all-namespaces", "-o", "json")
 			var list struct {
 				Items []deploymentplan.Object `json:"items"`
 			}
@@ -97,4 +135,13 @@ func (r *deploymentCheckRuntime) healthDiscoveryReader() *maintenanceRuntime {
 		}
 	})
 	return h.discovery
+}
+
+// Cancellation stops reads, but must not abandon UID-fenced cleanup.
+func (h *devHealthChecks) closeJobs(ctx context.Context) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	cleanup, end := h.stage(cleanup, "cleanup")
+	defer end()
+	return h.jobs.Close(cleanup)
 }

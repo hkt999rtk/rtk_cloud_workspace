@@ -176,7 +176,14 @@ func (r *deploymentCheckRuntime) committedCRLState(namespace, environment, targe
 		if r.devHealth != nil {
 			reader = r.healthDiscoveryReader()
 		}
-		state, consumer, err := reader.checkConsumerCRLUsing(r.ctx, namespace, target, container, entry, r.custodyReader)
+		stage := "crl-other"
+		switch target {
+		case "account-manager", "certissuer", "mqtt-pki", "video-cloud-api-pki", "video-cloud-logingester":
+			stage = "crl-" + target
+		}
+		ctx, end := r.devHealth.stage(r.ctx, stage)
+		defer end()
+		state, consumer, err := reader.checkConsumerCRLUsing(ctx, namespace, target, container, entry, r.custodyReader)
 		if err != nil {
 			var staged *custodyCRLStageError
 			if !errors.As(err, &staged) {

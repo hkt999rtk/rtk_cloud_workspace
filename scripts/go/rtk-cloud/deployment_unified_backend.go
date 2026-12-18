@@ -555,7 +555,9 @@ func (b environmentKubernetesBackend) readOwner(ctx context.Context, id string) 
 		cmd.WaitDelay = time.Second
 		stdout, stderr := environmentOwnerReadOutput{cancel: cancel}, environmentOwnerReadOutput{cancel: cancel}
 		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		measured := beginDeploymentQuery(ctx, "kubectl")
 		err = cmd.Run()
+		measured(err)
 		var failure *deploymentRuntimeError
 		if stdout.exceeded || stderr.exceeded {
 			failure = &deploymentRuntimeError{"KUBE_INVALID_RESPONSE", "resource response exceeds the native output bound"}

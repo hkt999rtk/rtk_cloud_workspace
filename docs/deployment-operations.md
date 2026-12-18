@@ -406,6 +406,24 @@ current signed issuer CRLs. Health checks the current time. Both upgrade
 checks also require validity through their respective cutoff. An unavailable
 proof blocks the check.
 
+During dev post-deploy health, the Account Manager listener and mounted
+CRL checks share six worker slots. Each distinct reader identity and Job
+specification gets its own read-only helper for this check. Every read
+still verifies the original Job and Pod UIDs. After validating the signed
+CRLs, the checker queries PostgreSQL once for the latest version and ACK
+of each required issuer and enrolled consumer. Missing, conflicting or
+stale evidence and failed helper cleanup block acceptance.
+
+The dev health log reports `[PKI]` stage spans in milliseconds, from first
+start to last completion. Stages overlap, so do not add their durations.
+`calls` counts stage entries, `kubectl` counts command attempts including
+retries, `jobs` counts helper creation requests and `psql` counts SQL
+requests through the check runtime. The latter two can also contribute to
+`kubectl`. The `shared-health` span covers the live health tasks, with
+counters for work outside the named stages. The isolated
+`BenchmarkDevPKIHelpers` compares helper and registry calls with simulated
+Kubernetes processes. It does not measure cluster latency.
+
 New OpenBao programs enroll these five clients directly into their original
 workload records. Their Pods use in-memory identity state and the pinned
 Service Root. The first upgrade removes the old file references from each

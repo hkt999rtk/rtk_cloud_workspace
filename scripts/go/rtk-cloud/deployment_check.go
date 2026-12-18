@@ -476,10 +476,15 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 		store.checkRuntime = newEnvironmentCheckRuntime(ctx, cfg, store, nil, "")
 	}
 	healthAt := time.Now().UTC()
+	var endHealth func()
 	if o.phase == deploymentCheckPostDeploy && cfg.Values["PKI_STATE_BACKEND"] == "openbao" &&
 		store.checkRuntime.custodyRequired && store.checkRuntime.custodyReader != nil && store.checkRuntime.preflightPlan == nil {
 		if cfg.Environment == "dev" {
-			store.checkRuntime.devHealth = &devHealthChecks{slots: make(chan struct{}, 6)}
+			rt := store.checkRuntime
+			h := &devHealthChecks{slots: make(chan struct{}, 6), jobs: &environmentCustodyJobPool{parent: rt.ctx, readOnly: true}}
+			rt.devHealth = h
+			rt.custodyReader.backend.custodyJobs = h.jobs
+			rt.ctx, endHealth = h.stage(rt.ctx, "shared-health")
 		}
 		store.checkRuntime.admitRegistration = sync.OnceValue(func() error {
 			return verifyEnvironmentCommittedCustody(store.checkRuntime, healthAt)
@@ -608,6 +613,10 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 		}(t)
 	}
 	live.Wait()
+	if endHealth != nil {
+		endHealth()
+		store.checkRuntime.devHealth.report(reporter)
+	}
 	runtimeReady := true
 	for _, t := range tasks {
 		if t.required && !passed[t.id] {

@@ -69,13 +69,15 @@ func TestCustodyInspectionJobExecutionFencesOriginalJobPodAndCleanup(t *testing.
 	}
 }
 
-func installCustodyInspectionProcessFixture(t *testing.T, fixture, mode string) {
+func installCustodyInspectionProcessFixture(t testing.TB, fixture, mode string) {
 	t.Helper()
 	script := `#!/usr/bin/env python3
 import sys,json,os,copy,time,uuid
 from pathlib import Path
 root=Path(os.environ['RTK_INSPECTION_FIXTURE']); mode=os.environ['RTK_INSPECTION_MODE']; args=sys.argv[1:]
 selected=''
+if (root/'measure').exists():
+ with (root/'calls').open('a') as f:f.write(next((a for a in ['create','delete','psql','exec','get','wait'] if a in args),'unknown')+'\n')
 if mode=='public-pooled':
  if 'delete' in args:selected=args[args.index('--raw')+1].rsplit('/',1)[-1]
  elif 'get' in args:
@@ -84,14 +86,16 @@ if mode=='public-pooled':
   elif kind=='pods':
    wanted=next((x.split('=',1)[1] for x in args if x.startswith('batch.kubernetes.io/controller-uid=')),'')
    for path in root.glob('pooled-*-job.json'):
-    obj=json.loads(path.read_text())
+    try:obj=json.loads(path.read_text())
+    except (FileNotFoundError,json.JSONDecodeError):continue
     if obj['metadata']['uid']==wanted:selected=obj['metadata']['name']
  elif 'exec' in args:selected=next((x.split('/',1)[1] for x in args if x.lower().startswith('pod/')),'').removeprefix('original-inspection-pod-')
 def file(name):return root/('pooled-'+selected+'-'+name if mode=='public-pooled' and name in ('job.json','pod.json') else name)
 def save(name,value): file(name).write_text(json.dumps(value))
 def load(name): return json.loads(file(name).read_text())
 if 'create' in args:
- count=root/'creates';count.write_text(str((int(count.read_text()) if count.exists() else 0)+1))
+ if not (root/'measure').exists():
+  count=root/'creates';count.write_text(str((int(count.read_text()) if count.exists() else 0)+1))
  job=json.load(sys.stdin);selected=job['metadata']['name'];job['metadata']['uid']=str(uuid.uuid4()) if mode=='public-pooled' else '11111111-1111-4111-8111-111111111111';job['metadata']['resourceVersion']='1';job['status']={'conditions':[{'type':'Complete','status':'True'}]};save('job.json',job)
  if mode=='failed-job':
   job['status']={'conditions':[{'type':'FailureTarget','status':'True','reason':'BackoffLimitExceeded','message':'private-error-marker'}]};save('job.json',job)
