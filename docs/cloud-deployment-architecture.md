@@ -936,7 +936,19 @@ The separate dev `resume-acceptance` operation reads the failed report in
 It binds the original admission, six gates and five successful execution
 rechecks to that failed final health gate. Only a complete all-retained upgrade
 can enter this operation. It shares execution ownership, readiness, resource
-and input verification with the normal executor. Successful cleanup precedes
+and input verification with the normal executor.
+
+Under the execution Lease, each of the two drift checks waits for retained
+resources with at most 12 concurrent resource checks, then reads a fresh
+Kubernetes inventory. The input fence and journal checks share that collection.
+Every retained object must match its original UID, desired state and baseline.
+An object absent from the inventory requires a direct lookup. A conflicting
+observation fails verification. The first workload probe uses the pre-acceptance
+collection and still resolves required OnDelete revisions. Workload retries
+and the post-acceptance check obtain new collections. No observation from
+qualification before Lease acquisition can satisfy either drift check.
+
+Successful cleanup precedes
 publication and readback of a distinct
 `deployment/recovery/acceptance-<unique>/verification.json` receipt.
 See [the recovery procedure](deployment-operations.md#resume-failed-dev-acceptance-for-a-retained-upgrade).

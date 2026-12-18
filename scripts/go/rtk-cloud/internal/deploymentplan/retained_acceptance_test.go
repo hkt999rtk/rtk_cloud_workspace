@@ -116,7 +116,7 @@ func TestResumeRetainedAcceptance(t *testing.T) {
 			if mode == "normal-execution" {
 				err = p.Execute(ctx, b, sha, root, check, check, accept)
 			} else {
-				err = p.ResumeRetainedAcceptance(ctx, b, sha, jsha, root, check, accept)
+				err = p.ResumeRetainedAcceptance(ctx, b, sha, jsha, root, func(ctx context.Context, plan *Plan) (map[string]Object, error) { return nil, check(ctx, plan) }, accept)
 			}
 			if (err == nil) != (mode == "399") {
 				t.Fatalf("outcome: %v", err)
@@ -134,6 +134,66 @@ func TestResumeRetainedAcceptance(t *testing.T) {
 			}
 			if mode != "missing" && mode != "journal-changed" && !reflect.DeepEqual(before, retainedEvidenceBytes(t, root, sha)) {
 				t.Fatal("overwrote the original evidence")
+			}
+		})
+	}
+}
+
+func TestRetainedAcceptanceFreshInventory(t *testing.T) {
+	for _, mode := range []string{"pass", "missing", "pre-owner", "post-owner", "post-baseline", "post-error"} {
+		t.Run(mode, func(t *testing.T) {
+			p, b, root, j := acceptedRetainedFixture(t, "dev")
+			j.Accepted = false
+			j.Failed = "deployment.post-deploy"
+			sha := p.SHA256()
+			if err := saveJournal(filepath.Join(root, "deployment", "rollback", sha), j); err != nil {
+				t.Fatal(err)
+			}
+			id := p.Resources[0].ID
+			fences, accepted := 0, false
+			inventory := func(context.Context, *Plan) (map[string]Object, error) {
+				fences++
+				if len(b.waits) != fences-1 || accepted != (fences == 3) {
+					t.Fatalf("fence %d waits=%d accepted=%v", fences, len(b.waits), accepted)
+				}
+				obj := Clone(b.objects[id])
+				if mode == "pre-owner" && fences == 2 || mode == "post-owner" && fences == 3 {
+					Map(obj["metadata"])["uid"] = "replaced"
+				}
+				if mode == "post-baseline" && fences == 3 {
+					Map(obj["metadata"])["annotations"] = map[string]any{"unplanned": "true"}
+				}
+				if mode == "post-error" && fences == 3 {
+					return nil, errors.New("inventory unavailable")
+				}
+				if mode == "missing" {
+					return map[string]Object{}, nil
+				}
+				return map[string]Object{id: obj}, nil
+			}
+			accept := func(context.Context, *Plan) error {
+				if fences != 2 || accepted {
+					t.Fatal("missing pre-acceptance verification")
+				}
+				accepted = true
+				return nil
+			}
+			err := p.ResumeRetainedAcceptance(t.Context(), b, sha, Digest(j), root, inventory, accept)
+			wantFences, wantGets := 3, 0
+			if mode == "pre-owner" {
+				wantFences = 2
+			}
+			if mode == "missing" {
+				wantGets = 2
+			}
+			if (err == nil) != (mode == "pass" || mode == "missing") || fences != wantFences || len(b.reads) != wantGets || accepted != (mode != "pre-owner") {
+				t.Fatalf("err=%v fences=%d gets=%d accepted=%v", err, fences, len(b.reads), accepted)
+			}
+			if err != nil && mode != "post-error" {
+				var blocker *Blocker
+				if !errors.As(err, &blocker) || blocker.ID != "deployment.drift" || blocker.Resource != id {
+					t.Fatal(err)
+				}
 			}
 		})
 	}

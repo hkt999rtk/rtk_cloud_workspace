@@ -81,15 +81,15 @@ type retainedAcceptanceReceipt struct {
 }
 
 func runRetainedAcceptance(args []string) error {
-	return runRetainedAcceptanceWithCheck(args, func(ctx context.Context, c *compiledEnvironmentDeployment) error {
-		if err := c.Backend.CheckTargetWorkloads(ctx, c.Plan); err != nil {
+	return runRetainedAcceptanceWithCheck(args, func(ctx context.Context, c *compiledEnvironmentDeployment, live []deploymentplan.Object) error {
+		if err := c.Backend.checkTargetWorkloads(ctx, c.Plan, live); err != nil {
 			return err
 		}
 		return acceptEnvironmentRollout(ctx, c, defaultDeploymentCheckDependencies(), os.Stdout)
 	})
 }
 
-func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *compiledEnvironmentDeployment) error) (outcome error) {
+func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *compiledEnvironmentDeployment, []deploymentplan.Object) error) (outcome error) {
 	fs := flag.NewFlagSet("resume-acceptance", flag.ContinueOnError)
 	env := fs.String("environment", "", "selected environment")
 	confirm := fs.String("confirm", "", "exact dev stack")
@@ -155,20 +155,26 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 		}
 		return nil
 	}
-	fence := func(ctx context.Context, p *deploymentplan.Plan) error {
+	// Each fence replaces the complete snapshot. In particular the pre-lock
+	// qualification cannot supply the first workload probe.
+	var live []deploymentplan.Object
+	fence := func(ctx context.Context, p *deploymentplan.Plan) (map[string]deploymentplan.Object, error) {
+		live = nil
 		if err := source(); err != nil {
-			return err
+			return nil, err
 		}
-		return c.Fence(ctx, p)
+		return c.fenceInventory(ctx, p, &live)
 	}
 	accept := func(ctx context.Context, p *deploymentplan.Plan) error {
 		if check == nil || p != c.Plan {
 			return errors.New("complete original target acceptance is unavailable")
 		}
-		return check(ctx, c)
+		return check(ctx, c, live)
 	}
 	err = runEnvironmentProgress(ctx, os.Stdout, "deployment.execution", func(ctx context.Context) error {
-		return c.Plan.ResumeRetainedAcceptance(ctx, c.Backend, *sha, *journal, store.Root, fence, accept)
+		backend := c.Backend
+		backend.parallelRetained = true
+		return c.Plan.ResumeRetainedAcceptance(ctx, backend, *sha, *journal, store.Root, fence, accept)
 	})
 	if err != nil {
 		return err
