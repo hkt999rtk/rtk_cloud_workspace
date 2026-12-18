@@ -164,10 +164,14 @@ func (b environmentKubernetesBackend) CheckPlanAccess(ctx context.Context, plan 
 	return b.checkOpenBaoRestartAdmission(ctx, plan)
 }
 
+func environmentAccessReviewArgs() []string {
+	return []string{"create", "--raw=/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", "-f", "-"}
+}
+
 func (b environmentKubernetesBackend) checkEnvironmentAccess(ctx context.Context, permission environmentAccessRequirement, subresource string) error {
 	attributes := map[string]string{"group": permission.Group, "resource": permission.Resource, "namespace": permission.Namespace, "name": permission.Name, "verb": permission.Verb, "subresource": subresource}
 	body, _ := json.Marshal(map[string]any{"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "spec": map[string]any{"resourceAttributes": attributes}})
-	raw, err := b.command(ctx, body, "create", "--raw=/apis/authorization.k8s.io/v1/selfsubjectaccessreviews", "-f", "-")
+	raw, err := b.command(ctx, body, environmentAccessReviewArgs()...)
 	return classifyAccessReview(permission, subresource, raw, err)
 }
 

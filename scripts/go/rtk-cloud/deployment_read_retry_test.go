@@ -215,3 +215,79 @@ func TestControllerIdentityReadFailuresKeepTransportCodeAndRepair(t *testing.T) 
 		}
 	}
 }
+
+// Exercise the actual kubectl boundary, including replay of stdin and the
+// private kubeconfig. A review of "watch" must never execute the watch.
+func TestPlanAccessReviewRetriesOnlyTransientTransport(t *testing.T) {
+	permission := environmentAccessRequirement{Group: "apps", Resource: "deployments", Namespace: "video-cloud-dev-support", Name: "zammad-memcached", Verb: "watch"}
+	const allow = `{"status":{"allowed":true}}`
+	const deny = `{"status":{"allowed":false,"denied":true}}`
+	for _, tc := range []struct {
+		name, diagnostic string
+		failures         int
+		reply, code      string
+		calls            int
+	}{
+		{"unavailable then allowed", "Service Unavailable", 1, allow, "", 2},
+		{"limited then allowed", "Too Many Requests", 2, allow, "", 3},
+		{"exhausted", "connection reset", 4, allow, "KUBE_UNAVAILABLE", 3},
+		{"timeout then denied", "request timed out", 1, deny, "KUBE_ACCESS_DENIED", 2},
+		{"forbidden", "Forbidden", 1, allow, "KUBE_FORBIDDEN", 1},
+		{"unauthorized", "Unauthorized", 1, allow, "KUBE_UNAUTHORIZED", 1},
+		{"unclassified", "failed", 1, allow, "KUBE_COMMAND_FAILED", 1},
+		{"denied", "", 0, deny, "KUBE_ACCESS_DENIED", 1},
+		{"no decision", "", 0, `{"status":{"allowed":false}}`, "KUBE_ACCESS_NOT_ALLOWED", 1},
+		{"evaluation failure", "", 0, `{"status":{"allowed":true,"evaluationError":"timeout"}}`, "KUBE_ACCESS_EVALUATION", 1},
+		{"malformed", "", 0, `{}`, "KUBE_INVALID_RESPONSE", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := environmentKubernetesBackend{Store: makeIsolatedTestSecretStore(t, "dev"), KubeconfigContent: []byte("private-canary")}
+			t.Setenv("SSAR_FAILURES", fmt.Sprint(tc.failures))
+			t.Setenv("SSAR_ERROR", tc.diagnostic)
+			t.Setenv("SSAR_RESPONSE", tc.reply)
+			calls := deploymentRuntimeTestKubectl(t, `set -eu
+test "$(cat "$2")" = private-canary
+{ printf '%s\n' "$*"; cat; } > "$RTK_CHECK_CALLS.request"
+if test -e "$RTK_CHECK_CALLS.first"; then
+  cmp "$RTK_CHECK_CALLS.request" "$RTK_CHECK_CALLS.first"
+else
+  cp "$RTK_CHECK_CALLS.request" "$RTK_CHECK_CALLS.first"
+fi
+if test "$(wc -l < "$RTK_CHECK_CALLS")" -le "$SSAR_FAILURES"; then
+  echo "$SSAR_ERROR private-canary" >&2
+  exit 1
+fi
+printf '%s' "$SSAR_RESPONSE"
+`)
+			err := b.checkEnvironmentAccess(t.Context(), permission, "")
+			var blocker *deploymentplan.Blocker
+			if tc.code == "" && err != nil || tc.code != "" && (!errors.As(err, &blocker) || blocker.Resource != "deployments/video-cloud-dev-support/zammad-memcached" || !strings.Contains(blocker.Cause, "["+tc.code+"]") || strings.Contains(err.Error(), "private-canary")) {
+				t.Fatalf("want %q, got %v", tc.code, err)
+			}
+			if n := deploymentRuntimeCallCount(t, calls); n != tc.calls {
+				t.Fatalf("got %d calls, want %d", n, tc.calls)
+			}
+			assertPlanAccessPrivateFilesRemoved(t, b)
+		})
+	}
+}
+
+func TestPlanAccessReviewRetryRequiresExactEndpointAndType(t *testing.T) {
+	const endpoint = "--raw=/apis/authorization.k8s.io/v1/selfsubjectaccessreviews"
+	const review = `{"apiVersion":"authorization.k8s.io/v1","kind":"SelfSubjectAccessReview"}`
+	for _, tc := range []struct{ verb, path, body string }{
+		{"create", "--raw=/api/v1/namespaces/dev/configmaps", review},
+		{"create", endpoint + "/other", review},
+		{"replace", endpoint, review},
+		{"create", endpoint, `{"apiVersion":"v1","kind":"ConfigMap"}`},
+		{"create", endpoint, `{"apiVersion":"other/v1","kind":"SelfSubjectAccessReview"}`},
+	} {
+		b := environmentKubernetesBackend{Store: makeIsolatedTestSecretStore(t, "dev"), KubeconfigContent: []byte("fixture")}
+		calls := deploymentRuntimeTestKubectl(t, "echo 'Service Unavailable' >&2; exit 1\n")
+		_, err := b.command(t.Context(), []byte(tc.body), tc.verb, tc.path, "-f", "-")
+		if err == nil || deploymentRuntimeCallCount(t, calls) != 1 {
+			t.Fatal("unexpected replay", tc, err)
+		}
+		assertPlanAccessPrivateFilesRemoved(t, b)
+	}
+}
