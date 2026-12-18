@@ -527,6 +527,9 @@ func (r *deploymentCheckRuntime) run(combined bool, args ...string) ([]byte, err
 		timeout, requestTimeout = r.processTimeout, r.requestTimeout
 	}
 	if sql {
+		if s, ok := r.ctx.Value(devHealthStageKey{}).(*devHealthStage); ok {
+			s.sql.Add(1)
+		}
 		timeout = r.sqlTimeout
 	}
 	if r.frozenBackend != nil {

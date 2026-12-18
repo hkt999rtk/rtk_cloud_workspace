@@ -292,7 +292,9 @@ func verifyAccountRegistrationPublicCRLRuntime(store secretStore, now time.Time,
 			if (selected != "" || declared) && (selected != accountRegistrationCRLRefreshProfile || !declared) {
 				return errors.New("Account Manager public CRL export and selected profile differ")
 			}
-			return rt.verifyManagedRegistrationAt(rt.ctx, store, now, declared)
+			ctx, end := rt.devHealth.stage(rt.ctx, "registration")
+			defer end()
+			return rt.verifyManagedRegistrationAt(ctx, store, now, declared)
 		}
 	}
 	if selected == "" && !declared {

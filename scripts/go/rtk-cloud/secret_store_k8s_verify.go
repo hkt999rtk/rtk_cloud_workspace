@@ -348,6 +348,37 @@ func verifySecretStoreK8SRuntime(store secretStore, now time.Time) error {
 	failures := verifyRuntimeSecretPairs(store, secrets, now)
 	var registryBlocker *deploymentplan.Blocker
 
+	checkAccount := func() {
+		accountNamespace := stack + "-account-manager"
+		accountRaw, err := secretCheckKubectl([]*deploymentCheckRuntime{store.checkRuntime}, false, "--kubeconfig", kubeconfig, "-n", accountNamespace, "get", "deployments", "-o", "json")
+		if err != nil {
+			failures = append(failures, secretCheckFailure(err, "cannot read live Account Manager deployment status").Error())
+		} else {
+			var deployments liveDeploymentList
+			if json.Unmarshal(accountRaw, &deployments) != nil {
+				failures = append(failures, "live Account Manager deployment metadata is invalid")
+			} else {
+				checkRegistration := func() error { return verifyAccountRegistrationPublicCRLRuntime(store, now, deployments) }
+				if rt := store.checkRuntime; rt != nil && rt.devHealth != nil {
+					// The public listener and mounted manifests share in-flight reads.
+					// Never wait on the listener before scheduling the issuer checks.
+					rt.devHealth.submit(rt.ctx, checkRegistration)
+				} else if err := checkRegistration(); err != nil {
+					failures = append(failures, err.Error())
+				}
+				if err := verifyAccountManagerPKIConfiguration(deployments); err != nil {
+					failures = append(failures, err.Error())
+				}
+				if err := verifyMountedPKICRLManifestsAt(kubeconfig, accountNamespace, store.Environment, deployments, "account-manager", now, store.checkRuntime); err != nil {
+					failures = append(failures, err.Error())
+				}
+			}
+		}
+	}
+	concurrent := store.checkRuntime != nil && store.checkRuntime.devHealth != nil
+	if concurrent {
+		checkAccount()
+	}
 	namespace := stack + "-video-cloud"
 	serviceClientController, serviceClientRegistryConfigured := false, false
 	deploymentRaw, err := secretCheckKubectl([]*deploymentCheckRuntime{store.checkRuntime}, false, "--kubeconfig", kubeconfig, "-n", namespace, "get", "deployments", "-o", "json")
@@ -408,25 +439,8 @@ func verifySecretStoreK8SRuntime(store secretStore, now time.Time) error {
 			}
 		}
 	}
-	accountNamespace := stack + "-account-manager"
-	accountRaw, err := secretCheckKubectl([]*deploymentCheckRuntime{store.checkRuntime}, false, "--kubeconfig", kubeconfig, "-n", accountNamespace, "get", "deployments", "-o", "json")
-	if err != nil {
-		failures = append(failures, secretCheckFailure(err, "cannot read live Account Manager deployment status").Error())
-	} else {
-		var deployments liveDeploymentList
-		if json.Unmarshal(accountRaw, &deployments) != nil {
-			failures = append(failures, "live Account Manager deployment metadata is invalid")
-		} else {
-			if err := verifyAccountRegistrationPublicCRLRuntime(store, now, deployments); err != nil {
-				failures = append(failures, err.Error())
-			}
-			if err := verifyAccountManagerPKIConfiguration(deployments); err != nil {
-				failures = append(failures, err.Error())
-			}
-			if err := verifyMountedPKICRLManifestsAt(kubeconfig, accountNamespace, store.Environment, deployments, "account-manager", now, store.checkRuntime); err != nil {
-				failures = append(failures, err.Error())
-			}
-		}
+	if !concurrent {
+		checkAccount()
 	}
 	if serviceClientController && serviceClientRegistryConfigured {
 		if err := verifyLiveDeploymentBootstrapSessions(kubeconfig, stack+"-platform", now, store.checkRuntime); err != nil {
@@ -434,7 +448,18 @@ func verifySecretStoreK8SRuntime(store secretStore, now time.Time) error {
 		}
 	}
 	if rt := store.checkRuntime; rt != nil && rt.devHealth != nil {
-		failures = append(failures, rt.devHealth.finish()...)
+		h := rt.devHealth
+		failures = append(failures, h.finish()...)
+		if h.jobs != nil {
+			if len(failures) == 0 && rt.ctx.Err() == nil {
+				if err := h.verifyACKs(rt, kubeconfig); err != nil {
+					failures = append(failures, err.Error())
+				}
+			}
+			if err := h.closeJobs(rt.ctx); err != nil {
+				failures = append(failures, "PKI inspection helper cleanup failed")
+			}
+		}
 		if rt.ctx.Err() != nil {
 			code := "CHECK_TIMEOUT"
 			if errors.Is(rt.ctx.Err(), context.Canceled) {

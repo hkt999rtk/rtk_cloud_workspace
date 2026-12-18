@@ -134,7 +134,9 @@ func verifyEnvironmentCommittedCustodyWithOutputs(runtime *deploymentCheckRuntim
 	if r == nil {
 		return environmentCreateBootstrapBlocker("selected OpenBao identity inspection is unavailable")
 	}
-	raw, err := r.command(runtime.ctx, nil, "get", "deployments", "--all-namespaces", "-o", "json")
+	ctx, end := runtime.devHealth.stage(runtime.ctx, "custody")
+	defer end()
+	raw, err := r.command(ctx, nil, "get", "deployments", "--all-namespaces", "-o", "json")
 	var list struct {
 		Items []deploymentplan.Object `json:"items"`
 	}
@@ -196,7 +198,7 @@ func verifyEnvironmentCommittedCustodyWithOutputs(runtime *deploymentCheckRuntim
 		return err
 	}
 	public := make([][]environmentCustodyPublicState, len(jobs))
-	err = runCustodyAdmissionInspections(runtime.ctx, len(jobs), func(ctx context.Context, i int) error {
+	err = runCustodyAdmissionInspections(ctx, len(jobs), func(ctx context.Context, i int) error {
 		job := jobs[i]
 		states, err := runEnvironmentCustodyAdmission(ctx, backend, job.job, job.namespace, job.batch)
 		if err == nil {

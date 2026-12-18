@@ -464,6 +464,30 @@ func TestCustodyMaintenanceInstallUsesCommittedKVWithoutReadingFaultedApplicatio
 	if err := verifyLivePKICRLEvidence("selected", ns, "dev", "api", "app", entry, time.Now().UTC(), checker); err != nil {
 		t.Fatal("formal CRL readiness reader still depends on app projection or maintenance ownership", err)
 	}
+	// A cache hit must retain the original enrollment identity and still
+	// require the latest registry ACK. Expiry is checked on every use.
+	h := &devHealthChecks{jobs: &environmentCustodyJobPool{readOnly: true}}
+	if err := checkLivePKICRLEvidence("selected", ns, "dev", "api", "app", entry, time.Now().UTC(), h, checker); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.acks) != 1 || h.acks[crlACKKey{entry.Issuer.ID, identity}].Digest != item.Snapshot.Prior.Digest {
+		t.Fatal("lost scoped signed state")
+	}
+	for _, accepted := range []bool{false, true} {
+		row, _ := json.Marshal([]map[string]any{{"issuer": entry.Issuer.ID, "consumer": identity, "number": item.Snapshot.Prior.Number, "digest": item.Snapshot.Prior.Digest, "ack": accepted}})
+		if err := os.WriteFile(filepath.Join(fixture, "sql-latest.json"), row, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.verifyACKs(checker, "selected"); (err == nil) != accepted {
+			t.Fatalf("batch ACK=%v err=%v", accepted, err)
+		}
+	}
+	if stage := h.stages["registry-ack"]; stage == nil || stage.sql.Load() != 2 || stage.queries.Load() != 4 {
+		t.Fatal("expected one PostgreSQL discovery and one SQL call per batch")
+	}
+	if err := os.WriteFile(filepath.Join(fixture, "sql-latest.json"), latestRow, 0600); err != nil {
+		t.Fatal(err)
+	}
 	createsBefore, err := os.ReadFile(filepath.Join(fixture, "creates"))
 	if err != nil {
 		t.Fatal(err)

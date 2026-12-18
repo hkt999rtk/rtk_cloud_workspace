@@ -194,6 +194,9 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	}
 	bounded, cancel := context.WithTimeout(ctx, b.RolloutTimeout)
 	defer cancel()
+	if s, ok := ctx.Value(devHealthStageKey{}).(*devHealthStage); ok {
+		s.jobs.Add(1)
+	}
 	raw, createErr := b.command(bounded, body, "create", "-f", "-", "-o", "json")
 	var actual deploymentplan.Object
 	if createErr != nil || json.Unmarshal(raw, &actual) != nil {
@@ -228,7 +231,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		if retained {
 			return
 		}
-		cleanup, stop := context.WithTimeout(context.Background(), 30*time.Second)
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer stop()
 		if err := cleanupJob(cleanup); err != nil {
 			result = nil
