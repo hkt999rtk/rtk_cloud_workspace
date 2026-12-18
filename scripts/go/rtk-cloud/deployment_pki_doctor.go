@@ -213,12 +213,16 @@ func (r *maintenanceRuntime) doctorOwners(ctx context.Context, until time.Time, 
 	})
 }
 
+// Allow a small lead on the writer clock only. Never extend the expiry.
+const doctorLeaseFutureTolerance = 10 * time.Second
+
 type doctorInventory struct {
 	maintain   bool
 	pods       []deploymentplan.Object
 	leases     map[string]deploymentplan.Object
 	generation string
 	now        time.Time
+	leaseDate  time.Time
 }
 
 func (r *maintenanceRuntime) doctorSnapshot(ctx context.Context, generation string, maintain bool) (doctorInventory, error) {
@@ -230,7 +234,11 @@ func (r *maintenanceRuntime) doctorSnapshot(ctx context.Context, generation stri
 	if err != nil {
 		return doctorInventory{}, err
 	}
-	inventory := doctorInventory{maintain: maintain, pods: pods, leases: map[string]deploymentplan.Object{}, generation: generation, now: time.Now().UTC()}
+	leaseDate, err := r.backend.doctorLeaseClock(ctx)
+	if err != nil {
+		return doctorInventory{}, err
+	}
+	inventory := doctorInventory{leaseDate: leaseDate, maintain: maintain, pods: pods, leases: map[string]deploymentplan.Object{}, generation: generation, now: time.Now().UTC()}
 	for _, lease := range leases {
 		inventory.leases[deploymentplan.ID(lease)] = lease
 	}
@@ -331,6 +339,10 @@ func (r *maintenanceRuntime) doctorOwner(ctx context.Context, inv doctorInventor
 	if err != nil || duration <= 0 {
 		return problem("lease", "LEASE_CONFIG_INVALID")
 	}
+	// HTTP Date has whole-second precision. An active lease must cover
+	// the whole sampled second, regardless of the local clock.
+	expiresNoEarlierThan := inv.leaseDate.Add(time.Second)
+	latestRenewal := inv.leaseDate.Add(doctorLeaseFutureTolerance)
 	exported := -1
 	for index, rec := range records {
 		key := "Lease/" + o.Namespace + "/" + environmentCustodyLeaseName(prefix, rec.Path)
@@ -338,19 +350,20 @@ func (r *maintenanceRuntime) doctorOwner(ctx context.Context, inv doctorInventor
 		spec := deploymentplan.Map(lease["spec"])
 		holder := deploymentplan.String(spec["holderIdentity"])
 		renewed, parseErr := time.Parse(time.RFC3339Nano, deploymentplan.String(spec["renewTime"]))
+		invalid := parseErr != nil || inv.leaseDate.IsZero() || spec["leaseDurationSeconds"] != duration.Seconds() || renewed.After(latestRenewal)
 		switch {
 		case lease == nil:
 			issues = append(issues, problem("lease/"+rec.Subject, "LEASE_MISSING"))
 		case doctorExportedAPIServer(o, rec, pod, c):
 			// The export writer releases this Lease. A running API serves
 			// the published Secret and must prove the admitted leaf below.
-			if exported >= 0 || holder != "" || parseErr != nil || renewed.After(inv.now) || spec["leaseDurationSeconds"] != duration.Seconds() {
+			if exported >= 0 || holder != "" || invalid {
 				issues = append(issues, problem("lease/"+rec.Subject, "EXPORT_LEASE_NOT_RELEASED"))
 			}
 			exported = index
 		case !strings.HasPrefix(holder, uid+":") || len(holder) <= len(uid)+1:
 			issues = append(issues, problem("lease/"+rec.Subject, "LEASE_HOLDER_MISMATCH"))
-		case parseErr != nil || spec["leaseDurationSeconds"] != duration.Seconds() || renewed.After(inv.now) || !renewed.Add(duration).After(inv.now):
+		case invalid || renewed.Add(duration).Before(expiresNoEarlierThan):
 			issues = append(issues, problem("lease/"+rec.Subject, "LEASE_STALE_OR_INVALID"))
 		}
 	}

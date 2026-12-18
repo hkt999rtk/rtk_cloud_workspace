@@ -4394,6 +4394,18 @@ compiling the plan. The six formal gates and proof readback still apply.
    serve exported Secrets. Check the released server writer lease and match
    the read-only mount and the leaf served on 8443 to the same admitted
    fingerprint. Their client identities still require active owner leases.
+
+   For each Pod and Lease snapshot, the Doctor samples the selected Kubernetes
+   API server's HTTP `Date` once after the authenticated inventory reads. The
+   clock probe uses the configured CA and TLS name on `/version`, sends no
+   credentials and follows no redirects. A missing or invalid time fails with
+   `LEASE_CLOCK_UNAVAILABLE`. The local workstation clock does not determine
+   lease freshness. A writer may report a renewal up to 10 seconds ahead of
+   the API clock. This allowance applies only to future timestamps. Active
+   leases must match the configured duration (30 seconds in dev) and remain
+   valid throughout the sampled second because HTTP dates have one-second
+   precision. The original Pod UID and holder checks still apply.
+
 4. Review all independent owner failures together. New helper images distinguish
    expiry, short coverage and Registry denial. Older images can return a
    generic admission failure. If every finding is a still-valid short client
