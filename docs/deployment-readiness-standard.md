@@ -419,8 +419,13 @@ submission, transport, evaluation and malformed response failures remain NO-GO
 with distinct sanitized codes. Do not infer missing workload permissions from
 an unsuccessful review request.
 
-Read failures retain a safe resource/error code and only
-classified transient API GETs retry at most three attempts, as specified below.
+A transient failure submitting the exact non-persisting
+`authorization.k8s.io/v1` SelfSubjectAccessReview uses the same three-attempt
+limit and 200-millisecond delay as API GETs. Only `KUBE_TIMEOUT`,
+`KUBE_RATE_LIMITED` and `KUBE_UNAVAILABLE` qualify. Each attempt uses the
+same identity and request body within the original deadline. Cancellation,
+authentication failures and authorizer responses end the review immediately.
+Other POSTs and resource writes are never replayed by this policy.
 
 ### Gate 4: `deployment.pki` — retained identity and trust
 

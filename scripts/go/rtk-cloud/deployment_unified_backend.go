@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -286,6 +287,7 @@ func (b environmentKubernetesBackend) command(ctx context.Context, input []byte,
 	}
 	waitCommand := commandIndex < len(args) && (args[commandIndex] == "wait" || args[commandIndex] == "rollout" && commandIndex+1 < len(args) && args[commandIndex+1] == "status")
 	readOnlyGet := len(input) == 0 && deploymentKubectlGetIndex(args) >= 0
+	retryableRead := readOnlyGet
 	requestTimeout, processTimeout := "90s", 2*time.Minute
 	readRuntime := newDeploymentCheckRuntime(ctx, b.Store.Environment)
 	if readOnlyGet {
@@ -343,6 +345,9 @@ func (b environmentKubernetesBackend) command(ctx context.Context, input []byte,
 			var body deploymentplan.Object
 			if json.Unmarshal(input, &body) == nil {
 				if body["kind"] == "SelfSubjectAccessReview" {
+					// Only this exact non-persisting POST may share the GET retry
+					// loop. Keep the original overall command deadline and identity.
+					retryableRead = body["apiVersion"] == "authorization.k8s.io/v1" && slices.Equal(args, environmentAccessReviewArgs())
 					attributes := deploymentplan.Map(deploymentplan.Map(body["spec"])["resourceAttributes"])
 					action = environmentProgressPermissionAction(deploymentplan.String(attributes["verb"]))
 					resourceID = environmentProgressResourceID(deploymentplan.String(attributes["resource"]), deploymentplan.String(attributes["namespace"]), deploymentplan.String(attributes["name"]))
@@ -443,7 +448,7 @@ func (b environmentKubernetesBackend) command(ctx context.Context, input []byte,
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		if !readOnlyGet || !transientDeploymentReadError(failure) || attempt+1 >= deploymentReadMaxAttempts {
+		if !retryableRead || !transientDeploymentReadError(failure) || attempt+1 >= deploymentReadMaxAttempts {
 			if dry || failure.code != "KUBE_COMMAND_FAILED" {
 				return nil, failure
 			}
