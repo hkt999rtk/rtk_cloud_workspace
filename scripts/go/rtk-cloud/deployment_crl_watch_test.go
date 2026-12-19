@@ -14,7 +14,8 @@ import (
 )
 
 func TestDevCRLWatch(t *testing.T) {
-	store, err := newSecretStore(t.TempDir(), "dev")
+	// Let the store create its own 0700 root regardless of the runner umask.
+	store, err := newSecretStore(filepath.Join(t.TempDir(), "config"), "dev")
 	if err != nil {
 		t.Fatal(err)
 	}
