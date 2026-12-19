@@ -18,17 +18,41 @@ import (
 	"time"
 )
 
-type crlScheduleOptions struct{ environment, workspace, confirm, image, helperRevision string }
+var crlScheduleImage = regexp.MustCompile(`^[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64}$`)
+
+type crlScheduleOptions struct{ environment, workspace, confirm, image, helperRevision, binary string }
 type crlScheduleResult struct {
 	FinishedAt time.Time `json:"finished_at"`
 	ExitCode   int       `json:"exit_code"`
 }
 
+// A truncated or incomplete heartbeat cannot prove successful maintenance.
+func (r *crlScheduleResult) UnmarshalJSON(data []byte) error {
+	var v struct {
+		FinishedAt time.Time `json:"finished_at"`
+		ExitCode   *int      `json:"exit_code"`
+	}
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	if v.FinishedAt.IsZero() || v.ExitCode == nil {
+		return errors.New("incomplete CRL scheduler result")
+	}
+	r.FinishedAt, r.ExitCode = v.FinishedAt, *v.ExitCode
+	return nil
+}
+
 func runEnvironmentCRLSchedule(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: deployment crl-schedule install|status|remove --environment dev|staging|prod; install requires --workspace ABSOLUTE_PATH --confirm STACK --image CI_IMAGE@sha256:DIGEST")
+		return errors.New("usage: deployment crl-schedule install|status|remove --environment dev|staging|prod; macOS install-watch|watch --environment dev; install requires --workspace ABSOLUTE_PATH --confirm STACK --image CI_IMAGE@sha256:DIGEST")
 	}
 	action := args[0]
+	if action == "watch" || action == "install-watch" {
+		if runtime.GOOS != "darwin" || len(args) != 3 || args[1] != "--environment" || args[2] != "dev" {
+			return errors.New("CRL watchdog requires macOS and --environment dev")
+		}
+		return devCRLWatch(action, exec.CommandContext)
+	}
 	if action != "install" && action != "status" && action != "remove" {
 		return fmt.Errorf("unknown CRL schedule action %q", action)
 	}
@@ -39,6 +63,7 @@ func runEnvironmentCRLSchedule(args []string) error {
 	fs.StringVar(&o.confirm, "confirm", "", "exact environment stack confirmation")
 	fs.StringVar(&o.image, "image", "", "canonical CI native helper image pinned by digest")
 	fs.StringVar(&o.helperRevision, "helper-revision", "", "immutable helper source revision; defaults to the checkout video repository HEAD at install")
+	compiled := fs.Bool("use-installed-binary", false, "use this permanent dev binary instead of rebuilding on each tick")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -47,6 +72,16 @@ func runEnvironmentCRLSchedule(args []string) error {
 	}
 	if o.environment != "dev" && o.environment != "staging" && o.environment != "prod" {
 		return errors.New("--environment must explicitly select dev, staging or prod")
+	}
+	if *compiled {
+		if action != "install" || o.environment != "dev" {
+			return errors.New("--use-installed-binary is for dev installation only")
+		}
+		binary, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		o.binary = binary
 	}
 	store, err := newSecretStore("", o.environment)
 	if err != nil {
@@ -147,7 +182,7 @@ func runEnvironmentCRLSchedule(args []string) error {
 	if !filepath.IsAbs(o.workspace) {
 		return errors.New("install requires --workspace with an absolute stable checkout")
 	}
-	if !regexp.MustCompile(`^[a-zA-Z0-9./:_-]+@sha256:[0-9a-f]{64}$`).MatchString(o.image) {
+	if !crlScheduleImage.MatchString(o.image) {
 		return errors.New("install requires --image pinned by a SHA-256 digest")
 	}
 	if o.helperRevision == "" {
@@ -214,6 +249,9 @@ func runEnvironmentCRLSchedule(args []string) error {
 
 	}
 	record := map[string]string{"environment": o.environment, "workspace": o.workspace, "image": o.image, "helper_revision": o.helperRevision, "stack": o.confirm, "installed_at": time.Now().UTC().Format(time.RFC3339)}
+	if o.binary != "" {
+		record["binary"] = o.binary
+	}
 	raw, _ := json.MarshalIndent(record, "", "  ")
 	if err := store.write("deployment/crl/schedule/installation.json", raw, true); err != nil {
 		return err
@@ -272,6 +310,13 @@ func renderCRLScheduleRunner(o crlScheduleOptions, store secretStore, path strin
 	dir := filepath.Join(store.Root, "deployment/crl/schedule")
 	// The engine owns the per-environment lock. Both schedulers serialize this
 	// one service, and manual runs enter the same engine lock.
+	renew := "/bin/bash " + shellSingleQuote(filepath.Join(o.workspace, "scripts/renew-environment-crls.sh"))
+	doctor := "/bin/bash " + shellSingleQuote(filepath.Join(o.workspace, "scripts/check-dev-pki.sh"))
+	if o.binary != "" {
+		base := shellSingleQuote(o.binary) + " deployment "
+		renew = base + "renew-crls --scheduled --timeout 40m --workspace " + shellSingleQuote(o.workspace)
+		doctor = base + "pki-doctor --environment dev --workspace " + shellSingleQuote(o.workspace)
+	}
 	daily := ""
 	if o.environment == "dev" {
 		// Keep the CRL scheduler's status and exit code independent. A failed
@@ -281,7 +326,7 @@ day=$(/bin/date -u +%Y-%m-%d)
 last=
 if [[ -f "$state/pki-doctor-day" ]]; then read -r last < "$state/pki-doctor-day"; fi
 if [[ "$day" != "$last" && "$rc" -eq 0 ]]; then
-  /bin/bash ` + shellSingleQuote(filepath.Join(o.workspace, "scripts/check-dev-pki.sh")) + ` >"$state/pki-doctor.log.tmp.$$" 2>&1
+  ` + doctor + ` >"$state/pki-doctor.log.tmp.$$" 2>&1
   result=$?
   printf 'PKI Doctor exit_code=%s day=%s\n' "$result" "$day" >>"$state/pki-doctor.log.tmp.$$"
   /bin/mv "$state/pki-doctor.log.tmp.$$" "$state/pki-doctor.log" &&
@@ -309,7 +354,7 @@ trap finish EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 /bin/date -u +%Y-%m-%dT%H:%M:%SZ > "$state/last-started.txt"
-` + "/bin/bash " + shellSingleQuote(filepath.Join(o.workspace, "scripts/renew-environment-crls.sh")) + " --environment " + shellSingleQuote(o.environment) + " --execute --recover --confirm " + shellSingleQuote(o.confirm) + " --image " + shellSingleQuote(o.image) + " --helper-revision " + shellSingleQuote(o.helperRevision) + "\n" + daily
+` + renew + " --environment " + shellSingleQuote(o.environment) + " --execute --recover --confirm " + shellSingleQuote(o.confirm) + " --image " + shellSingleQuote(o.image) + " --helper-revision " + shellSingleQuote(o.helperRevision) + "\n" + daily
 }
 
 func renderCRLScheduleNative(platform, home string, store secretStore) (map[string]string, error) {

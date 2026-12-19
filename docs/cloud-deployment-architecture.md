@@ -3503,6 +3503,20 @@ The dev CRL runner writes `pki-doctor-day` and replaces `pki-doctor.log` in
 day to avoid duplicate diagnostics. Operators read the report and exit code.
 A failed diagnostic cannot replay CRL maintenance or change its exit status.
 
+### Independent dev CRL alerts
+
+On macOS the separate per-user agent `com.rtk-cloud.crl-watch.dev` runs a
+permanently installed binary every 15 minutes and at load. It consults
+launchd, the scheduler result and success records, the dev registry (one
+read-only query via the canonical Kubernetes identity), and the four offline
+Root journals. It writes `deployment/crl/watch/status.json` and retains the
+last incident at `deployment/crl/watch/last-alert.json` in the dev store,
+using private directories and files. The separate 0600 LaunchAgent plist
+under `~/Library/LaunchAgents/` contains no credentials. The watchdog never
+signs, acquires a deployment lease or invokes the maintenance runner. Local
+notifications require a running logged-in Mac with notifications enabled.
+A separate host monitor is required to detect this Mac being offline.
+
 ### Environment CRL maintenance scheduler
 
 The existing-environment CRL maintenance entry is

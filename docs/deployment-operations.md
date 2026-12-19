@@ -4655,6 +4655,38 @@ lead is exhausted. After recovery, repeat the maintenance command to establish
 idempotence and run `scripts/check-deployment-health.sh --environment <name>`;
 CRL maintenance alone does not establish whole-environment health.
 
+### Dev CRL renewal and independent macOS alerts
+
+Use a durable, private, versioned build of the reviewed CLI for both commands.
+The executable must outlive the schedule. Keep it outside the secret store.
+Do not use a temporary `go run` binary. Use the exact reviewed dev image,
+source revision and a stable checkout. Install after recovery and ACK readback.
+
+```bash
+"$CLI" deployment crl-schedule install --environment dev --use-installed-binary \
+  --confirm video-cloud-dev --workspace "$WORKSPACE" --image "$IMAGE" --helper-revision "$REVISION"
+"$CLI" deployment crl-schedule install-watch --environment dev
+"$CLI" deployment crl-schedule watch --environment dev
+```
+
+The compiled hourly dev runner first checks the registry and completed
+maintenance evidence. Healthy ticks finish without the exclusive lease.
+When an offline Root has 48 hours or less remaining, an online issuer has
+one hour or less, or prior maintenance is incomplete, the native engine
+rechecks custody and current CRLs under lock, with a 40-minute budget.
+An unavailable registry fails the tick. The daily Doctor remains diagnostic.
+
+The independent watchdog alerts locally for a missing service, failed run,
+incomplete results, a missing success or one older than two hours, an
+inaccessible registry, a change in issuer count since maintenance, overdue
+renewal or an incomplete maintenance or Root journal. It repeats unchanged alerts hourly and reports
+recovery. Check `deployment/crl/watch/status.json` and `last-alert.json`
+under the canonical dev store. Exit zero means the current watch passed.
+Check both agents with `launchctl print gui/$(id -u)/<label>`. To retire
+the watchdog, boot out `com.rtk-cloud.crl-watch.dev` and remove its matching
+plist from `~/Library/LaunchAgents` separately. Removing the renewal schedule
+alone must leave the alarm active.
+
 ### Observe an already replaced bootstrap identity Pod
 
 For an admitted original-generation Pod restart whose original deadline has
