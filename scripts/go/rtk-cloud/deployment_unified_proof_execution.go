@@ -116,12 +116,22 @@ func safeQualifiedExecutionFailure(err error) deploymentplan.GateResult {
 	return row
 }
 
+// A killed kubectl may also report a request timeout. Only the original
+// execution context can tell us that the whole attempt has run out of time.
+func executionReadError(ctx context.Context, err error) error {
+	var b *deploymentplan.Blocker
+	if ctx.Err() != nil && errors.As(err, &b) && b.ID == "deployment.access.resource" && (b.Code == "KUBE_TIMEOUT" || b.Code == "CHECK_CANCELLED") {
+		return ctx.Err()
+	}
+	return err
+}
+
 // The saved qualification supplies all preflight gates. Only current mutable
 // execution prerequisites run here; neither compilation nor Qualify is repeated.
 func executeQualifiedEnvironmentDeployment(ctx context.Context, c *compiledEnvironmentDeployment, o unifiedDeploymentOptions, out, diagnostics io.Writer, deps unifiedDeploymentDependencies, report *unifiedDeploymentReport) error {
 	fail := func(err error) error {
 		report.Decision = "NO-GO"
-		report.Gates = append(report.Gates, safeQualifiedExecutionFailure(err))
+		report.Gates = append(report.Gates, safeQualifiedExecutionFailure(executionReadError(ctx, err)))
 		return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))
 	}
 	if c == nil || c.Plan == nil || c.Proof == nil || c.Proof.Qualification.Decision != "GO" || c.Proof.Qualification.PlanSHA256 != c.Plan.SHA256() {
@@ -183,6 +193,7 @@ func executeQualifiedEnvironmentDeployment(ctx context.Context, c *compiledEnvir
 			}
 			environmentDeploymentProgressResult(checkCtx, stage, status)
 			if err != nil {
+				err = executionReadError(checkCtx, err)
 				row = safeQualifiedExecutionFailure(err)
 				row.CheckID, row.ID, row.EvidenceSource = row.ID, stage, "execution"
 				if row.CheckID == "deployment.execution" && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {

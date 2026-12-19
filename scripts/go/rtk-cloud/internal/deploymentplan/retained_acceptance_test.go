@@ -116,7 +116,7 @@ func TestResumeRetainedAcceptance(t *testing.T) {
 			if mode == "normal-execution" {
 				err = p.Execute(ctx, b, sha, root, check, check, accept)
 			} else {
-				err = p.ResumeRetainedAcceptance(ctx, b, sha, jsha, root, func(ctx context.Context, plan *Plan) (map[string]Object, error) { return nil, check(ctx, plan) }, accept)
+				err = p.ResumeRetainedAcceptance(ctx, b, sha, RetainedFailure{jsha, "deployment.post-deploy"}, root, func(ctx context.Context, plan *Plan) (map[string]Object, error) { return nil, check(ctx, plan) }, accept)
 			}
 			if (err == nil) != (mode == "399") {
 				t.Fatalf("outcome: %v", err)
@@ -178,7 +178,7 @@ func TestRetainedAcceptanceFreshInventory(t *testing.T) {
 				accepted = true
 				return nil
 			}
-			err := p.ResumeRetainedAcceptance(t.Context(), b, sha, Digest(j), root, inventory, accept)
+			err := p.ResumeRetainedAcceptance(t.Context(), b, sha, RetainedFailure{Digest(j), "deployment.post-deploy"}, root, inventory, accept)
 			wantFences, wantGets := 3, 0
 			if mode == "pre-owner" {
 				wantFences = 2

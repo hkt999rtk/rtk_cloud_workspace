@@ -55,12 +55,17 @@ type Definition struct {
 	Retire       bool
 }
 
-type Blocker struct{ ID, Resource, Cause, Next string }
+type Blocker struct {
+	ID, Resource, Cause, Next string
+	Code                      string `json:"-"`
+}
 
 func (b *Blocker) Error() string {
 	return fmt.Sprintf("%s %s: %s; next: %s", b.ID, b.Resource, b.Cause, b.Next)
 }
-func blocked(id, resource, cause, next string) error { return &Blocker{id, resource, cause, next} }
+func blocked(id, resource, cause, next string) error {
+	return &Blocker{ID: id, Resource: resource, Cause: cause, Next: next}
+}
 
 func Map(v any) Object    { m, _ := v.(map[string]any); return m }
 func String(v any) string { s, _ := v.(string); return s }

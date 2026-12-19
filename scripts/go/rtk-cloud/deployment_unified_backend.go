@@ -48,6 +48,11 @@ func (b environmentKubernetesBackend) AdmissionConcurrency() int {
 	return environmentDeploymentCheckConcurrency
 }
 
+func (b environmentKubernetesBackend) VerificationBackend() deploymentplan.Backend {
+	b.parallelRetained = true
+	return b
+}
+
 func (b environmentKubernetesBackend) RetainedCheckConcurrency() int {
 	if b.parallelRetained {
 		return environmentDeploymentCheckConcurrency
@@ -502,7 +507,7 @@ func resourceReadBlocker(resource string, failure *deploymentRuntimeError) error
 	case "CHECK_CANCELLED":
 		next = "repeat the cancelled qualification to obtain fresh resource evidence"
 	}
-	return &deploymentplan.Blocker{ID: "deployment.access.resource", Resource: resource, Cause: "cannot read the selected resource [" + failure.code + "]", Next: next}
+	return &deploymentplan.Blocker{ID: "deployment.access.resource", Resource: resource, Code: failure.code, Cause: "cannot read the selected resource [" + failure.code + "]", Next: next}
 }
 
 type environmentOwnerReadOutput struct {

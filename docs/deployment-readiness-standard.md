@@ -409,8 +409,8 @@ non-`retain` action or current owner drift remains NO-GO. An old accepted journa
 alone cannot establish completion of the current invocation.
 
 [Dev retained upgrade acceptance](deployment-operations.md#resume-failed-dev-acceptance-for-a-retained-upgrade)
-is a separate recovery for an observed final health failure after all retained
-resources completed. It cannot admit a new deployment or continue partial writes.
+is a separate recovery for an observed final health failure or timeout during
+final UID verification after all retained resources completed. It cannot admit a new deployment or continue partial writes.
 
 For `deployment.execution.permissions`, distinguish the target operation from
 the API call that reviews it. Only a valid negative SelfSubjectAccessReview

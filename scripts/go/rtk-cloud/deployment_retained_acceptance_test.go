@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -196,16 +199,37 @@ func TestRetainedAcceptanceHistoricalProofIsNotDeploymentAdmission(t *testing.T)
 // Exercise the CLI, frozen input/source checks, actual Lease protocol and
 // receipt together. Only kubectl, Git and the terminal health probe are fake.
 func TestRetainedAcceptanceIsolatedCommand(t *testing.T) {
+	for _, stage := range []string{"deployment.post-deploy", deploymentplan.LegacyOwnershipTimeout, deploymentplan.OwnershipDeadline, deploymentplan.OwnershipReadTimeout} {
+		t.Run(stage, func(t *testing.T) { isolatedRetainedCommand(t, stage) })
+	}
+}
+
+func isolatedRetainedCommand(t *testing.T, stage string) {
 	c := fenceDiagnosticFixture(t)
 	cfg, store := c.Configuration, c.Store
 	stack := cfg.Values["CLOUD_STACK_NAME"]
 	obj := deploymentplan.Object{"apiVersion": "v1", "kind": "Service", "metadata": deploymentplan.Object{"name": "original", "namespace": stack + "-platform", "uid": "original", "resourceVersion": "1", "labels": deploymentplan.Object{"rtk.realtek.com/stack": stack}}, "spec": deploymentplan.Object{"type": "ClusterIP"}}
 	c.Release = environmentRelease{Schema: "rtk-cloud.release/v1", Environment: "dev", Stack: stack, WorkspaceRevision: strings.Repeat("a", 40), Images: map[string]environmentReleaseImage{"LKE_REDIS_IMAGE": {Reference: "docker.io/library/redis@sha256:" + strings.Repeat("b", 64)}}}
-	c.Bindings.Owners[deploymentplan.ID(obj)] = "original"
+	count := 1
+	if stage == deploymentplan.LegacyOwnershipTimeout {
+		count = 399
+	}
+	var objects []deploymentplan.Object
+	var definitions []deploymentplan.Definition
+	for i := 0; i < count; i++ {
+		o := deploymentplan.Clone(obj)
+		name := fmt.Sprintf("service-%03d", i)
+		deploymentplan.Map(o["metadata"])["name"] = name
+		deploymentplan.Map(o["metadata"])["uid"] = name
+		objects = append(objects, o)
+		c.Bindings.Owners[deploymentplan.ID(o)] = name
+		definitions = append(definitions, deploymentplan.Definition{Object: deploymentplan.Projection(o), Phase: "configuration", Retain: true})
+	}
+	obj = objects[0]
 	in := c.Plan.Inputs
 	in.ReleaseSHA256 = deploymentplan.Digest(c.Release)
 	in.BindingsSHA256 = deploymentplan.Digest(c.Bindings)
-	p, err := deploymentplan.Compile(in, []deploymentplan.Definition{{Object: deploymentplan.Projection(obj), Phase: "configuration", Retain: true}}, []deploymentplan.Object{obj})
+	p, err := deploymentplan.Compile(in, definitions, objects)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,12 +256,26 @@ func TestRetainedAcceptanceIsolatedCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, report, _ := writeFailedRetainedReport(t, c)
+	_, report, failed := writeFailedRetainedReport(t, c)
 	dir := filepath.Join(store.Root, "deployment", "rollback", sha)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	j := deploymentplan.Journal{PlanSHA256: sha, AcceptanceStarted: true, Completed: []string{deploymentplan.ID(obj)}, Owners: c.Bindings.Owners, Failed: "deployment.post-deploy"}
+	j := deploymentplan.Journal{PlanSHA256: sha, AcceptanceStarted: true, Owners: c.Bindings.Owners, Failed: stage}
+	for _, r := range p.Resources {
+		j.Completed = append(j.Completed, r.ID)
+	}
+	var logSHA string
+	last := &failed.Gates[len(failed.Gates)-1]
+	last.ID = stage
+	if stage == deploymentplan.LegacyOwnershipTimeout {
+		j.Failed = ""
+		last.ID = "deployment.access.resource"
+		last.Cause = "cannot read the selected resource [KUBE_TIMEOUT] (" + p.Resources[303].ID + ")"
+		report, logSHA = syntheticOwnershipLog(t, c.Store, failed)
+	} else if err := writeUnifiedDeploymentReport(report, failed); err != nil {
+		t.Fatal(err)
+	}
 	writeSyntheticPreflightJSON(t, filepath.Join(dir, "plan.json"), p)
 	writeSyntheticPreflightJSON(t, filepath.Join(dir, "journal.json"), j)
 	fake := t.TempDir()
@@ -258,7 +296,7 @@ if a[0]=="get":
  elif k=="namespace":
   with (root/"inventories").open("a") as log:log.write("1")
   print(json.dumps({"items":[{"kind":"Namespace","apiVersion":"v1","metadata":{"name":"video-cloud-dev-platform","uid":"ns"}}]}))
- elif k.startswith("deployment,"):print(json.dumps({"items":[json.loads((root/"service").read_text())]}))
+ elif k.startswith("deployment,"):print(json.dumps({"items":json.loads((root/"service").read_text())}))
  elif k.startswith("clusterrole,") or k=="validatingwebhookconfiguration":print('{"items":[]}')
  else:sys.exit(2)
 elif a[0]=="create":
@@ -282,15 +320,27 @@ else:sys.exit(3)
 	}
 	t.Setenv("PATH", fake+string(os.PathListSeparator)+os.Getenv("PATH"))
 	args := []string{"--environment", "dev", "--workspace", cfg.Workspace, "--confirm", stack, "--plan-sha256", sha, "--journal-sha256", deploymentplan.Digest(j), "--failed-report", report}
+	if logSHA != "" {
+		if runRetainedAcceptanceWithCheck(append(args, "--check-only"), nil) == nil {
+			t.Fatal("unreviewed log")
+		}
+		args = append(args, "--failed-log-sha256", logSHA)
+	}
+	if err := runRetainedAcceptanceWithCheck(append(args, "--check-only"), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(fake, "inventories")); !os.IsNotExist(err) {
+		t.Fatal("local check contacted cluster")
+	}
 	calls := 0
 	for _, mode := range []string{"health-failed", "drift", "pass"} {
 		pass := mode == "pass"
-		writeSyntheticPreflightJSON(t, filepath.Join(fake, "service"), obj)
+		writeSyntheticPreflightJSON(t, filepath.Join(fake, "service"), objects)
 		if err := os.WriteFile(filepath.Join(fake, "inventories"), nil, 0600); err != nil {
 			t.Fatal(err)
 		}
 		err := runRetainedAcceptanceWithCheck(args, func(ctx context.Context, target *compiledEnvironmentDeployment, live []deploymentplan.Object) error {
-			if len(live) != 2 || deploymentplan.ID(live[1]) != target.Plan.Resources[0].ID {
+			if len(live) != count+1 || deploymentplan.ID(live[1]) != target.Plan.Resources[0].ID {
 				t.Fatal("missing same-phase workload collection")
 			}
 			calls++
@@ -308,7 +358,7 @@ else:sys.exit(3)
 			case "drift":
 				changed := deploymentplan.Clone(obj)
 				deploymentplan.Map(changed["spec"])["type"] = "NodePort"
-				writeSyntheticPreflightJSON(t, filepath.Join(fake, "service"), changed)
+				writeSyntheticPreflightJSON(t, filepath.Join(fake, "service"), append([]deploymentplan.Object{changed}, objects[1:]...))
 			}
 			return nil
 		})
@@ -333,11 +383,80 @@ else:sys.exit(3)
 		if (len(paths) == 1) != pass {
 			t.Fatal("unexpected receipt count", len(paths))
 		}
+		if pass {
+			var receipt retainedAcceptanceReceipt
+			if err := readEnvironmentPreflightJSON(paths[0], &receipt); err != nil || receipt.OriginalLog != logSHA || receipt.Count != count || !receipt.Accepted || !receipt.Completed || receipt.Plan != sha || receipt.Journal != deploymentplan.Digest(j) {
+				t.Fatal("receipt did not round trip", err)
+			}
+			if data, err := os.ReadFile(filepath.Join(dir, "journal.json")); err != nil || environmentPreflightBytesSHA256(data) != receipt.Journal {
+				t.Fatal("original journal modified")
+			}
+		}
 		if _, err := os.Stat(filepath.Join(fake, "lease")); !os.IsNotExist(err) || checkLocalExecutionFence(store.Root) != nil {
 			t.Fatal("execution locks remain")
 		}
 	}
 	if calls != 3 {
 		t.Fatal("unexpected health calls", calls)
+	}
+}
+
+func syntheticOwnershipLog(t *testing.T, store secretStore, r unifiedDeploymentReport) (string, string) {
+	t.Helper()
+	log, err := openEnvironmentProgressLog(store.Environment, "upgrade")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fmt.Fprintf(log, "started_at=%s environment=dev action=upgrade\n", r.ExecutionAdmittedAt.Format(time.RFC3339))
+	for _, stage := range []string{"[OK] deployment.execution.verification", "[OK] deployment.execution.acceptance", "[OK] deployment.execution.verification", "[FAIL] deployment.execution.ownership", "[OK] deployment.execution.cleanup", "[FAIL] deployment.execution"} {
+		fmt.Fprintf(log, "%s elapsed=1s\n", stage)
+	}
+	fmt.Fprintf(log, "report=%s\n", raw)
+	if err := log.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path := log.file.Name()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path, environmentPreflightBytesSHA256(data)
+}
+
+func TestOwnershipLogCannotReplaceFailureEvidence(t *testing.T) {
+	c, _, r := failedRetainedReport(t)
+	last := &r.Gates[len(r.Gates)-1]
+	last.ID = "deployment.access.resource"
+	last.Cause = "cannot read the selected resource [KUBE_TIMEOUT] (" + c.Plan.Resources[0].ID + ")"
+	path, _ := syntheticOwnershipLog(t, c.Store, r)
+	load := func() error {
+		_, _, err := retainedAcceptanceSource(c.Configuration, c.Store, c.Plan.SHA256(), path)
+		return err
+	}
+	if err := load(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range [][2]string{
+		{"[OK] deployment.execution.acceptance", "[FAIL] deployment.execution.acceptance"},
+		{"[OK] deployment.execution.verification", "[SKIP] deployment.execution.verification"},
+		{"[FAIL] deployment.execution.ownership", "[FAIL] deployment.execution.lease"},
+		{"[OK] deployment.execution.cleanup", "[FAIL] deployment.execution.cleanup"},
+		{"report=", "report={}\nreport="}, {"KUBE_TIMEOUT", "KUBE_FORBIDDEN"}, {"[KUBE_TIMEOUT] (", "[KUBE_TIMEOUT] (unknown"},
+	} {
+		corrupted := bytes.Replace(raw, []byte(change[0]), []byte(change[1]), 1)
+		if err := os.WriteFile(path, corrupted, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if load() == nil {
+			t.Fatal("accepted changed log", change)
+		}
 	}
 }

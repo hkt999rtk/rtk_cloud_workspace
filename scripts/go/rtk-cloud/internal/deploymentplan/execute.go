@@ -320,7 +320,7 @@ func (p *Plan) parallelChecks(ctx context.Context, concurrency int, check func(R
 func preserveReadBlocker(err, fallback error) error {
 	var failure, defaultFailure *Blocker
 	if errors.As(err, &failure) && errors.As(fallback, &defaultFailure) && failure.Resource == defaultFailure.Resource && (failure.ID == "deployment.access.resource" || failure.ID == "deployment.access.storage") {
-		return &Blocker{ID: failure.ID, Resource: failure.Resource, Cause: failure.Cause, Next: failure.Next}
+		return &Blocker{ID: failure.ID, Resource: failure.Resource, Cause: failure.Cause, Next: failure.Next, Code: failure.Code}
 	}
 	return fallback
 }
@@ -339,7 +339,17 @@ type Journal struct {
 // Execute requires the current plan, real qualification and a private rollback
 // root. It never automatically reverts schema, PKI state or a concurrent update.
 func (p *Plan) Execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, phaseFences ...PhaseFence) (resultErr error) {
-	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, false, "", phaseFences...)
+	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, false, RetainedFailure{}, nil, phaseFences...)
+}
+
+// ExecuteUpgrade uses the same input/owner fence at every phase and after
+// acceptance. Only unchanged targets may consume that last collection.
+func (p *Plan) ExecuteUpgrade(ctx context.Context, backend Backend, sha, root string, qualify func(context.Context, *Plan) error, inventory PhaseFence, accept func(context.Context, *Plan) error) error {
+	if p.Operation != "upgrade" || inventory == nil {
+		return errors.New("upgrade plan and inventory fence required")
+	}
+	fence := func(ctx context.Context, p *Plan) error { _, err := inventory(ctx, p); return err }
+	return p.execute(ctx, backend, sha, root, qualify, fence, accept, false, RetainedFailure{}, inventory, inventory)
 }
 
 // ExecuteResumable continues only recorded, successful resource writes of the
@@ -347,26 +357,49 @@ func (p *Plan) Execute(ctx context.Context, backend Backend, expectedDigest, pri
 // or business transaction. An uncertain in-flight write always needs separate
 // reconciliation; an absent owner never authorizes adoption or recreation.
 func (p *Plan) ExecuteResumable(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, phaseFences ...PhaseFence) error {
-	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, true, "", phaseFences...)
+	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, true, RetainedFailure{}, nil, phaseFences...)
+}
+
+const (
+	OwnershipDeadline      = "deployment.execution.ownership.timeout"
+	OwnershipReadTimeout   = "deployment.execution.ownership.kube-timeout"
+	LegacyOwnershipTimeout = "legacy-ownership-timeout"
+)
+
+// The caller authenticates the original report and supplies the exact failed
+// stage. A missing journal failure is valid only for the old ownership logger.
+type RetainedFailure struct {
+	JournalSHA string
+	Stage      string
+}
+
+func (p *Plan) CheckRetainedAcceptance(planSHA, root string, failure RetainedFailure) error {
+	if p == nil || p.Version != Version || p.Operation != "upgrade" || p.Environment == "" || p.Stack != "video-cloud-"+p.Environment || failure.JournalSHA == "" || planSHA != p.SHA256() || !filepath.IsAbs(root) {
+		return existingExecutionEvidenceBlocker()
+	}
+	switch failure.Stage {
+	case "deployment.post-deploy", OwnershipDeadline, OwnershipReadTimeout, LegacyOwnershipTimeout:
+	default:
+		return existingExecutionEvidenceBlocker()
+	}
+	_, err := p.retainedEvidence(filepath.Join(root, "deployment", "rollback", planSHA), failure)
+	return err
 }
 
 // ResumeRetainedAcceptance has no apply path. Its caller verifies original
 // admission and publishes separate evidence only after ownership cleanup.
-func (p *Plan) ResumeRetainedAcceptance(ctx context.Context, backend Backend, planSHA, journalSHA, root string, inventory PhaseFence, accept func(context.Context, *Plan) error) error {
-	if p == nil || p.Version != Version || p.Operation != "upgrade" || p.Environment == "" || p.Stack != "video-cloud-"+p.Environment || journalSHA == "" || planSHA != p.SHA256() || !filepath.IsAbs(root) {
+func (p *Plan) ResumeRetainedAcceptance(ctx context.Context, backend Backend, planSHA string, failure RetainedFailure, root string, inventory PhaseFence, accept func(context.Context, *Plan) error) error {
+	if inventory == nil {
 		return existingExecutionEvidenceBlocker()
 	}
-	if _, err := p.retainedEvidence(filepath.Join(root, "deployment", "rollback", planSHA), journalSHA); err != nil {
+	if err := p.CheckRetainedAcceptance(planSHA, root, failure); err != nil {
 		return err
 	}
-	qualify := func(ctx context.Context, plan *Plan) error {
-		_, err := inventory(ctx, plan)
-		return err
-	}
-	return p.execute(ctx, backend, planSHA, root, qualify, qualify, accept, false, journalSHA, inventory)
+	qualify := func(ctx context.Context, plan *Plan) error { _, err := inventory(ctx, plan); return err }
+	return p.execute(ctx, backend, planSHA, root, qualify, qualify, accept, false, failure, nil, inventory)
 }
 
-func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, resumable bool, failedJournalSHA string, phaseFences ...PhaseFence) (resultErr error) {
+func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, resumable bool, recovery RetainedFailure, finalFence PhaseFence, phaseFences ...PhaseFence) (resultErr error) {
 	if expectedDigest == "" || expectedDigest != p.SHA256() {
 		return blocked("deployment.plan", "", "reviewed plan digest does not match", "repeat preflight and use its exact plan SHA-256")
 	}
@@ -433,7 +466,7 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			admission = p.recordedTarget(prior.journal)
 		}
 	}
-	if failedJournalSHA == "" {
+	if recovery.JournalSHA == "" {
 		if err := admission.Admit(ctx, backend); err != nil {
 			return err
 		}
@@ -582,12 +615,16 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			}
 			return p.saveAcceptedTargetVerification(privateRoot, fresh.journalRaw, owner, false)
 		}
-	} else if failedJournalSHA != "" || !errors.Is(journalErr, os.ErrNotExist) || !errors.Is(planErr, os.ErrNotExist) {
+	} else if recovery.JournalSHA != "" || !errors.Is(journalErr, os.ErrNotExist) || !errors.Is(planErr, os.ErrNotExist) {
 		emitProgress("", "recovery")
-		evidence, err := p.retainedEvidence(directory, failedJournalSHA)
+		evidence, err := p.retainedEvidence(directory, recovery)
 		if err != nil {
 			return err
 		}
+		// Both revalidation of an accepted upgrade and recovery of a failed
+		// acceptance require fresh observations on both sides of health checks.
+		sharedInventory := recovery.JournalSHA != "" || finalFence != nil
+		checks := p.verificationBackend(backend)
 		check := func() error {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -598,13 +635,13 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			}
 			var observed map[string]Object
 			var fenceErr error
-			if failedJournalSHA != "" {
+			if sharedInventory {
 				// Only this all-retain path can wait concurrently. Take the
 				// snapshot after every wait settles, on each side of acceptance.
 				if err := lease.Check(ctx); err != nil {
 					return blocked("deployment.execution.lease", "", "execution ownership changed before retained readiness checks", "preserve the original execution evidence")
 				}
-				if err := p.waitRetained(ctx, backend); err != nil {
+				if err := p.waitRetained(ctx, checks); err != nil {
 					return err
 				}
 				if p.SHA256() != expectedDigest {
@@ -623,8 +660,8 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			if err := lease.Check(ctx); err != nil {
 				return blocked("deployment.execution.lease", "", "execution ownership changed during retained-target revalidation", "review actual state and preserve the original accepted execution evidence")
 			}
-			if failedJournalSHA != "" {
-				if err := p.checkRetained(ctx, backend, evidence.journal, observed); err != nil {
+			if sharedInventory {
+				if err := p.checkRetained(ctx, checks, evidence.journal, observed); err != nil {
 					return err
 				}
 			} else if outcome, err := p.ReconcileOutcome(ctx, backend, evidence.journal); err != nil {
@@ -664,7 +701,7 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 		if err := check(); err != nil {
 			return err
 		}
-		fresh, err := p.retainedEvidence(directory, failedJournalSHA)
+		fresh, err := p.retainedEvidence(directory, recovery)
 		if err != nil || !bytes.Equal(evidence.planRaw, fresh.planRaw) || !bytes.Equal(evidence.journalRaw, fresh.journalRaw) {
 			return existingExecutionEvidenceBlocker()
 		}
@@ -683,7 +720,7 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 		if p.SHA256() != expectedDigest {
 			return blocked("deployment.inputs", "", "reviewed plan changed before retained-target verification was recorded", "repeat qualification and preserve the original accepted execution evidence")
 		}
-		if failedJournalSHA != "" {
+		if recovery.JournalSHA != "" {
 			return finishProgress(true)
 		}
 		if err := p.saveAcceptedTargetVerification(privateRoot, evidence.journalRaw, owner, true); err != nil {
@@ -953,9 +990,9 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			}
 		}
 	}
-	verify := func() error {
+	verify := func(snapshot PhaseFence) error {
 		emitProgress("", "verification")
-		if err := p.Verify(ctx, backend); err != nil {
+		if err := p.verify(ctx, backend, snapshot); err != nil {
 			journal.Failed = "deployment.post-deploy"
 			var blocker *Blocker
 			if errors.As(err, &blocker) && blocker.Resource != "" {
@@ -968,7 +1005,7 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 		}
 		return nil
 	}
-	if err := verify(); err != nil {
+	if err := verify(nil); err != nil {
 		return err
 	}
 	// Keep distributed ownership through PKI, public endpoint and business
@@ -995,25 +1032,39 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 		_ = saveJournal(directory, journal)
 		return blocked("deployment.post-deploy", "", "complete PKI, endpoint and business-flow acceptance failed", "inspect private evidence and repair the actual target; qualify a new plan or recovery before another deployment")
 	}
-	if p.SHA256() != expectedDigest || fence(ctx, p) != nil {
+	for _, r := range p.Resources {
+		if r.Action != "retain" {
+			finalFence = nil
+			break
+		}
+	}
+	if p.SHA256() != expectedDigest || (finalFence == nil && fence(ctx, p) != nil) {
 		return blocked("deployment.inputs", "", "reviewed inputs changed during acceptance", "requalify the actual target and retained recovery evidence before completing deployment")
 	}
 	if err := finishProgress(true); err != nil {
 		return err
 	}
-	if err := verify(); err != nil {
+	if err := verify(finalFence); err != nil {
 		return err
 	}
 	emitProgress("", "ownership")
-	for _, resource := range p.Resources {
-		if resource.Action == "retire" {
-			continue
+	if err := p.verifyOwners(ctx, backend, journal); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			journal.Failed = OwnershipDeadline
+			if saveErr := saveJournal(directory, journal); saveErr != nil {
+				return saveErr
+			}
+			return blocked(journal.Failed, "", "execution deadline reached during final owner verification", "preserve the original plan, report and journal for retained acceptance")
 		}
-		id, owner := resource.ID, journal.Owners[resource.ID]
-		actual, err := backend.Read(ctx, id)
-		if err != nil || owner == "" || String(Map(actual["metadata"])["uid"]) != owner {
-			return preserveReadBlocker(err, blocked("deployment.ownership", id, "recorded owner changed after rollout", "inspect the private journal; do not adopt a replacement implicitly"))
+		var failure *Blocker
+		if errors.As(err, &failure) && failure.ID == "deployment.access.resource" && failure.Code == "KUBE_TIMEOUT" {
+			journal.Failed = OwnershipReadTimeout
+			if saveErr := saveJournal(directory, journal); saveErr != nil {
+				return saveErr
+			}
+			return blocked(journal.Failed, failure.Resource, failure.Cause, failure.Next)
 		}
+		return err
 	}
 	if err := lease.Check(ctx); err != nil {
 		return blocked("deployment.execution.lease", "", "cluster execution ownership changed before completion", "reconcile actual state and the execution journal before completing deployment")
@@ -1047,7 +1098,7 @@ func existingExecutionEvidenceBlocker() error {
 
 // Ordinary execution still requires a previously accepted target. Only the
 // separate acceptance command supplies a reviewed failed journal hash.
-func (p *Plan) retainedEvidence(directory, failedJournalSHA string) (retainedExecutionEvidence, error) {
+func (p *Plan) retainedEvidence(directory string, recovery RetainedFailure) (retainedExecutionEvidence, error) {
 	var evidence retainedExecutionEvidence
 	if len(p.Resources) == 0 {
 		return evidence, existingExecutionEvidenceBlocker()
@@ -1078,21 +1129,25 @@ func (p *Plan) retainedEvidence(directory, failedJournalSHA string) (retainedExe
 	}
 	evidence.planRaw, evidence.journalRaw = planRaw, journalRaw
 	j := evidence.journal
-	if failedJournalSHA == "" {
+	if recovery.JournalSHA == "" {
 		if !j.Accepted || j.Failed != "" {
 			return evidence, existingExecutionEvidenceBlocker()
 		}
 	} else {
-		if j.Accepted || j.Failed != "deployment.post-deploy" || len(j.RejectedCreates) != 0 || fmt.Sprintf("%x", sha256.Sum256(journalRaw)) != failedJournalSHA {
+		expected := recovery.Stage
+		if expected == LegacyOwnershipTimeout {
+			expected = ""
+		}
+		if j.Accepted || j.Failed != expected || len(j.RejectedCreates) != 0 || fmt.Sprintf("%x", sha256.Sum256(journalRaw)) != recovery.JournalSHA {
 			return evidence, existingExecutionEvidenceBlocker()
 		}
-		seen := map[string]bool{}
-		for i, r := range p.Resources {
-			if r.ID == "" || seen[r.ID] || r.UID == "" || j.Completed[i] != r.ID || j.Owners[r.ID] != r.UID {
-				return evidence, existingExecutionEvidenceBlocker()
-			}
-			seen[r.ID] = true
+	}
+	seen := map[string]bool{}
+	for i, r := range p.Resources {
+		if r.ID == "" || seen[r.ID] || r.UID == "" || j.Completed[i] != r.ID || j.Owners[r.ID] != r.UID {
+			return evidence, existingExecutionEvidenceBlocker()
 		}
+		seen[r.ID] = true
 	}
 	return evidence, nil
 }
@@ -1281,8 +1336,40 @@ func checkJournalResource(ctx context.Context, backend Backend, journal Journal,
 	return nil
 }
 
+// A dedicated backend copy suppresses per-wait stage changes in concurrent
+// PVC checks. Backends that have not opted in stay serial.
+func (p *Plan) verificationBackend(b Backend) Backend {
+	if p.Operation == "upgrade" {
+		if v, ok := b.(interface{ VerificationBackend() Backend }); ok {
+			return v.VerificationBackend()
+		}
+	}
+	return b
+}
+
+func (p *Plan) verifyOwners(ctx context.Context, backend Backend, journal Journal) error {
+	backend = p.verificationBackend(backend)
+	return p.parallelChecks(ctx, retainedConcurrency(backend), func(r Resource) error {
+		if r.Action == "retire" {
+			return nil
+		}
+		actual, err := backend.Read(ctx, r.ID)
+		owner := journal.Owners[r.ID]
+		if err != nil || owner == "" || String(Map(actual["metadata"])["uid"]) != owner {
+			return preserveReadBlocker(err, blocked("deployment.ownership", r.ID, "recorded owner changed after rollout", "inspect the private journal; do not adopt a replacement implicitly"))
+		}
+		return nil
+	}, nil)
+}
+
 func (p *Plan) Verify(ctx context.Context, backend Backend) error {
-	for _, resource := range p.Resources {
+	return p.verify(ctx, backend, nil)
+}
+
+func (p *Plan) verify(ctx context.Context, backend Backend, snapshot PhaseFence) error {
+	backend = p.verificationBackend(backend)
+	limit := retainedConcurrency(backend)
+	wait := func(resource Resource) error {
 		if resource.Action != "retire" && String(resource.Desired["kind"]) == "PersistentVolumeClaim" {
 			if err := backend.Wait(ctx, resource); err != nil {
 				var failure *Blocker
@@ -1298,12 +1385,40 @@ func (p *Plan) Verify(ctx context.Context, backend Backend) error {
 				return blocked("deployment.storage.binding", resource.ID, "persistent storage binding could not be verified after consumer rollout", "inspect the original claim phase, storage provider and wait error; keep the execution journal and ownership fence for recovery")
 			}
 		}
-		current, err := backend.Read(ctx, resource.ID)
+
+		return nil
+	}
+	var observed map[string]Object
+	if snapshot != nil {
+		// Waits can change bindings. Observe only after all waits have settled.
+		if err := p.parallelChecks(ctx, limit, wait, nil); err != nil {
+			return err
+		}
+		var err error
+		observed, err = snapshot(ctx, p)
+		if err != nil {
+			return err
+		}
+	}
+	return p.parallelChecks(ctx, limit, func(resource Resource) error {
+		if snapshot == nil {
+			if err := wait(resource); err != nil {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		current, found := observed[resource.ID]
+		var err error
+		if !found {
+			current, err = backend.Read(ctx, resource.ID)
+		}
 		if resource.Action == "retire" {
 			if err != nil || current != nil {
 				return preserveReadBlocker(err, blocked("deployment.retirement", resource.ID, "retired owner still exists", "inspect termination blockers without deleting data or concurrent owners"))
 			}
-			continue
+			return nil
 		}
 		if err != nil || current == nil || !Matches(resource.Desired, current) {
 			return preserveReadBlocker(err, blocked("deployment.post-deploy", resource.ID, "actual resource does not match the qualified desired state", "inspect workload health and the private rollout journal before recovery"))
@@ -1316,8 +1431,8 @@ func (p *Plan) Verify(ctx context.Context, backend Backend) error {
 				return err
 			}
 		}
-	}
-	return nil
+		return nil
+	}, nil)
 }
 
 func privateDirectory(path string) error {
