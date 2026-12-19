@@ -523,3 +523,73 @@ func TestPreflightGateEvidenceBindsCheckedResponsesWithoutPromotingMissingEviden
 		t.Fatal("response hash fabricated absent verifier evidence", e, err)
 	}
 }
+
+func TestUpgradeAutomaticReport(t *testing.T) {
+	for _, mode := range []string{"pass", "failed", "cancel", "timeout", "publish-error"} {
+		t.Run(mode, func(t *testing.T) {
+			c, deps, _ := unifiedCLIProfile(t, "dev")
+			var out, diag bytes.Buffer
+			store, err := newSecretStore("", "dev")
+			if err != nil {
+				t.Fatal(err)
+			}
+			root := filepath.Join(store.Root, "deployment", "reports")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			args := []string{"--environment", "dev", "--confirm", c.Plan.Stack, "--plan-sha256", c.Plan.SHA256()}
+			if mode == "timeout" {
+				args = append(args, "--timeout", "250ms")
+			}
+			deps.Accept = func(check context.Context, _ *compiledEnvironmentDeployment) error {
+				switch mode {
+				case "failed":
+					return errors.New("never-public")
+				case "cancel":
+					cancel()
+					return check.Err()
+				case "timeout":
+					<-check.Done()
+					return check.Err()
+				case "publish-error":
+					if err := os.WriteFile(root, []byte("occupied"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return nil
+			}
+			err = runUnifiedEnvironmentDeploymentWithDependencies(ctx, "upgrade", args, &out, &diag, deps)
+			pass := mode == "pass"
+			if (err == nil) != pass || strings.Contains(out.String(), "completed=true") != pass {
+				t.Fatal(err, out.String())
+			}
+			if mode == "publish-error" {
+				if !strings.Contains(diag.String(), "cannot publish") {
+					t.Fatal(diag.String())
+				}
+				return
+			}
+			paths, _ := filepath.Glob(filepath.Join(root, "upgrade-*.json"))
+			if len(paths) != 1 || !strings.Contains(diag.String(), paths[0]) {
+				t.Fatal("unique private upgrade report missing", diag.String())
+			}
+			raw, err := readBoundedDerivedArtifact(paths[0])
+			var r unifiedDeploymentReport
+			if err != nil || decodeEnvironmentJSON(raw, &r) != nil || r.Completed != pass || r.ExecutionAdmittedAt == nil || r.Plan.PlanSHA256 != c.Plan.SHA256() || bytes.Contains(raw, []byte("never-public")) || (!pass && r.Decision != "NO-GO") {
+				t.Fatal("incorrect report", err)
+			}
+		})
+	}
+}
+
+func TestExecutionReadErrorDistinguishesDeadline(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	err := resourceReadBlocker("Service/test/probe", &deploymentRuntimeError{code: "KUBE_TIMEOUT"})
+	if executionReadError(t.Context(), err) != err || !errors.Is(executionReadError(ctx, err), context.DeadlineExceeded) {
+		t.Fatal("execution and API deadlines conflated")
+	}
+	denied := resourceReadBlocker("Service/test/probe", &deploymentRuntimeError{code: "KUBE_FORBIDDEN"})
+	if executionReadError(ctx, denied) != denied {
+		t.Fatal("masked permission denial")
+	}
+}

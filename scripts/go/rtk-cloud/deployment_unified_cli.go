@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -341,15 +342,16 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 			if !admission.claimed.CompareAndSwap(false, true) {
 				return preflightExecutionProofBlocker("the admitted execution attempt was already started")
 			}
-			if err := c.Plan.Execute(ctx, upgradeOpenBaoBackend(c), sha, c.Store.Root, qualify, c.Fence, func(ctx context.Context, p *deploymentplan.Plan) error {
+			verify := func(ctx context.Context, p *deploymentplan.Plan) error {
 				if err := c.Backend.CheckTargetWorkloads(ctx, p); err != nil {
 					return err
 				}
 				return accept(ctx, c)
-			}, c.FenceInventory); err != nil {
-				return err
 			}
-			return nil
+			if c.Plan.Operation == "upgrade" {
+				return c.Plan.ExecuteUpgrade(ctx, upgradeOpenBaoBackend(c), sha, c.Store.Root, qualify, c.FenceInventory, verify)
+			}
+			return c.Plan.Execute(ctx, c.Backend, sha, c.Store.Root, qualify, c.Fence, verify, c.FenceInventory)
 		},
 	}
 }
@@ -547,6 +549,18 @@ func runUnifiedEnvironmentDeploymentWithDependencies(parent context.Context, act
 			}
 		}
 	}()
+	if action == "upgrade" && o.Report == "" {
+		// Pair the report with this invocation's unique private progress log.
+		logPath := progressLog.file.Name()
+		o.Report = filepath.Join(filepath.Dir(filepath.Dir(logPath)), "reports", strings.TrimSuffix(filepath.Base(logPath), ".log")+".json")
+		if err := validateEnvironmentDeploymentReportPath(cfg.Environment, o.Report); err != nil {
+			return err
+		}
+		if _, err := os.Lstat(o.Report); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("private upgrade report path already in use")
+		}
+		fmt.Fprintln(diagnostics, "deployment-report:", o.Report)
+	}
 	ctx = context.WithValue(ctx, environmentProgressLogKey{}, io.Writer(progressLog))
 	fmt.Fprintf(progressLog, "started_at=%s environment=%s action=%s\n", time.Now().UTC().Format(time.RFC3339), cfg.Environment, action)
 	report := unifiedDeploymentReport{Schema: "rtk-cloud.deployment-report/v2", Environment: cfg.Environment, Operation: o.Operation, Decision: "NO-GO"}
@@ -838,13 +852,14 @@ func emitUnifiedDeploymentReport(out, diagnostics io.Writer, path string, report
 			fmt.Fprintf(out, "  cause: %s\n  next: %s\n  impact: %s\n  recheck: %s\n", row.Cause, row.Next, row.Impact, row.Recheck)
 		}
 	}
-	fmt.Fprintf(out, "%s environment=%s operation=%s scope=%s completed=%t\n", report.Decision, report.Environment, report.Operation, report.Scope, report.Completed)
 	if path != "" {
 		if err := writeUnifiedDeploymentReport(path, report); err != nil {
 			fmt.Fprintln(diagnostics, "error: cannot publish sanitized deployment report")
+			fmt.Fprintf(out, "NO-GO environment=%s operation=%s scope=%s completed=false\n", report.Environment, report.Operation, report.Scope)
 			return exitCode(1)
 		}
 	}
+	fmt.Fprintf(out, "%s environment=%s operation=%s scope=%s completed=%t\n", report.Decision, report.Environment, report.Operation, report.Scope, report.Completed)
 	return result
 }
 
@@ -867,7 +882,14 @@ func writeUnifiedDeploymentReport(path string, report unifiedDeploymentReport) e
 	if err != nil {
 		return err
 	}
-	return writePrivateDeploymentReportJSON(path, raw)
+	if err := writePrivateDeploymentReportJSON(path, raw); err != nil {
+		return err
+	}
+	saved, err := readBoundedDerivedArtifact(path)
+	if err != nil || !bytes.Equal(saved, append(raw, '\n')) {
+		return errors.New("private deployment report could not be verified")
+	}
+	return nil
 }
 
 func validateEnvironmentDeploymentReportPath(environment, path string) error {

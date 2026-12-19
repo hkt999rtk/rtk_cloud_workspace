@@ -610,6 +610,13 @@ logs close last; report/log publication failures still fail the command. Check
 the exit status together with the final verdict rather than treating a stored
 GO record or an accepted journal as proof that the entire command succeeded.
 
+An upgrade automatically writes and reads back a private report in
+`deployment/reports/upgrade-<UTC>-<unique>.json`, paired by basename with
+`deployment/logs/upgrade-<UTC>-<unique>.log`. An explicit `--report` selects
+the destination instead. The CLI prints the default path on stderr. Keep
+the original files until recovery is complete. Reporting errors fail the
+command even after a successful execution.
+
 Preflight's optional report uses `rtk-cloud.deployment-report/v2` with a sanitized
 plan summary (`schema_version: 2`) and, when available, `qualification_sha256`, `qualified_at`,
 `evidence_valid_until` and `reused_preflight`. Admitted deployment reports also
@@ -650,8 +657,12 @@ owns admission, writes, final verification, journaling and fence cleanup.
 
 Use this command only when the original dev upgrade reached final health
 acceptance, every planned action was `retain`, and the complete ordered journal
-records `failed=deployment.post-deploy` with no in-flight operation. Review the
-failed deployment report and the original plan and journal before proceeding.
+contains every original UID with no in-flight operation. The report and
+journal must agree on the failed step. Eligible failures are health acceptance
+(`deployment.post-deploy`), the whole execution deadline during final UID
+verification (`deployment.execution.ownership.timeout`), or an individual
+Kubernetes read timeout in that phase (`deployment.execution.ownership.kube-timeout`).
+Review the original report, plan and journal before proceeding.
 Keep the original source checkout at the qualified revision and path. If the
 recovery tool was built from a later revision, pass the original checkout to
 `--workspace`. Use the same canonical dev store.
@@ -663,8 +674,21 @@ bash scripts/deploy-environment.sh resume-acceptance --environment dev \
   --failed-report ABSOLUTE_PATH_TO_FAILED_UPGRADE_REPORT
 ```
 
-Use the SHA-256 of the original private journal bytes. The report must be
-under `~/.config/rtk_cloud/dev/deployment/reports/`. The original qualification
+Add `--check-only` to verify local evidence, input hashes and the frozen
+Kubernetes identity without contacting the cluster,
+acquiring ownership or creating a receipt. This does not check live drift,
+current source identity or workload health. A real continuation repeats
+those checks under the original workspace and environment constraints.
+
+Use the SHA-256 of the original private journal bytes. Select the report under
+`~/.config/rtk_cloud/dev/deployment/reports/`. For an older final UID timeout
+where the journal has no failure field, select the original private
+`deployment/logs/upgrade-<UTC>-<unique>.log` with `--failed-report` and supply
+`--failed-log-sha256 REVIEWED_LOG_SHA256`. The log must show successful
+verification on both sides of health acceptance, failed final ownership,
+successful cleanup and the original embedded NO-GO report identifying a
+Kubernetes timeout on a planned resource. Never reconstruct a report from
+console output. The original qualification
 must still be the active generation. Its validity is checked at the original
 admission time only for this recovery. An expired GO cannot authorize deployment.
 Stop on changed inputs, credentials, release, owner or baseline. Do not remove

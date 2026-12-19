@@ -1,28 +1,92 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
+type retainedSource struct {
+	*environmentPreflightArtifact
+	stage  string
+	logSHA string
+}
+
+// Older upgrades saved the complete report as the final line of the private
+// progress log. Never infer an admission, a successful health check or a
+// failure stage from an incomplete journal or from stdout alone.
+func originalOwnershipReport(store secretStore, path string) ([]byte, string, error) {
+	invalid := errors.New("original private dev upgrade log with final ownership timeout required")
+	directory := filepath.Join(store.Root, "deployment", "logs")
+	name := filepath.Base(path)
+	if filepath.Dir(path) != directory || !strings.HasPrefix(name, "upgrade-") || !strings.HasSuffix(name, ".log") || validateEnvironmentPreflightDirectories(store, directory) != nil {
+		return nil, "", invalid
+	}
+	data, err := readBoundedDerivedArtifact(path)
+	if err != nil || !bytes.HasSuffix(data, []byte("\n")) {
+		return nil, "", invalid
+	}
+	lines := bytes.Split(data[:len(data)-1], []byte("\n"))
+	if !bytes.HasPrefix(lines[0], []byte("started_at=")) || !bytes.HasSuffix(lines[0], []byte(" environment=dev action=upgrade")) {
+		return nil, "", invalid
+	}
+	stages := []string{
+		"[OK] deployment.execution.verification",
+		"[OK] deployment.execution.acceptance",
+		"[OK] deployment.execution.verification",
+		"[FAIL] deployment.execution.ownership",
+		"[OK] deployment.execution.cleanup",
+		"[FAIL] deployment.execution",
+	}
+	for _, line := range lines[:len(lines)-1] {
+		if bytes.HasPrefix(line, []byte("report=")) {
+			return nil, "", invalid
+		}
+		stage, _, timed := strings.Cut(string(line), " elapsed=")
+		if strings.HasPrefix(stage, "[FAIL] ") || stage == "[OK] deployment.execution.verification" || stage == "[OK] deployment.execution.acceptance" || stage == "[OK] deployment.execution.cleanup" || stage == "[OK] deployment.execution.ownership" || stage == "[OK] deployment.execution" {
+			if !timed || len(stages) == 0 || stage != stages[0] {
+				return nil, "", invalid
+			}
+			stages = stages[1:]
+		}
+	}
+	report, ok := bytes.CutPrefix(lines[len(lines)-1], []byte("report="))
+	if !ok || len(stages) != 0 {
+		return nil, "", invalid
+	}
+	return report, environmentPreflightBytesSHA256(data), nil
+}
+
 // An old GO is provenance only. Bind it to the failed attempt's admission
 // time and report. Never grant execution admission to the recovery binary.
-func retainedAcceptanceSource(cfg deploymentConfig, store secretStore, sha, reportPath string) (*environmentPreflightArtifact, string, error) {
+func retainedAcceptanceSource(cfg deploymentConfig, store secretStore, sha, reportPath string) (*retainedSource, string, error) {
 	invalid := errors.New("original dev upgrade report, admission and failed final acceptance must match")
-	if cfg.Environment != "dev" || store.Environment != "dev" || filepath.Clean(reportPath) != reportPath || validateEnvironmentDeploymentReportPath(cfg.Environment, reportPath) != nil {
+	if cfg.Environment != "dev" || store.Environment != "dev" || filepath.Clean(reportPath) != reportPath {
 		return nil, "", invalid
 	}
 	var r unifiedDeploymentReport
-	raw, err := readBoundedEnvironmentFile(reportPath, true)
+	var raw []byte
+	var logSHA string
+	var err error
+	if filepath.Ext(reportPath) == ".log" {
+		raw, logSHA, err = originalOwnershipReport(store, reportPath)
+	} else {
+		if validateEnvironmentDeploymentReportPath(cfg.Environment, reportPath) != nil {
+			return nil, "", invalid
+		}
+		raw, err = readBoundedEnvironmentFile(reportPath, true)
+	}
 	if err != nil || decodeEnvironmentJSON(raw, &r) != nil || r.Schema != "rtk-cloud.deployment-report/v2" || r.Environment != "dev" || r.Operation != "upgrade" || r.Scope != "existing-environment-update" {
 		return nil, "", invalid
 	}
@@ -61,13 +125,34 @@ func retainedAcceptanceSource(cfg deploymentConfig, store secretStore, sha, repo
 		}
 	}
 	last := r.Gates[len(r.Gates)-1]
-	if last.ID != "deployment.post-deploy" || !last.Required || last.Status != "FAIL" {
+	if !last.Required || last.Status != "FAIL" {
 		return nil, "", invalid
 	}
-	return a, environmentPreflightBytesSHA256(raw), nil
+	stage := last.ID
+	if logSHA != "" {
+		canonical, err := json.Marshal(r)
+		if err != nil || !bytes.Equal(raw, canonical) || last.ID != "deployment.access.resource" {
+			return nil, "", invalid
+		}
+		matched := false
+		for _, resource := range a.Plan.Resources {
+			if last.Cause == "cannot read the selected resource [KUBE_TIMEOUT] ("+resource.ID+")" {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, "", invalid
+		}
+		stage = deploymentplan.LegacyOwnershipTimeout
+	} else if stage != "deployment.post-deploy" && stage != deploymentplan.OwnershipDeadline && stage != deploymentplan.OwnershipReadTimeout {
+		return nil, "", invalid
+	}
+	return &retainedSource{a, stage, logSHA}, environmentPreflightBytesSHA256(raw), nil
 }
 
 type retainedAcceptanceReceipt struct {
+	OriginalLog   string    `json:"original_log_sha256,omitempty"`
 	Environment   string    `json:"environment"`
 	Plan          string    `json:"plan_sha256"`
 	Journal       string    `json:"original_journal_sha256"`
@@ -97,6 +182,8 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 	journal := fs.String("journal-sha256", "", "reviewed original failed journal")
 	report := fs.String("failed-report", "", "absolute path to original failed deployment report")
 	workspace := fs.String("workspace", "", "original qualified source checkout")
+	checkOnly := fs.Bool("check-only", false, "verify local recovery evidence only; do not contact the cluster or publish a receipt")
+	logSHA := fs.String("failed-log-sha256", "", "reviewed original log digest when --failed-report is a private upgrade log")
 	timeout := fs.Duration("timeout", defaultCompleteDeploymentTimeout, "entire acceptance and resource verification window")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -132,9 +219,26 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 	if err != nil {
 		return err
 	}
-	c, err := prepareEnvironmentTarget(ctx, cfg, store, a)
+	if a.logSHA != *logSHA {
+		return errors.New("reviewed original upgrade log SHA-256 required for embedded report")
+	}
+	failure := deploymentplan.RetainedFailure{JournalSHA: *journal, Stage: a.stage}
+	if err := a.Plan.CheckRetainedAcceptance(*sha, store.Root, failure); err != nil {
+		return err
+	}
+	c, err := prepareEnvironmentTarget(ctx, cfg, store, a.environmentPreflightArtifact)
 	if err != nil {
 		return err
+	}
+	if *checkOnly {
+		if err := checkLocalExecutionFence(store.Root); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		fmt.Printf("local-evidence=PASS environment=dev stage=%s resources=%d plan-sha256=%s live-checks=not-run completed=false\n", a.stage, len(a.Plan.Resources), *sha)
+		return nil
 	}
 	if err := checkEnvironmentExecutionOccupancy(ctx, c.Backend, c.Plan, store.Root); err != nil {
 		return err
@@ -143,14 +247,14 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 	if err != nil {
 		return err
 	}
-	receipt := retainedAcceptanceReceipt{Environment: *env, Plan: *sha, Journal: *journal, Report: reportSHA, Qualification: a.Proof.SHA256(), Checker: checker, Count: len(c.Plan.Resources)}
+	receipt := retainedAcceptanceReceipt{Environment: *env, Plan: *sha, Journal: *journal, Report: reportSHA, OriginalLog: a.logSHA, Qualification: a.Proof.SHA256(), Checker: checker, Count: len(c.Plan.Resources)}
 	source := func() error {
 		raw, err := readBoundedEnvironmentFile(journalPath, true)
 		if err != nil || environmentPreflightBytesSHA256(raw) != *journal {
 			return errors.New("original failed journal is missing or changed")
 		}
 		fresh, digest, err := retainedAcceptanceSource(cfg, store, *sha, *report)
-		if err != nil || digest != reportSHA || fresh.Proof.SHA256() != receipt.Qualification {
+		if err != nil || digest != reportSHA || fresh.logSHA != a.logSHA || fresh.stage != a.stage || fresh.Proof.SHA256() != receipt.Qualification {
 			return errors.New("original admission or failed report changed during acceptance")
 		}
 		return nil
@@ -174,7 +278,7 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 	err = runEnvironmentProgress(ctx, os.Stdout, "deployment.execution", func(ctx context.Context) error {
 		backend := c.Backend
 		backend.parallelRetained = true
-		return c.Plan.ResumeRetainedAcceptance(ctx, backend, *sha, *journal, store.Root, fence, accept)
+		return c.Plan.ResumeRetainedAcceptance(ctx, backend, *sha, failure, store.Root, fence, accept)
 	})
 	if err != nil {
 		return err

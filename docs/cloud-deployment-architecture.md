@@ -929,12 +929,26 @@ invocation completion. Use 0700 directories and 0600 files. Partial or
 unaccepted executions, changed owners and any non-`retain`
 action remain outside this path. `deployment.execution.recovery` progress
 distinguishes this verification from acquiring the Lease.
+For upgrade, the CLI publishes the sanitized outcome under
+`deployment/reports/upgrade-<UTC>-<unique>.json` unless the operator selected
+a report path. It reads this file back before printing completion. Operators
+and recovery tools can correlate it with `deployment/logs/upgrade-<UTC>-<unique>.log`.
+The native executor checks resources before and after health acceptance and
+performs a fresh final UID pass, each with at most 12 concurrent checks.
+For all-retained plans the second pass shares its fresh input-fence inventory
+after PVC waits. Omitted IDs require direct reads. The final UID pass always
+uses new observations. Resource mutations remain ordered.
+
 The separate dev `resume-acceptance` operation reads the failed report in
 `deployment/reports/`, active proof and immutable payloads in
 `deployment/preflight/`, `deployment/identity-bindings.json` and exact
 `deployment/rollback/<plan-sha256>/{plan,journal}.json` in the selected store.
 It binds the original admission, six gates and five successful execution
-rechecks to that failed final health gate. Only a complete all-retained upgrade
+rechecks to a failed health gate or final owner read timeout. Legacy owner
+timeouts require the explicitly selected, digest-bound private upgrade log
+with ordered phase results and its embedded original report. The receipt
+also binds this log digest. Local `--check-only` validates stored evidence
+without accessing Kubernetes or publishing a result. Only a complete all-retained upgrade
 can enter this operation. It shares execution ownership, readiness, resource
 and input verification with the normal executor.
 

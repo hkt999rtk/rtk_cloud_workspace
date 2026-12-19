@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 	"strings"
 	"testing"
@@ -96,9 +97,23 @@ func TestCRLMaintenanceWriterRepairPinsOriginalWorkloadAndRequiresRealACK(t *tes
 	f.installed = createRootCRLRecord{}
 	f.ack = false
 	records := map[string]createRootCRLRecord{f.item.Issuer.ID: f.latest}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	// End the wait on the first observed negative ACK. The deadline only
+	// guards against a broken fixture that never reaches the query.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	if err := f.r.converge(ctx, inventory, records); err == nil || !strings.Contains(err.Error(), "ACK") {
+	command := f.r.commandOverride
+	missingACK := false
+	f.r.commandOverride = func(ctx context.Context, input []byte, args ...string) ([]byte, error) {
+		reply, err := command(ctx, input, args...)
+		if err == nil && strings.Contains(strings.Join(args, " "), "pki_crl_acknowledgments") && string(reply) == "f" {
+			missingACK = true
+			cancel()
+		}
+		return reply, err
+	}
+	err = f.r.converge(ctx, inventory, records)
+	f.r.commandOverride = command
+	if !missingACK || !errors.Is(err, errMaintenanceWriterPending) || !strings.Contains(err.Error(), "ACK") {
 		t.Fatalf("missing real upstream ACK did not stop recovery: %v", err)
 	}
 	if f.installs != 0 || patches != 0 || len(f.r.deferredWriters) != 1 {
