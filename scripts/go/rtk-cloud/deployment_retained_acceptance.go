@@ -167,9 +167,14 @@ type retainedAcceptanceReceipt struct {
 
 func runRetainedAcceptance(args []string) error {
 	return runRetainedAcceptanceWithCheck(args, func(ctx context.Context, c *compiledEnvironmentDeployment, live []deploymentplan.Object) error {
-		if err := c.Backend.checkTargetWorkloads(ctx, c.Plan, live); err != nil {
+		workloads, finish := acceptanceStage(ctx, "workloads")
+		err := c.Backend.checkTargetWorkloads(workloads, c.Plan, live)
+		finish()
+		if err != nil {
 			return err
 		}
+		ctx, finish = acceptanceStage(ctx, "health")
+		defer finish()
 		return acceptEnvironmentRollout(ctx, c, defaultDeploymentCheckDependencies(), os.Stdout)
 	})
 }
@@ -203,6 +208,12 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 	defer stop()
 	ctx, cancel := context.WithTimeout(parent, *timeout)
 	defer cancel()
+	if !*checkOnly {
+		ctx = context.WithValue(ctx, acceptanceCounterKey{}, &acceptanceCounters{out: os.Stdout})
+		var finishAll func()
+		ctx, finishAll = acceptanceStage(ctx, "resume")
+		defer finishAll()
+	}
 	cfg, err := resolveDeploymentConfig(*workspace, *env, "")
 	if err != nil || cfg.Values["CLOUD_STACK_NAME"] != *confirm {
 		return errors.New("original deployment configuration required")
@@ -226,7 +237,9 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 	if err := a.Plan.CheckRetainedAcceptance(*sha, store.Root, failure); err != nil {
 		return err
 	}
-	c, err := prepareEnvironmentTarget(ctx, cfg, store, a.environmentPreflightArtifact)
+	preparation, finish := acceptanceStage(ctx, "prepare")
+	c, err := prepareEnvironmentTarget(preparation, cfg, store, a.environmentPreflightArtifact)
+	finish()
 	if err != nil {
 		return err
 	}
@@ -240,7 +253,10 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 		fmt.Printf("local-evidence=PASS environment=dev stage=%s resources=%d plan-sha256=%s live-checks=not-run completed=false\n", a.stage, len(a.Plan.Resources), *sha)
 		return nil
 	}
-	if err := checkEnvironmentExecutionOccupancy(ctx, c.Backend, c.Plan, store.Root); err != nil {
+	occupancy, finish := acceptanceStage(ctx, "occupancy")
+	err = checkEnvironmentExecutionOccupancy(occupancy, c.Backend, c.Plan, store.Root)
+	finish()
+	if err != nil {
 		return err
 	}
 	checker, err := environmentPreflightCheckerSHA256()
@@ -262,8 +278,12 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 	// Each fence replaces the complete snapshot. In particular the pre-lock
 	// qualification cannot supply the first workload probe.
 	var live []deploymentplan.Object
+	fenceNumber := 0
 	fence := func(ctx context.Context, p *deploymentplan.Plan) (map[string]deploymentplan.Object, error) {
 		live = nil
+		fenceNumber++
+		ctx, finish := acceptanceStage(ctx, fmt.Sprintf("inventory-%d", fenceNumber))
+		defer finish()
 		if err := source(); err != nil {
 			return nil, err
 		}
@@ -286,7 +306,9 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 	if err := source(); err != nil {
 		return err
 	}
-	path, err := publishRetainedAcceptance(ctx, store, receipt)
+	publish, finish := acceptanceStage(ctx, "receipt")
+	path, err := publishRetainedAcceptance(publish, store, receipt)
+	finish()
 	if err != nil {
 		return err
 	}

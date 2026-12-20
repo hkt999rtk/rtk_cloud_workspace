@@ -345,7 +345,28 @@ func verifySecretStoreK8SRuntime(store secretStore, now time.Time) error {
 	if json.Unmarshal(secretRaw, &secrets) != nil {
 		return errors.New("live Kubernetes Secret metadata is invalid")
 	}
-	failures := verifyRuntimeSecretPairs(store, secrets, now)
+	// Publish the validated discovery snapshot before any reader starts.
+	// Secret mirror exemptions still await the original custody proof, but
+	// public readers do not depend on that decision.
+	var failures []string
+	rt := store.checkRuntime
+	concurrent := rt != nil && rt.devHealth != nil
+	if concurrent && rt.managedRegistrationScope() {
+		inventoryCtx, end := rt.devHealth.stage(rt.ctx, "credential-inventory")
+		reader := store
+		if rt.frozenBackend != nil {
+			reader.checkRuntime = newFrozenDeploymentCheckRuntime(inventoryCtx, rt.environment, *rt.frozenBackend)
+		}
+		items, err := runtimeCredentialInventory(reader)
+		end()
+		if err != nil {
+			return err
+		}
+		rt.devHealth.inventory = items
+	}
+	if !concurrent {
+		failures = verifyRuntimeSecretPairs(store, secrets, now)
+	}
 	var registryBlocker *deploymentplan.Blocker
 
 	checkAccount := func() {
@@ -359,12 +380,10 @@ func verifySecretStoreK8SRuntime(store secretStore, now time.Time) error {
 				failures = append(failures, "live Account Manager deployment metadata is invalid")
 			} else {
 				checkRegistration := func() error { return verifyAccountRegistrationPublicCRLRuntime(store, now, deployments) }
-				if rt := store.checkRuntime; rt != nil && rt.devHealth != nil {
-					// The public listener and mounted manifests share in-flight reads.
-					// Never wait on the listener before scheduling the issuer checks.
-					rt.devHealth.submit(rt.ctx, checkRegistration)
-				} else if err := checkRegistration(); err != nil {
-					failures = append(failures, err.Error())
+				if !concurrent {
+					if err := checkRegistration(); err != nil {
+						failures = append(failures, err.Error())
+					}
 				}
 				if err := verifyAccountManagerPKIConfiguration(deployments); err != nil {
 					failures = append(failures, err.Error())
@@ -372,10 +391,14 @@ func verifySecretStoreK8SRuntime(store secretStore, now time.Time) error {
 				if err := verifyMountedPKICRLManifestsAt(kubeconfig, accountNamespace, store.Environment, deployments, "account-manager", now, store.checkRuntime); err != nil {
 					failures = append(failures, err.Error())
 				}
+				if rt := store.checkRuntime; rt != nil && rt.devHealth != nil {
+					// The public listener and mounted manifests share in-flight reads.
+					// Register all mounted paths before the listener can request one.
+					rt.devHealth.submit(rt.ctx, checkRegistration)
+				}
 			}
 		}
 	}
-	concurrent := store.checkRuntime != nil && store.checkRuntime.devHealth != nil
 	if concurrent {
 		checkAccount()
 	}
@@ -449,7 +472,12 @@ func verifySecretStoreK8SRuntime(store secretStore, now time.Time) error {
 	}
 	if rt := store.checkRuntime; rt != nil && rt.devHealth != nil {
 		h := rt.devHealth
+		_, end := h.stage(rt.ctx, "secret-pairs")
+		failures = append(failures, verifyRuntimeSecretPairs(store, secrets, now)...)
+		end()
+		_, end = h.stage(rt.ctx, "reader-drain")
 		failures = append(failures, h.finish()...)
+		end()
 		if h.jobs != nil {
 			if len(failures) == 0 && rt.ctx.Err() == nil {
 				if err := h.verifyACKs(rt, kubeconfig); err != nil {

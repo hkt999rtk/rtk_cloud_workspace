@@ -19,6 +19,7 @@ type devHealthChecks struct {
 	mu        sync.Mutex
 	stages    map[string]*devHealthStage
 	acks      crlACKBatch
+	readers   map[mountedCRLKey]mountedCRLReader
 	jobs      *environmentCustodyJobPool
 	slots     chan struct{}
 	pending   []<-chan error

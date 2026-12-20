@@ -13,23 +13,15 @@ import (
 // Only admitted registration mirrors can lose their file-pair dependency.
 // Old zero-replica revisions do not keep a listener credential active.
 func liveRuntimeSecretReferences(store secretStore) (map[string]bool, map[string]bool, error) {
-	raw, err := secretCheckKubectl([]*deploymentCheckRuntime{store.checkRuntime}, false, "--kubeconfig", store.KubeconfigPath(), "get", "pods,deployments,statefulsets,daemonsets,replicasets,replicationcontrollers,jobs,cronjobs,ingresses,serviceaccounts", "--all-namespaces", "-o", "json")
-	if err != nil {
-		return nil, nil, errors.New("current credential consumer inventory is unavailable")
+	var items []deploymentplan.Object
+	if rt := store.checkRuntime; rt != nil && rt.devHealth != nil {
+		items = rt.devHealth.inventory
 	}
-	if _, err = decodeDeploymentCheckInventory(raw, "credential consumers"); err != nil {
-		return nil, nil, err
-	}
-	var list struct {
-		Items []deploymentplan.Object `json:"items"`
-	}
-	if json.Unmarshal(raw, &list) != nil {
-		return nil, nil, errors.New("current credential consumer inventory is invalid")
-	}
-	for _, object := range list.Items {
-		namespace := deploymentplan.String(deploymentplan.Map(object["metadata"])["namespace"])
-		if namespace == "" || (namespace == "video-cloud-"+store.Environment || strings.HasPrefix(namespace, "video-cloud-"+store.Environment+"-")) && !slicesContainsRuntimeConsumer(deploymentplan.String(object["kind"])) {
-			return nil, nil, errors.New("current credential consumer inventory has an unknown kind or namespace")
+	if items == nil {
+		var err error
+		items, err = runtimeCredentialInventory(store)
+		if err != nil {
+			return nil, nil, err
 		}
 	}
 	rt := store.checkRuntime
@@ -47,16 +39,13 @@ func liveRuntimeSecretReferences(store secretStore) (map[string]bool, map[string
 		}
 	}
 	stack := "video-cloud-" + store.Environment
-	refs, err := runtimeSecretReferenceIndex(stack, append(list.Items, planned...))
+	refs, err := runtimeSecretReferenceIndex(stack, append(items, planned...))
 	if err != nil || !rt.managedRegistrationScope() {
 		return refs, refs, err
 	}
-	if rt.devHealth != nil {
-		rt.devHealth.inventory = list.Items
-	}
 	cfg := rt.custodyReader.cfg
 	var deployments []deploymentplan.Object
-	for _, o := range list.Items {
+	for _, o := range items {
 		if o["kind"] == "Deployment" {
 			deployments = append(deployments, o)
 		}
@@ -68,7 +57,10 @@ func liveRuntimeSecretReferences(store secretStore) (map[string]bool, map[string
 	// Use the custody proof from this invocation. Reading another binding
 	// here could mix two observations across an ownership change.
 	if rt.admitRegistration != nil {
-		if err := rt.admitRegistration(); err != nil {
+		_, end := rt.devHealth.stage(rt.ctx, "secret-admission-wait")
+		err := rt.admitRegistration()
+		end()
+		if err != nil {
 			return nil, nil, err
 		}
 	}
@@ -87,8 +79,31 @@ func liveRuntimeSecretReferences(store secretStore) (map[string]bool, map[string
 			return nil, nil, errors.New("registration owner changed during credential inventory: " + id)
 		}
 	}
-	clients, err := registrationConsumerReferences(cfg, admission.binding, list.Items, rt.preflightPlan)
+	clients, err := registrationConsumerReferences(cfg, admission.binding, items, rt.preflightPlan)
 	return refs, clients, err
+}
+
+func runtimeCredentialInventory(store secretStore) ([]deploymentplan.Object, error) {
+	raw, err := secretCheckKubectl([]*deploymentCheckRuntime{store.checkRuntime}, false, "--kubeconfig", store.KubeconfigPath(), "get", "pods,deployments,statefulsets,daemonsets,replicasets,replicationcontrollers,jobs,cronjobs,ingresses,serviceaccounts", "--all-namespaces", "-o", "json")
+	if err != nil {
+		return nil, errors.New("current credential consumer inventory is unavailable")
+	}
+	if _, err = decodeDeploymentCheckInventory(raw, "credential consumers"); err != nil {
+		return nil, err
+	}
+	var list struct {
+		Items []deploymentplan.Object `json:"items"`
+	}
+	if json.Unmarshal(raw, &list) != nil {
+		return nil, errors.New("current credential consumer inventory is invalid")
+	}
+	for _, object := range list.Items {
+		namespace := deploymentplan.String(deploymentplan.Map(object["metadata"])["namespace"])
+		if namespace == "" || (namespace == "video-cloud-"+store.Environment || strings.HasPrefix(namespace, "video-cloud-"+store.Environment+"-")) && !slicesContainsRuntimeConsumer(deploymentplan.String(object["kind"])) {
+			return nil, errors.New("current credential consumer inventory has an unknown kind or namespace")
+		}
+	}
+	return list.Items, nil
 }
 
 // Index the candidate separately so its image cannot mask a live Pod.

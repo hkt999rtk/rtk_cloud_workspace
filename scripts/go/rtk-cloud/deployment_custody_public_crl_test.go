@@ -260,6 +260,9 @@ func TestCustodyMaintenanceInstallUsesCommittedKVWithoutReadingFaultedApplicatio
 	if err != nil || identity != "video-cloud-api" {
 		t.Fatalf("original enrollment subject unavailable without app startup: %q %v", identity, err)
 	}
+	t.Run("isolated-dev-batch", func(t *testing.T) {
+		testMountedCRLBatch(t, cfg, store, parent, pod, item, transportItem)
+	})
 	originalPod := pod
 	for _, change := range []struct {
 		name   string

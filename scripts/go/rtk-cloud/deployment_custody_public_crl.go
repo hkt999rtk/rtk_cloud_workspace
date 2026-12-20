@@ -57,11 +57,15 @@ func runEnvironmentCustodyPublicCRL(ctx context.Context, b environmentKubernetes
 	if err != nil {
 		return empty, err
 	}
-	var result environmentCustodyCRLState
+	return validateNativePublicCRL(b.Store.Environment, ref, issuer, record, raw)
+}
+
+func validateNativePublicCRL(environment string, ref *environmentCustodyPublicCRLReference, issuer environmentCreateRegisteredIssuer, record *createRootCRLRecord, raw []byte) (environmentCustodyCRLState, error) {
+	var empty, result environmentCustodyCRLState
 	if decodeEnvironmentJSON(raw, &result) != nil || result.IssuerSHA256 != ref.IssuerSHA256 || result.Terminal != "" {
 		return empty, environmentCreateBootstrapBlocker("native committed public CRL readback differs or retains terminal denial")
 	}
-	if _, err := validateMaintenanceCRL(b.Store.Environment, issuer, result.CRL, record != nil, time.Now().UTC()); err != nil {
+	if _, err := validateMaintenanceCRL(environment, issuer, result.CRL, record != nil, time.Now().UTC()); err != nil {
 		return empty, environmentCreateBootstrapBlocker("native committed CRL signature or authority is invalid")
 	}
 	if record != nil && result.CRL.Digest != record.Digest {
@@ -109,6 +113,49 @@ func (r *maintenanceRuntime) custodyPublicCRL(ctx context.Context, pod deploymen
 
 func (r *maintenanceRuntime) custodyPublicCRLWithManagedRoot(ctx context.Context, pod deploymentplan.Object, c crlMaintenanceConsumer, issuer environmentCreateRegisteredIssuer, record *createRootCRLRecord, managedRoot string) (environmentCustodyCRLState, error) {
 	var empty environmentCustodyCRLState
+	parentID, parent, err := r.consumerDeployment(ctx, c)
+	if err != nil {
+		return empty, environmentCreateBootstrapBlocker("current public CRL consumer has no original logical owner chain")
+	}
+	op, err := r.prepareCustodyCRL(ctx, pod, c, issuer, record, managedRoot, parentID)
+	if err != nil {
+		return empty, err
+	}
+	result, err := runEnvironmentCustodyPublicCRL(ctx, op.backend, op.job, op.ref, issuer, record)
+	if err != nil {
+		return empty, err
+	}
+	after, err := r.read(ctx, "Pod/"+c.Namespace+"/"+c.Pod)
+	if err != nil || deploymentplan.Map(after["metadata"])["uid"] != c.PodUID {
+		return empty, environmentCreateBootstrapBlocker("original public CRL consumer changed during committed readback")
+	}
+	_, current, err := r.consumerDeployment(ctx, c)
+	if err != nil || deploymentplan.Map(current["metadata"])["uid"] != deploymentplan.Map(parent["metadata"])["uid"] {
+		return empty, environmentCreateBootstrapBlocker("original public CRL owner changed during committed readback")
+	}
+	if r.lease != nil {
+		if err := r.lease.Check(ctx); err != nil {
+			return empty, err
+		}
+	}
+	if record == nil && maintenanceConsumerRunning(after, c.Container) {
+		if err := r.verifyCRLProjection(ctx, c, after, result); err != nil {
+			return empty, err
+		}
+	}
+	return result, nil
+}
+
+type preparedCustodyCRL struct {
+	backend environmentKubernetesBackend
+	job     deploymentplan.Object
+	ref     *environmentCustodyPublicCRLReference
+}
+
+// Validate each requested path, issuer and owner even when the native reader
+// will reuse one authenticated helper for several public records.
+func (r *maintenanceRuntime) prepareCustodyCRL(ctx context.Context, pod deploymentplan.Object, c crlMaintenanceConsumer, issuer environmentCreateRegisteredIssuer, record *createRootCRLRecord, managedRoot, parentID string) (preparedCustodyCRL, error) {
+	var empty preparedCustodyCRL
 	if record != nil && r.lease == nil {
 		return empty, environmentCreateBootstrapBlocker("public CRL installation requires original environment execution ownership")
 	}
@@ -148,8 +195,7 @@ func (r *maintenanceRuntime) custodyPublicCRLWithManagedRoot(ctx context.Context
 	if !owned {
 		return empty, environmentCreateBootstrapBlocker("original public CRL path is outside its selected memory projection")
 	}
-	parentID, parent, err := r.consumerDeployment(ctx, c)
-	if err != nil || parentID != "Deployment/"+c.Namespace+"/"+ref.Owner {
+	if parentID != "Deployment/"+c.Namespace+"/"+ref.Owner || issuer.Environment != r.cfg.Environment {
 		return empty, environmentCreateBootstrapBlocker("current public CRL consumer has no original logical owner chain")
 	}
 	if r.image == "" {
@@ -187,29 +233,14 @@ func (r *maintenanceRuntime) custodyPublicCRLWithManagedRoot(ctx context.Context
 			return empty, err
 		}
 	}
-	result, err := runEnvironmentCustodyPublicCRL(ctx, backend, job, ref, issuer, record)
-	if err != nil {
-		return empty, err
+	return preparedCustodyCRL{backend, job, ref}, nil
+}
+
+func (r *maintenanceRuntime) verifyCRLProjection(ctx context.Context, c crlMaintenanceConsumer, after deploymentplan.Object, result environmentCustodyCRLState) error {
+	raw, err := r.localConsumerCommand(ctx, c, after, nil, "cat", c.StatePath)
+	var projected environmentCustodyCRLState
+	if err != nil || json.Unmarshal(raw, &projected) != nil || deploymentplan.Digest(projected) != deploymentplan.Digest(result) {
+		return &custodyCRLStageError{stage: "running-projection", cause: environmentCreateBootstrapBlocker("running public CRL projection differs from its committed OpenBao state")}
 	}
-	after, err := r.read(ctx, "Pod/"+c.Namespace+"/"+c.Pod)
-	if err != nil || deploymentplan.Map(after["metadata"])["uid"] != c.PodUID {
-		return empty, environmentCreateBootstrapBlocker("original public CRL consumer changed during committed readback")
-	}
-	_, current, err := r.consumerDeployment(ctx, c)
-	if err != nil || deploymentplan.Map(current["metadata"])["uid"] != deploymentplan.Map(parent["metadata"])["uid"] {
-		return empty, environmentCreateBootstrapBlocker("original public CRL owner changed during committed readback")
-	}
-	if r.lease != nil {
-		if err := r.lease.Check(ctx); err != nil {
-			return empty, err
-		}
-	}
-	if record == nil && maintenanceConsumerRunning(after, c.Container) {
-		raw, err := r.localConsumerCommand(ctx, c, after, nil, "cat", c.StatePath)
-		var projected environmentCustodyCRLState
-		if err != nil || json.Unmarshal(raw, &projected) != nil || deploymentplan.Digest(projected) != deploymentplan.Digest(result) {
-			return empty, &custodyCRLStageError{stage: "running-projection", cause: environmentCreateBootstrapBlocker("running public CRL projection differs from its committed OpenBao state")}
-		}
-	}
-	return result, nil
+	return nil
 }

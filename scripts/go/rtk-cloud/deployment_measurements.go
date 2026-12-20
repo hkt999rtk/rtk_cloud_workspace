@@ -100,6 +100,16 @@ func beginDeploymentMeasurement(ctx context.Context, stage string) func(error) {
 // Fixed kind names only. Never record arguments, cache keys, URLs, bodies or
 // errors: these may contain credentials and private identity material.
 func beginDeploymentQuery(ctx context.Context, kind string) func(error) {
+	for a, _ := ctx.Value(acceptanceCounterKey{}).(*acceptanceCounters); a != nil; a = a.parent {
+		switch kind {
+		case "kubectl":
+			a.kube.Add(1)
+		case "docker":
+			a.docker.Add(1)
+		default:
+			a.other.Add(1)
+		}
+	}
 	if kind == "kubectl" {
 		if s, ok := ctx.Value(devHealthStageKey{}).(*devHealthStage); ok {
 			s.queries.Add(1)

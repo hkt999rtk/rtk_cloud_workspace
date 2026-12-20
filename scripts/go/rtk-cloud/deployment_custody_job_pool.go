@@ -39,8 +39,8 @@ func (p *environmentCustodyJobPool) run(ctx context.Context, b environmentKubern
 		p.serial.Lock()
 		defer p.serial.Unlock()
 	}
-	if len(args) != 4 || (args[0] != "inspect-public-crl" && args[0] != "apply-public-crl") ||
-		p.readOnly && (args[0] != "inspect-public-crl" || input != nil) {
+	single := len(args) == 4 && (args[0] == "inspect-public-crl" && input == nil || !p.readOnly && args[0] == "apply-public-crl")
+	if !single && !(p.readOnly && input == nil && validPublicCRLBatch(args)) {
 		return nil, environmentCreateBootstrapBlocker("active original public custody operation is required")
 	}
 	key := deploymentplan.Digest(deploymentplan.Object{"environment": b.Store.Environment, "store": b.Store.Root, "kubeconfig_sha256": environmentPreflightBytesSHA256(b.KubeconfigContent), "namespace": namespace, "job": job})

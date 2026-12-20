@@ -136,6 +136,12 @@ elif 'exec' in args:
  if mode=='public-exec-failed':sys.exit(1)
  if mode=='public-replaced-after-exec':
   job=load('job.json');job['metadata']['uid']='33333333-3333-4333-8333-333333333333';save('job.json',job)
+ if 'inspect-public-crls' in args:
+  i=args.index('inspect-public-crls')
+  if args[i-3:i-1]!=['/bin/sh','-ec'] or (len(args)-i-1)%3!=0:sys.exit(93)
+  for issuer in args[i+2::3]:
+   print(json.dumps(load('public-states.json')[issuer] if (root/'public-states.json').exists() else load('public.json')))
+  sys.exit(0)
  if mode=='public-bad-output':print('private-error-marker')
  else:print(json.dumps(load('public-states.json')[args[-2]] if (root/'public-states.json').exists() else load('public.json')))
 elif 'logs' in args:

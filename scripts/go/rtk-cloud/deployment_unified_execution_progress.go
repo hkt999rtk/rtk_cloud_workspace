@@ -23,6 +23,9 @@ func environmentExecutionStage(phase, step string) string {
 
 func (b environmentKubernetesBackend) ExecutionProgress(ctx context.Context, phase, step string) {
 	if stage := environmentExecutionStage(phase, step); stage != "" {
+		if a, _ := ctx.Value(acceptanceCounterKey{}).(*acceptanceCounters); a != nil && b.parallelRetained {
+			a.startPhase(stage)
+		}
 		environmentDeploymentProgress(ctx, stage)
 	}
 }
@@ -32,6 +35,9 @@ func (b environmentKubernetesBackend) ExecutionProgressResult(ctx context.Contex
 		status := "FAIL"
 		if passed && ctx.Err() == nil {
 			status = "PASS"
+		}
+		if a, _ := ctx.Value(acceptanceCounterKey{}).(*acceptanceCounters); a != nil && b.parallelRetained {
+			a.finishPhase(stage)
 		}
 		environmentDeploymentProgressResult(ctx, stage, status)
 	}
