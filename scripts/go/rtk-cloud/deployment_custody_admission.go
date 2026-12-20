@@ -136,7 +136,9 @@ func verifyEnvironmentCommittedCustodyWithOutputs(runtime *deploymentCheckRuntim
 	}
 	ctx, end := runtime.devHealth.stage(runtime.ctx, "custody")
 	defer end()
-	raw, err := r.command(ctx, nil, "get", "deployments", "--all-namespaces", "-o", "json")
+	discovery, discovered := runtime.devHealth.custodyStep(ctx, "custody-discovery")
+	raw, err := r.command(discovery, nil, "get", "deployments", "--all-namespaces", "-o", "json")
+	discovered()
 	var list struct {
 		Items []deploymentplan.Object `json:"items"`
 	}
@@ -198,7 +200,7 @@ func verifyEnvironmentCommittedCustodyWithOutputs(runtime *deploymentCheckRuntim
 		return err
 	}
 	public := make([][]environmentCustodyPublicState, len(jobs))
-	err = runCustodyAdmissionInspections(ctx, len(jobs), func(ctx context.Context, i int) error {
+	err = runHealthCustodyInspections(ctx, runtime.devHealth, len(jobs), func(ctx context.Context, i int) error {
 		job := jobs[i]
 		states, err := runEnvironmentCustodyAdmission(ctx, backend, job.job, job.namespace, job.batch)
 		if err == nil {

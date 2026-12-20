@@ -197,14 +197,29 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	if s, ok := ctx.Value(devHealthStageKey{}).(*devHealthStage); ok {
 		s.jobs.Add(1)
 	}
-	raw, createErr := b.command(bounded, body, "create", "-f", "-", "-o", "json")
+	task, _ := ctx.Value(custodyPipelineKey{}).(*custodyTask)
+	if interactive {
+		task = nil
+	}
+	createCtx, created := task.stage(bounded, "create")
+	raw, createErr := b.command(createCtx, body, "create", "-f", "-", "-o", "json")
 	var actual deploymentplan.Object
 	if createErr != nil || json.Unmarshal(raw, &actual) != nil {
-		actual, err = b.Read(bounded, id)
+		// A cancelled create may already have committed. Reconcile the random
+		// name and exact manifest before scheduling UID-fenced cleanup.
+		reconcile := createCtx
+		if task != nil && createCtx.Err() != nil {
+			var stop context.CancelFunc
+			reconcile, stop = context.WithTimeout(context.WithoutCancel(createCtx), 30*time.Second)
+			defer stop()
+		}
+		actual, err = b.Read(reconcile, id)
 		if err != nil {
+			created()
 			return nil, blocked("custody helper creation could not be reconciled")
 		}
 	}
+	created()
 	uid := deploymentplan.String(deploymentplan.Map(actual["metadata"])["uid"])
 	if uid == "" || !deploymentplan.Matches(job, actual) {
 		return nil, blocked("created custody helper differs from its exact requested scope")
@@ -231,6 +246,10 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		if retained {
 			return
 		}
+		if task != nil {
+			task.submit(ctx, cleanupJob)
+			return
+		}
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer stop()
 		if err := cleanupJob(cleanup); err != nil {
@@ -238,11 +257,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
-	verifyJob := func(checkCtx context.Context) error {
-		observed, err := b.Read(checkCtx, id)
-		if err != nil {
-			return err
-		}
+	checkJob := func(observed deploymentplan.Object) error {
 		metadata := deploymentplan.Map(observed["metadata"])
 		switch {
 		case observed == nil:
@@ -256,10 +271,35 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		}
 		return nil
 	}
-	if err := verifyJob(bounded); err != nil {
+	verifyJob := func(checkCtx context.Context) error {
+		observed, err := b.Read(checkCtx, id)
+		if err != nil {
+			return err
+		}
+		return checkJob(observed)
+	}
+	if task != nil {
+		watchCtx, watched := task.stage(bounded, "watch")
+		err := b.watchCustodyJob(watchCtx, actual, checkJob)
+		watched()
+		if err != nil {
+			if bounded.Err() != nil {
+				return nil, blocked("custody Job watch interrupted [" + classifyDeploymentRuntimeError(bounded, nil, bounded.Err(), false).code + "]")
+			}
+			var failure *deploymentRuntimeError
+			if errors.As(err, &failure) {
+				return nil, resourceReadBlocker(id, failure)
+			}
+			var blocker *deploymentplan.Blocker
+			if errors.As(err, &blocker) {
+				return nil, blocker
+			}
+			return nil, blocked(err.Error())
+		}
+	} else if err := verifyJob(bounded); err != nil {
 		return nil, err
 	}
-	if !interactive {
+	if !interactive && task == nil {
 		if err := b.Wait(bounded, deploymentplan.Resource{ID: id, UID: uid, Phase: "bootstrap", Action: "create", Desired: job}); err != nil {
 			var failure *deploymentplan.Blocker
 			if errors.As(err, &failure) {
@@ -268,6 +308,8 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 			return nil, blocked("native custody inspection did not complete admission [PKI_CUSTODY_JOB_WAIT_FAILED]")
 		}
 	}
+	bounded, proofDone := task.stage(bounded, "proof")
+	defer proofDone()
 	var pods []deploymentplan.Object
 	for {
 		raw, err = b.command(bounded, nil, "--namespace", namespace, "get", "pods", "--selector", "batch.kubernetes.io/controller-uid="+uid, "-o", "json")

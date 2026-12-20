@@ -190,7 +190,7 @@ func TestUpgradeOwnerTimeoutRecovery(t *testing.T) {
 				t.Fatal("accepted mismatched stage")
 			}
 			b.failure = ""
-			if err := p.ResumeRetainedAcceptance(t.Context(), b, sha, RetainedFailure{Digest(j), stage}, root, inventory, ok); err != nil {
+			if err := p.ResumeRetainedAcceptance(t.Context(), b, sha, RetainedFailure{Digest(j), stage}, root, ok, inventory, ok); err != nil {
 				t.Fatal(err)
 			}
 			if !bytes.Equal(retainedEvidenceBytes(t, root, sha)[1], raw) || len(b.written) > 0 || b.leaseHeld {

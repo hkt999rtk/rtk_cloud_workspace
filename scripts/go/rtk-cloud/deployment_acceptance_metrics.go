@@ -62,3 +62,7 @@ func (a *acceptanceCounters) finishPhase(name string) {
 		a.report(name, at, base)
 	}
 }
+
+func (environmentKubernetesBackend) RetainedStage(ctx context.Context, name string) (context.Context, func()) {
+	return acceptanceStage(ctx, name)
+}

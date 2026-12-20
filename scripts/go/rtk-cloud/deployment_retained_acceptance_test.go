@@ -226,6 +226,9 @@ func isolatedRetainedCommand(t *testing.T, stage string) {
 		definitions = append(definitions, deploymentplan.Definition{Object: deploymentplan.Projection(o), Phase: "configuration", Retain: true})
 	}
 	obj = objects[0]
+	if stage == "deployment.post-deploy" {
+		c.Bindings.Owners["Namespace//"+stack+"-video-cloud"] = "original-lease-ns"
+	}
 	in := c.Plan.Inputs
 	in.ReleaseSHA256 = deploymentplan.Digest(c.Release)
 	in.BindingsSHA256 = deploymentplan.Digest(c.Bindings)
@@ -261,9 +264,10 @@ func isolatedRetainedCommand(t *testing.T, stage string) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	j := deploymentplan.Journal{PlanSHA256: sha, AcceptanceStarted: true, Owners: c.Bindings.Owners, Failed: stage}
+	j := deploymentplan.Journal{PlanSHA256: sha, AcceptanceStarted: true, Owners: map[string]string{}, Failed: stage}
 	for _, r := range p.Resources {
 		j.Completed = append(j.Completed, r.ID)
+		j.Owners[r.ID] = c.Bindings.Owners[r.ID]
 	}
 	var logSHA string
 	last := &failed.Gates[len(failed.Gates)-1]
@@ -292,6 +296,10 @@ if a[0]=="get":
  k=a[1]
  if k=="Lease":
   if lease.exists(): print(lease.read_text())
+ elif k=="Namespace":
+  assert a[2]=="video-cloud-dev-video-cloud"
+  uid="replacement" if (root/"replaced").exists() else "original-lease-ns"
+  print(json.dumps({"kind":"Namespace","apiVersion":"v1","metadata":{"name":a[2],"uid":uid}}))
  elif k=="Service":sys.exit(4) # already covered by the full inventory
  elif k=="namespace":
   with (root/"inventories").open("a") as log:log.write("1")
@@ -302,6 +310,7 @@ if a[0]=="get":
 elif a[0]=="create":
  obj=json.load(sys.stdin)
  assert obj["kind"]=="Lease"
+ (root/"admission").touch()
  obj["metadata"].update(uid="lease-owner",resourceVersion="9")
  if "--dry-run=server" not in a:lease.write_text(json.dumps(obj))
  print(json.dumps(obj))
@@ -331,6 +340,24 @@ else:sys.exit(3)
 	}
 	if _, err := os.Stat(filepath.Join(fake, "inventories")); !os.IsNotExist(err) {
 		t.Fatal("local check contacted cluster")
+	}
+	if stage == "deployment.post-deploy" {
+		flag := filepath.Join(fake, "replaced")
+		if err := os.WriteFile(flag, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		var blocker *deploymentplan.Blocker
+		if err := runRetainedAcceptanceWithCheck(args, nil); !errors.As(err, &blocker) || blocker.ID != "deployment.ownership.drift" {
+			t.Fatalf("namespace replacement accepted: %v", err)
+		}
+		for _, name := range []string{"admission", "inventories"} {
+			if _, err := os.Stat(filepath.Join(fake, name)); !os.IsNotExist(err) {
+				t.Fatalf("unexpected %s before ownership verification", name)
+			}
+		}
+		if err := os.Remove(flag); err != nil {
+			t.Fatal(err)
+		}
 	}
 	calls := 0
 	for _, mode := range []string{"health-failed", "drift", "pass"} {
@@ -371,10 +398,10 @@ else:sys.exit(3)
 				t.Fatalf("wrong drift rejection: %v", err)
 			}
 		}
-		// One qualification plus one inventory per completed readiness pass.
-		want := 3
+		// Only completed readiness passes collect inventory.
+		want := 2
 		if mode == "health-failed" {
-			want = 2
+			want = 1
 		}
 		if raw, readErr := os.ReadFile(filepath.Join(fake, "inventories")); readErr != nil || len(raw) != want {
 			t.Fatalf("%s: inventories=%d, want %d: %v", mode, len(raw), want, readErr)
