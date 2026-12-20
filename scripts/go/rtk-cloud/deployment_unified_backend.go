@@ -331,7 +331,7 @@ func (b environmentKubernetesBackend) command(ctx context.Context, input []byte,
 			action = "read"
 			if args[1] == environmentNamespacedInventoryKinds {
 				action, resourceID = "inventory", environmentProgressResourceID("Namespace", "", namespace)
-			} else if args[1] == environmentClusterInventoryKinds {
+			} else if args[1] == environmentClusterInventoryKinds || args[1] == retainedClusterKinds {
 				action, resourceID = "inventory", environmentProgressResourceID("ClusterRole", "", "")
 			} else {
 				name := ""

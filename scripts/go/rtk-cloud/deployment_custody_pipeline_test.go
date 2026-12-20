@@ -70,7 +70,7 @@ elif 'get' in a:
    j=load(n)
    print(json.dumps(dict(type='ADDED',object=j)),flush=True)
    if not mode:time.sleep(2.2)
-   j['status']=dict(conditions=[dict(type='Complete',status='True')])
+   j['status']=dict(conditions=[dict(type='Complete',status='True',lastTransitionTime='2026-12-01T00:00:07.125Z')])
    print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
    time.sleep(30)
  elif kind.lower()=='job':
@@ -130,6 +130,11 @@ func TestCustodyPipeline14(t *testing.T) {
 	h.report(newDeploymentCheckReporter(&report))
 	if strings.Count(report.String(), "job_to_pod_ms=1000 pod_schedule_ms=1000 pod_startup_ms=2000 inspect_run_ms=2125") != 14 {
 		t.Fatal("missing per-owner timing")
+	}
+	for _, field := range []string{"watch_events=2 watch_connect_ms=", " watch_stream_ms=", " job_complete_to_observed_ms=", " inspect_finished_to_job_complete_ms=2000"} {
+		if strings.Count(report.String(), field) != 14 {
+			t.Fatalf("missing per-owner %s", field)
+		}
 	}
 	if s.queries.Load() != 14*9 {
 		t.Fatalf("unexpected command count %d", s.queries.Load())
@@ -375,6 +380,26 @@ func TestCustodyTimingUnavailable(t *testing.T) {
 	for _, v := range []any{nil, "", "malformed", "2026-12-01T00:00:00Z"} {
 		if custodyElapsed("2026-12-01T00:00:01Z", v) != "unavailable" {
 			t.Fatal("bad clock sample reported as latency")
+		}
+	}
+}
+
+func TestCustodyWatchTiming(t *testing.T) {
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct{ stamp, want string }{
+		{"2026-12-01T00:00:03Z", "500 clock=cross_clock"},
+		{"2026-12-01T00:00:06Z", "unavailable clock=reversed"},
+		{"", "unavailable clock=unavailable"},
+		{"invalid", "unavailable clock=unavailable"},
+	} {
+		w := custodyWatchTiming{started: start}
+		if !strings.Contains(w.detail(), "watch_events=0 watch_connect_ms=unavailable") {
+			t.Fatal(w.detail())
+		}
+		w.observe(deploymentplan.Object{}, start.Add(time.Second))
+		w.observe(deploymentplan.Object{"status": deploymentplan.Object{"conditions": []any{deploymentplan.Object{"type": "Complete", "status": "True", "lastTransitionTime": tc.stamp}}}}, start.Add(3500*time.Millisecond))
+		if w.detail() != " watch_events=2 watch_connect_ms=1000 watch_stream_ms=2500 job_complete_to_observed_ms="+tc.want {
+			t.Fatal(w.detail())
 		}
 	}
 }

@@ -303,6 +303,8 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 	}
 	// Replace the complete snapshot at each side of acceptance.
 	var live []deploymentplan.Object
+	backend := &retainedDevBackend{environmentKubernetesBackend: c.Backend}
+	backend.parallelRetained = true
 	fenceNumber := 0
 	fence := func(ctx context.Context, p *deploymentplan.Plan) (map[string]deploymentplan.Object, error) {
 		live = nil
@@ -321,8 +323,6 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 		return check(ctx, c, live)
 	}
 	err = runEnvironmentProgress(ctx, os.Stdout, "deployment.execution", func(ctx context.Context) error {
-		backend := c.Backend
-		backend.parallelRetained = true
 		return c.Plan.ResumeRetainedAcceptance(ctx, backend, *sha, failure, store.Root, qualify, fence, accept)
 	})
 	if err != nil {

@@ -729,19 +729,23 @@ func (c *compiledEnvironmentDeployment) fenceInventory(ctx context.Context, plan
 			return nil, err
 		}
 	}
-	listCtx, listed := acceptanceStage(ctx, "inventory-list")
-	live, err := c.Backend.Inventory(listCtx, plan.Stack)
-	listed()
+	var live []deploymentplan.Object
+	var observed map[string]deploymentplan.Object
+	if retained {
+		live, observed, err = c.Backend.readyRetainedInventory(ctx, plan)
+	} else {
+		listCtx, listed := acceptanceStage(ctx, "inventory-list")
+		live, err = c.Backend.Inventory(listCtx, plan.Stack)
+		listed()
+	}
 	if err != nil {
 		return nil, environmentFenceFailure(err, "deployment.inventory", "current Kubernetes inventory could not be read or decoded")
 	}
-	observed := make(map[string]deploymentplan.Object, len(live))
-	for _, object := range live {
-		id := deploymentplan.ID(object)
-		if _, exists := observed[id]; retained && exists {
-			return nil, environmentFenceFailure(nil, "deployment.inventory", "current inventory contains duplicate resource identities")
+	if !retained {
+		observed = make(map[string]deploymentplan.Object, len(live))
+		for _, object := range live {
+			observed[deploymentplan.ID(object)] = object
 		}
-		observed[id] = object
 	}
 	if retained {
 		if err := c.fenceReleaseSources(ctx, plan, fresh, true, observed); err != nil {

@@ -17,7 +17,7 @@ type acceptanceCounters struct {
 	out                 io.Writer
 	kube, docker, other atomic.Int64
 	mu                  sync.Mutex
-	phase               string
+	phase, detail       string
 	start               time.Time
 	base                [3]int64
 }
@@ -33,7 +33,7 @@ func (a *acceptanceCounters) report(name string, at time.Time, base [3]int64) {
 	}
 	root.mu.Lock()
 	defer root.mu.Unlock()
-	fmt.Fprintf(root.out, "[ACCEPTANCE] stage=%s duration_ms=%d kubectl=%d docker=%d other=%d\n", name, time.Since(at).Milliseconds(), n[0]-base[0], n[1]-base[1], n[2]-base[2])
+	fmt.Fprintf(root.out, "[ACCEPTANCE] stage=%s duration_ms=%d kubectl=%d docker=%d other=%d%s\n", name, time.Since(at).Milliseconds(), n[0]-base[0], n[1]-base[1], n[2]-base[2], a.detail)
 }
 
 func acceptanceStage(ctx context.Context, name string) (context.Context, func()) {

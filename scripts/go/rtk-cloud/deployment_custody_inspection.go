@@ -280,7 +280,9 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	}
 	if task != nil {
 		watchCtx, watched := task.stage(bounded, "watch")
+		task.watch.started = time.Now()
 		err := b.watchCustodyJob(watchCtx, actual, checkJob)
+		task.finishWatchTiming(watchCtx, err)
 		watched()
 		if err != nil {
 			if bounded.Err() != nil {
