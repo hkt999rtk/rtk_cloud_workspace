@@ -6,6 +6,8 @@ import (
 	"sort"
 	"sync/atomic"
 	"time"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
 // The health tasks overlap. Attribute native attempts to the context of the
@@ -16,6 +18,7 @@ type devHealthStage struct {
 	calls                     int
 	queries, jobs, sql        atomic.Int64
 	helperExec, requestedCRLs atomic.Int64
+	podTiming                 *custodyPodTiming
 }
 
 func (h *devHealthChecks) stage(ctx context.Context, name string) (context.Context, func()) {
@@ -53,7 +56,11 @@ func (h *devHealthChecks) report(r *deploymentCheckReporter) {
 	for _, name := range names {
 		s := h.stages[name]
 		// Time spans first start to last completion, including queueing within the scope.
-		line := fmt.Sprintf("[PKI] stage=%s duration_ms=%d calls=%d kubectl=%d jobs=%d psql=%d helper_exec=%d requested_crls=%d\n", name, s.end.Sub(s.start).Milliseconds(), s.calls, s.queries.Load(), s.jobs.Load(), s.sql.Load(), s.helperExec.Load(), s.requestedCRLs.Load())
+		line := fmt.Sprintf("[PKI] stage=%s duration_ms=%d calls=%d kubectl=%d jobs=%d psql=%d helper_exec=%d requested_crls=%d", name, s.end.Sub(s.start).Milliseconds(), s.calls, s.queries.Load(), s.jobs.Load(), s.sql.Load(), s.helperExec.Load(), s.requestedCRLs.Load())
+		if p := s.podTiming; p != nil {
+			line += fmt.Sprintf(" job_to_pod_ms=%s pod_schedule_ms=%s pod_startup_ms=%s inspect_run_ms=%s", p.creation, p.schedule, p.startup, p.run)
+		}
+		line += "\n"
 		fmt.Fprint(r.out, line)
 		if r.log != nil {
 			fmt.Fprint(r.log, line)
@@ -70,4 +77,45 @@ func (h *devHealthChecks) custodyStep(ctx context.Context, name string) (context
 		ctx = context.WithValue(ctx, custodyParentKey{}, parent)
 	}
 	return h.stage(ctx, name)
+}
+
+// Startup spans creation through the inspect container's start and includes
+// scheduling. These are server timestamps, independent of the operator clock.
+type custodyPodTiming struct{ creation, schedule, startup, run string }
+
+func custodyElapsed(start, end any) string {
+	from, e1 := time.Parse(time.RFC3339Nano, deploymentplan.String(start))
+	to, e2 := time.Parse(time.RFC3339Nano, deploymentplan.String(end))
+	if e1 != nil || e2 != nil || from.IsZero() || to.Before(from) {
+		return "unavailable"
+	}
+	return fmt.Sprint(to.Sub(from).Milliseconds())
+}
+
+func (t *custodyTask) recordPodTiming(ctx context.Context, job, pod deploymentplan.Object) {
+	s, _ := ctx.Value(devHealthStageKey{}).(*devHealthStage)
+	if s == nil {
+		return
+	}
+	created := deploymentplan.Map(pod["metadata"])["creationTimestamp"]
+	status := deploymentplan.Map(pod["status"])
+	var scheduled any
+	for _, v := range certIssuerObjectList(status["conditions"]) {
+		c := deploymentplan.Map(v)
+		if c["type"] == "PodScheduled" && c["status"] == "True" {
+			scheduled = c["lastTransitionTime"]
+			break
+		}
+	}
+	inspect := managedNamedField(status["containerStatuses"], "inspect")
+	terminated := deploymentplan.Map(deploymentplan.Map(inspect["state"])["terminated"])
+	timing := &custodyPodTiming{
+		creation: custodyElapsed(deploymentplan.Map(job["metadata"])["creationTimestamp"], created),
+		schedule: custodyElapsed(created, scheduled),
+		startup:  custodyElapsed(created, terminated["startedAt"]),
+		run:      custodyElapsed(terminated["startedAt"], terminated["finishedAt"]),
+	}
+	t.pool.health.mu.Lock()
+	s.podTiming = timing
+	t.pool.health.mu.Unlock()
 }

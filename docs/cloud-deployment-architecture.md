@@ -954,7 +954,12 @@ and input verification with the normal executor.
 
 Before acquiring the execution Lease, retained recovery rechecks original
 evidence, configuration, release sources and bindings, including the Lease
-namespace UID when bound. Full resource discovery starts under the Lease.
+namespace UID when bound. It reads up to four CI rollout ConfigMaps concurrently
+using the frozen Kubernetes identity. Full resource discovery starts under the Lease.
+Each drift check projects CI rollout states in repository order from its own
+fresh inventory. Only absent ConfigMaps require a named read. Conflicting
+observations block recovery. Release sources and immutable image checks still
+run on both sides of acceptance.
 Each of the two drift checks waits for retained
 resources with at most 12 concurrent resource checks, then reads a fresh
 Kubernetes inventory. The input fence and journal checks share that collection.
@@ -3853,14 +3858,19 @@ record keys and scoped public caches. Only the writer account has KV write
 capabilities and the identity Lease permissions. Explicit CRL installation
 uses the writer account under deployment execution ownership.
 
-Dev health batches credential checks within each owner. Up to four independent
+Dev health batches credential checks within each owner. Up to six independent
 admission Jobs run concurrently. Each follows a name-scoped watch starting at
-its original Job resource version and verifies the Job and Pod around proof
-collection. An interrupted watch without completion fails admission. Up to
+its original Job resource version. Before reading the proof, both the Job and
+Pod checks must finish successfully. The same requirement applies after the read.
+Within each pair the checks run concurrently. An interrupted watch without
+completion fails admission. Up to
 four cleanups may overlap the next inspections. Every started cleanup must
 finish and verify UID-fenced deletion before admission succeeds. Timing and
 command counts use the original binding order for each inspection and include
-its cleanup in the custody total.
+its cleanup in the custody total. Each proof records Job creation to Pod creation,
+Pod scheduling, Pod creation to inspect container start (including scheduling),
+and inspect container execution. These timings use existing Kubernetes timestamps.
+Missing or reversed samples are reported as unavailable.
 
 Admitted creation establishes a CAS-required KV v2 mount and generation/workload
 policies before SQL migration and native enrollment. Provider configuration is
