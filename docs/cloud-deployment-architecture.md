@@ -960,12 +960,23 @@ Each drift check projects CI rollout states in repository order from its own
 fresh inventory. Only absent ConfigMaps require a named read. Conflicting
 observations block recovery. Release sources and immutable image checks still
 run on both sides of acceptance.
-Each of the two drift checks waits for retained
-resources with at most 12 concurrent resource checks, then reads a fresh
-Kubernetes inventory. The input fence and journal checks share that collection.
-Every retained object must match its original UID, desired state and baseline.
-An object absent from the inventory requires a direct lookup. A conflicting
-observation fails verification. The first workload probe uses the pre-acceptance
+Each of the two dev resume drift checks keeps native waits for Jobs, standalone
+Pods, OnDelete OpenBao and partitioned rollouts. Each check obtains a fresh
+Kubernetes inventory. Namespace reads, cluster resources and the single
+unfiltered webhook list share a limit of 12 concurrent commands. The webhook
+list includes both stack-labelled objects and matching ingress admission
+endpoints. Each list reports its duration, kubectl attempts, requested kind
+count, resource count, response bytes and decoding time. A multi-kind command
+can make several API requests.
+
+The same inventory proves ordinary controller rollout and PVC readiness.
+Only pending resources need individual waits. Any such wait invalidates the
+collection and requires one full refresh and readiness check. Missing or
+replaced readiness owners and a pending refreshed snapshot block acceptance.
+The input fence and journal checks share the final collection. Every retained
+object must match its original UID, desired state and baseline. Other owners
+absent from the inventory require a direct lookup. A conflicting observation
+fails verification. The first workload probe uses the pre-acceptance
 collection and still resolves required OnDelete revisions. Workload retries
 and the post-acceptance check obtain new collections. No observation from
 qualification before Lease acquisition can satisfy either drift check.
@@ -3869,8 +3880,12 @@ finish and verify UID-fenced deletion before admission succeeds. Timing and
 command counts use the original binding order for each inspection and include
 its cleanup in the custody total. Each proof records Job creation to Pod creation,
 Pod scheduling, Pod creation to inspect container start (including scheduling),
-and inspect container execution. These timings use existing Kubernetes timestamps.
-Missing or reversed samples are reported as unavailable.
+inspect execution and inspect finish to the Job Complete transition. These
+timings use existing Kubernetes timestamps. Watch metrics include the number
+of verified events, time to the first event (including server silence) and
+time from first to last event. The Complete-to-observation interval compares
+server and operator clocks and can include clock skew. Missing or reversed
+samples are reported as unavailable. Timing data never grants readiness.
 
 Admitted creation establishes a CAS-required KV v2 mount and generation/workload
 policies before SQL migration and native enrollment. Provider configuration is

@@ -19,6 +19,7 @@ type devHealthStage struct {
 	queries, jobs, sql        atomic.Int64
 	helperExec, requestedCRLs atomic.Int64
 	podTiming                 *custodyPodTiming
+	watchDetail               string
 }
 
 func (h *devHealthChecks) stage(ctx context.Context, name string) (context.Context, func()) {
@@ -57,8 +58,9 @@ func (h *devHealthChecks) report(r *deploymentCheckReporter) {
 		s := h.stages[name]
 		// Time spans first start to last completion, including queueing within the scope.
 		line := fmt.Sprintf("[PKI] stage=%s duration_ms=%d calls=%d kubectl=%d jobs=%d psql=%d helper_exec=%d requested_crls=%d", name, s.end.Sub(s.start).Milliseconds(), s.calls, s.queries.Load(), s.jobs.Load(), s.sql.Load(), s.helperExec.Load(), s.requestedCRLs.Load())
+		line += s.watchDetail
 		if p := s.podTiming; p != nil {
-			line += fmt.Sprintf(" job_to_pod_ms=%s pod_schedule_ms=%s pod_startup_ms=%s inspect_run_ms=%s", p.creation, p.schedule, p.startup, p.run)
+			line += fmt.Sprintf(" job_to_pod_ms=%s pod_schedule_ms=%s pod_startup_ms=%s inspect_run_ms=%s inspect_finished_to_job_complete_ms=%s", p.creation, p.schedule, p.startup, p.run, p.terminal)
 		}
 		line += "\n"
 		fmt.Fprint(r.out, line)
@@ -81,7 +83,7 @@ func (h *devHealthChecks) custodyStep(ctx context.Context, name string) (context
 
 // Startup spans creation through the inspect container's start and includes
 // scheduling. These are server timestamps, independent of the operator clock.
-type custodyPodTiming struct{ creation, schedule, startup, run string }
+type custodyPodTiming struct{ creation, schedule, startup, run, terminal string }
 
 func custodyElapsed(start, end any) string {
 	from, e1 := time.Parse(time.RFC3339Nano, deploymentplan.String(start))
@@ -110,6 +112,7 @@ func (t *custodyTask) recordPodTiming(ctx context.Context, job, pod deploymentpl
 	inspect := managedNamedField(status["containerStatuses"], "inspect")
 	terminated := deploymentplan.Map(deploymentplan.Map(inspect["state"])["terminated"])
 	timing := &custodyPodTiming{
+		terminal: custodyElapsed(terminated["finishedAt"], t.watch.complete),
 		creation: custodyElapsed(deploymentplan.Map(job["metadata"])["creationTimestamp"], created),
 		schedule: custodyElapsed(created, scheduled),
 		startup:  custodyElapsed(created, terminated["startedAt"]),
@@ -118,4 +121,57 @@ func (t *custodyTask) recordPodTiming(ctx context.Context, job, pod deploymentpl
 	t.pool.health.mu.Lock()
 	s.podTiming = timing
 	t.pool.health.mu.Unlock()
+}
+
+// First event includes apiserver silence, not just TCP connection time.
+// Retain timestamps only, never a Job body or any credential material.
+type custodyWatchTiming struct {
+	started, first, last time.Time
+	events               int
+	complete             string
+}
+
+func (w *custodyWatchTiming) observe(job deploymentplan.Object, now time.Time) {
+	if w.events == 0 {
+		w.first = now
+	}
+	w.events++
+	w.last = now
+	status := deploymentplan.Map(job["status"])
+	for _, v := range certIssuerObjectList(status["conditions"]) {
+		c := deploymentplan.Map(v)
+		if c["type"] == "Complete" && c["status"] == "True" {
+			w.complete = deploymentplan.String(c["lastTransitionTime"])
+			break
+		}
+	}
+}
+
+func (w custodyWatchTiming) detail() string {
+	first, stream, delay, clock := "unavailable", "unavailable", "unavailable", "unavailable"
+	if w.events > 0 {
+		first = fmt.Sprint(w.first.Sub(w.started).Milliseconds())
+		stream = fmt.Sprint(w.last.Sub(w.first).Milliseconds())
+		if at, err := time.Parse(time.RFC3339Nano, w.complete); err == nil && !at.IsZero() {
+			clock = "cross_clock"
+			if w.last.Before(at) {
+				clock = "reversed"
+			} else {
+				delay = fmt.Sprint(w.last.Sub(at).Milliseconds())
+			}
+		}
+	}
+	return fmt.Sprintf(" watch_events=%d watch_connect_ms=%s watch_stream_ms=%s job_complete_to_observed_ms=%s clock=%s", w.events, first, stream, delay, clock)
+}
+
+func (t *custodyTask) finishWatchTiming(ctx context.Context, err error) {
+	if err != nil {
+		t.watch.complete = ""
+	}
+	s, _ := ctx.Value(devHealthStageKey{}).(*devHealthStage)
+	if s != nil {
+		t.pool.health.mu.Lock()
+		s.watchDetail = t.watch.detail()
+		t.pool.health.mu.Unlock()
+	}
 }

@@ -26,6 +26,7 @@ type custodyPipeline struct {
 type custodyTask struct {
 	pool  *custodyPipeline
 	index int
+	watch custodyWatchTiming
 }
 
 func runHealthCustodyInspections(ctx context.Context, h *devHealthChecks, count int, inspect func(context.Context, int) error) error {
@@ -36,7 +37,7 @@ func runHealthCustodyInspections(ctx context.Context, h *devHealthChecks, count 
 	defer cancel(nil)
 	p := &custodyPipeline{health: h, slots: make(chan struct{}, 4), cancel: cancel}
 	err := runLimitedInspections(ctx, count, 6, func(ctx context.Context, i int) error {
-		task := &custodyTask{p, i}
+		task := &custodyTask{pool: p, index: i}
 		return inspect(context.WithValue(ctx, custodyPipelineKey{}, task), i)
 	})
 	_, done := h.stage(ctx, "custody-drain")
@@ -107,6 +108,17 @@ func (b environmentKubernetesBackend) watchCustodyJob(ctx context.Context, initi
 	defer func() { finish(err) }()
 	if err := cmd.Start(); err != nil {
 		return classifyDeploymentRuntimeError(ctx, nil, err, false)
+	}
+	if t, ok := ctx.Value(custodyPipelineKey{}).(*custodyTask); ok {
+		original := verify
+		verify = func(o deploymentplan.Object) error {
+			now := time.Now()
+			if err := original(o); err != nil {
+				return err
+			}
+			t.watch.observe(o, now)
+			return nil
+		}
 	}
 	err = readCustodyJobWatch(out, verify)
 	stop()
