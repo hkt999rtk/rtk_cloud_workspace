@@ -1,0 +1,164 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os/exec"
+	"sync"
+	"time"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
+)
+
+// Only dev health admission has a pool. Interactive helpers and standalone
+// inspections remain synchronous and keep their own cleanup contracts.
+type custodyPipelineKey struct{}
+type custodyPipeline struct {
+	health  *devHealthChecks
+	slots   chan struct{}
+	pending sync.WaitGroup
+	cancel  context.CancelCauseFunc
+}
+type custodyTask struct {
+	pool  *custodyPipeline
+	index int
+}
+
+func runHealthCustodyInspections(ctx context.Context, h *devHealthChecks, count int, inspect func(context.Context, int) error) error {
+	if h == nil {
+		return runCustodyAdmissionInspections(ctx, count, inspect)
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	p := &custodyPipeline{health: h, slots: make(chan struct{}, 4), cancel: cancel}
+	err := runCustodyAdmissionInspections(ctx, count, func(ctx context.Context, i int) error {
+		task := &custodyTask{p, i}
+		return inspect(context.WithValue(ctx, custodyPipelineKey{}, task), i)
+	})
+	_, done := h.stage(ctx, "custody-drain")
+	p.pending.Wait()
+	done()
+	if err != nil {
+		return err
+	}
+	return context.Cause(ctx)
+}
+
+// A full cleanup pool applies backpressure even after cancellation. Never
+// discard a cleanup or release the outer verification before all have joined.
+func (t *custodyTask) submit(ctx context.Context, cleanup func(context.Context) error) {
+	p := t.pool
+	p.slots <- struct{}{}
+	p.pending.Go(func() {
+		defer func() { <-p.slots }()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		ctx, done := t.stage(ctx, "cleanup")
+		defer done()
+		if err := cleanup(ctx); err != nil {
+			p.cancel(fmt.Errorf("custody owner %02d cleanup: %w", t.index+1, err))
+		}
+	})
+}
+
+func (t *custodyTask) stage(ctx context.Context, step string) (context.Context, func()) {
+	if t == nil {
+		return ctx, func() {}
+	}
+	return t.pool.health.custodyStep(ctx, fmt.Sprintf("custody-%02d-%s", t.index+1, step))
+}
+
+// Watch exactly the original Job from the creation (or reconciliation)
+// resourceVersion. A new named kubectl get --watch would start at version 0.
+func (b environmentKubernetesBackend) watchCustodyJob(ctx context.Context, initial deploymentplan.Object, verify func(deploymentplan.Object) error) (err error) {
+	if err := verify(initial); err != nil {
+		return err
+	}
+	if complete, err := custodyJobTerminal(initial); complete || err != nil {
+		return err
+	}
+	meta := deploymentplan.Map(initial["metadata"])
+	rv := deploymentplan.String(meta["resourceVersion"])
+	if rv == "" || rv == "0" {
+		return errors.New("custody Job watch requires its original version [PKI_CUSTODY_JOB_VERSION_MISSING]")
+	}
+	query := url.Values{"watch": {"true"}, "resourceVersion": {rv}, "fieldSelector": {"metadata.name=" + deploymentplan.String(meta["name"])}}
+	endpoint := "/apis/batch/v1/namespaces/" + url.PathEscape(deploymentplan.String(meta["namespace"])) + "/jobs?" + query.Encode()
+	path, remove, err := b.privateKubeconfig()
+	if err != nil {
+		return err
+	}
+	defer remove()
+	watch, stop := context.WithCancel(ctx)
+	defer stop()
+	cmd := exec.CommandContext(watch, lkeKubectl(), "--kubeconfig", path, "--request-timeout="+b.RolloutTimeout.String(), "get", "--raw", endpoint)
+	cmd.WaitDelay = time.Second
+	var stderr environmentPrivateAPIErrorOutput
+	cmd.Stderr = &stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return errors.New("cannot open custody Job watch")
+	}
+	finish := beginDeploymentQuery(ctx, "kubectl")
+	defer func() { finish(err) }()
+	if err := cmd.Start(); err != nil {
+		return classifyDeploymentRuntimeError(ctx, nil, err, false)
+	}
+	err = readCustodyJobWatch(out, verify)
+	stop()
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if errors.Is(err, errCustodyWatchInvalid) && waitErr != nil && stderr.buffer.Len() != 0 {
+		return classifyDeploymentRuntimeError(ctx, stderr.buffer.Bytes(), waitErr, false)
+	}
+	return err
+}
+
+var errCustodyWatchInvalid = errors.New("custody Job watch ended without proof [PKI_CUSTODY_JOB_WATCH_INVALID]")
+
+func readCustodyJobWatch(stream io.Reader, verify func(deploymentplan.Object) error) error {
+	dec := json.NewDecoder(io.LimitReader(stream, 32<<20))
+	for {
+		var event struct {
+			Type   string                `json:"type"`
+			Object deploymentplan.Object `json:"object"`
+		}
+		if dec.Decode(&event) != nil || event.Type != "ADDED" && event.Type != "MODIFIED" {
+			return errCustodyWatchInvalid
+		}
+		if err := verify(event.Object); err != nil {
+			return err
+		}
+		if complete, err := custodyJobTerminal(event.Object); complete || err != nil {
+			return err
+		}
+	}
+}
+
+func custodyJobTerminal(job deploymentplan.Object) (bool, error) {
+	complete := false
+	for _, v := range certIssuerObjectList(deploymentplan.Map(job["status"])["conditions"]) {
+		c := deploymentplan.Map(v)
+		if c["status"] != "True" {
+			continue
+		}
+		switch c["type"] {
+		case "Complete":
+			complete = true
+		case "Failed", "FailureTarget":
+			reason := "PKI_CUSTODY_JOB_FAILED"
+			switch c["reason"] {
+			case "BackoffLimitExceeded", "DeadlineExceeded", "PodFailurePolicy", "FailedIndexes", "MaxFailedIndexesExceeded":
+				reason = deploymentplan.String(c["reason"])
+			}
+			return false, fmt.Errorf("custody Job reached terminal failure [%s]", reason)
+		}
+	}
+	return complete, nil
+}

@@ -60,3 +60,14 @@ func (h *devHealthChecks) report(r *deploymentCheckReporter) {
 		}
 	}
 }
+
+// Detail counters also roll up into custody, without double counting unrelated
+// siblings running concurrently in the same health check.
+type custodyParentKey struct{}
+
+func (h *devHealthChecks) custodyStep(ctx context.Context, name string) (context.Context, func()) {
+	if parent, ok := ctx.Value(devHealthStageKey{}).(*devHealthStage); ok && h != nil {
+		ctx = context.WithValue(ctx, custodyParentKey{}, parent)
+	}
+	return h.stage(ctx, name)
+}

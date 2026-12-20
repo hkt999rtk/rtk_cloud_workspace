@@ -264,7 +264,9 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 		return err
 	}
 	receipt := retainedAcceptanceReceipt{Environment: *env, Plan: *sha, Journal: *journal, Report: reportSHA, OriginalLog: a.logSHA, Qualification: a.Proof.SHA256(), Checker: checker, Count: len(c.Plan.Resources)}
-	source := func() error {
+	source := func(ctx context.Context) error {
+		_, done := acceptanceStage(ctx, "original-evidence")
+		defer done()
 		raw, err := readBoundedEnvironmentFile(journalPath, true)
 		if err != nil || environmentPreflightBytesSHA256(raw) != *journal {
 			return errors.New("original failed journal is missing or changed")
@@ -275,8 +277,31 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 		}
 		return nil
 	}
-	// Each fence replaces the complete snapshot. In particular the pre-lock
-	// qualification cannot supply the first workload probe.
+	qualify := func(ctx context.Context, p *deploymentplan.Plan) error {
+		ctx, done := acceptanceStage(ctx, "pre-lease")
+		defer done()
+		if err := source(ctx); err != nil {
+			return err
+		}
+		if _, err := c.fenceInputs(ctx, p); err != nil {
+			return err
+		}
+		// The only write before the first drift check is the execution Lease.
+		// Protect its original namespace even before that write.
+		id := "Namespace//" + p.Stack + "-video-cloud"
+		if uid, bound := c.Bindings.Owners[id]; bound {
+			ns, err := c.Backend.Read(ctx, id)
+			if err != nil {
+				return err
+			}
+			meta := deploymentplan.Map(ns["metadata"])
+			if uid == "" || meta["uid"] != uid || meta["deletionTimestamp"] != nil {
+				return &deploymentplan.Blocker{ID: "deployment.ownership.drift", Resource: id, Cause: "execution Lease namespace owner changed or is terminating", Next: "verify the original namespace before recovery"}
+			}
+		}
+		return ctx.Err()
+	}
+	// Replace the complete snapshot at each side of acceptance.
 	var live []deploymentplan.Object
 	fenceNumber := 0
 	fence := func(ctx context.Context, p *deploymentplan.Plan) (map[string]deploymentplan.Object, error) {
@@ -284,7 +309,7 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 		fenceNumber++
 		ctx, finish := acceptanceStage(ctx, fmt.Sprintf("inventory-%d", fenceNumber))
 		defer finish()
-		if err := source(); err != nil {
+		if err := source(ctx); err != nil {
 			return nil, err
 		}
 		return c.fenceInventory(ctx, p, &live)
@@ -298,12 +323,12 @@ func runRetainedAcceptanceWithCheck(args []string, check func(context.Context, *
 	err = runEnvironmentProgress(ctx, os.Stdout, "deployment.execution", func(ctx context.Context) error {
 		backend := c.Backend
 		backend.parallelRetained = true
-		return c.Plan.ResumeRetainedAcceptance(ctx, backend, *sha, failure, store.Root, fence, accept)
+		return c.Plan.ResumeRetainedAcceptance(ctx, backend, *sha, failure, store.Root, qualify, fence, accept)
 	})
 	if err != nil {
 		return err
 	}
-	if err := source(); err != nil {
+	if err := source(ctx); err != nil {
 		return err
 	}
 	publish, finish := acceptanceStage(ctx, "receipt")

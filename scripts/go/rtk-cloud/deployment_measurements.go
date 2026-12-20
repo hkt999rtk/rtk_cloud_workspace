@@ -113,6 +113,9 @@ func beginDeploymentQuery(ctx context.Context, kind string) func(error) {
 	if kind == "kubectl" {
 		if s, ok := ctx.Value(devHealthStageKey{}).(*devHealthStage); ok {
 			s.queries.Add(1)
+			if parent, ok := ctx.Value(custodyParentKey{}).(*devHealthStage); ok && parent != s {
+				parent.queries.Add(1)
+			}
 		}
 	}
 	switch kind {

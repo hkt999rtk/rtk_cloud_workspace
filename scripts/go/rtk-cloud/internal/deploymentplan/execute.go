@@ -388,15 +388,17 @@ func (p *Plan) CheckRetainedAcceptance(planSHA, root string, failure RetainedFai
 
 // ResumeRetainedAcceptance has no apply path. Its caller verifies original
 // admission and publishes separate evidence only after ownership cleanup.
-func (p *Plan) ResumeRetainedAcceptance(ctx context.Context, backend Backend, planSHA string, failure RetainedFailure, root string, inventory PhaseFence, accept func(context.Context, *Plan) error) error {
-	if inventory == nil {
+func (p *Plan) ResumeRetainedAcceptance(ctx context.Context, backend Backend, planSHA string, failure RetainedFailure, root string, qualify func(context.Context, *Plan) error, inventory PhaseFence, accept func(context.Context, *Plan) error) error {
+	if qualify == nil || inventory == nil {
 		return existingExecutionEvidenceBlocker()
 	}
 	if err := p.CheckRetainedAcceptance(planSHA, root, failure); err != nil {
 		return err
 	}
-	qualify := func(ctx context.Context, plan *Plan) error { _, err := inventory(ctx, plan); return err }
-	return p.execute(ctx, backend, planSHA, root, qualify, qualify, accept, false, failure, nil, inventory)
+	// Only qualification precedes ownership. Both recovery fences take fresh
+	// inventory after the corresponding readiness waits under the Lease.
+	fence := func(ctx context.Context, plan *Plan) error { _, err := inventory(ctx, plan); return err }
+	return p.execute(ctx, backend, planSHA, root, qualify, fence, accept, false, failure, nil, inventory)
 }
 
 func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, resumable bool, recovery RetainedFailure, finalFence PhaseFence, phaseFences ...PhaseFence) (resultErr error) {
@@ -1286,13 +1288,28 @@ func waitJournalResource(ctx context.Context, backend Backend, r Resource) error
 	return nil
 }
 
+// Timing is optional and cannot supply observations or alter the plan.
+type retainedTiming interface {
+	RetainedStage(context.Context, string) (context.Context, func())
+}
+
 func (p *Plan) waitRetained(ctx context.Context, backend Backend) error {
+	if timing, ok := backend.(retainedTiming); ok {
+		var done func()
+		ctx, done = timing.RetainedStage(ctx, "retained-ready")
+		defer done()
+	}
 	return p.parallelChecks(ctx, retainedConcurrency(backend), func(r Resource) error {
 		return waitJournalResource(ctx, backend, r)
 	}, nil)
 }
 
 func (p *Plan) checkRetained(ctx context.Context, backend Backend, journal Journal, observed map[string]Object) error {
+	if timing, ok := backend.(retainedTiming); ok {
+		var done func()
+		ctx, done = timing.RetainedStage(ctx, "retained-drift")
+		defer done()
+	}
 	return p.parallelChecks(ctx, retainedConcurrency(backend), func(r Resource) error {
 		return checkJournalResource(ctx, backend, journal, r, observed)
 	}, nil)

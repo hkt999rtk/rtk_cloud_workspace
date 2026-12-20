@@ -952,7 +952,10 @@ without accessing Kubernetes or publishing a result. Only a complete all-retaine
 can enter this operation. It shares execution ownership, readiness, resource
 and input verification with the normal executor.
 
-Under the execution Lease, each of the two drift checks waits for retained
+Before acquiring the execution Lease, retained recovery rechecks original
+evidence, configuration, release sources and bindings, including the Lease
+namespace UID when bound. Full resource discovery starts under the Lease.
+Each of the two drift checks waits for retained
 resources with at most 12 concurrent resource checks, then reads a fresh
 Kubernetes inventory. The input fence and journal checks share that collection.
 Every retained object must match its original UID, desired state and baseline.
@@ -3849,6 +3852,15 @@ account and OpenBao role per owner. The role can read the declared private
 record keys and scoped public caches. Only the writer account has KV write
 capabilities and the identity Lease permissions. Explicit CRL installation
 uses the writer account under deployment execution ownership.
+
+Dev health batches credential checks within each owner. Up to four independent
+admission Jobs run concurrently. Each follows a name-scoped watch starting at
+its original Job resource version and verifies the Job and Pod around proof
+collection. An interrupted watch without completion fails admission. Up to
+four cleanups may overlap the next inspections. Every started cleanup must
+finish and verify UID-fenced deletion before admission succeeds. Timing and
+command counts use the original binding order for each inspection and include
+its cleanup in the custody total.
 
 Admitted creation establishes a CAS-required KV v2 mount and generation/workload
 policies before SQL migration and native enrollment. Provider configuration is

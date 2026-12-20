@@ -116,7 +116,7 @@ func TestResumeRetainedAcceptance(t *testing.T) {
 			if mode == "normal-execution" {
 				err = p.Execute(ctx, b, sha, root, check, check, accept)
 			} else {
-				err = p.ResumeRetainedAcceptance(ctx, b, sha, RetainedFailure{jsha, "deployment.post-deploy"}, root, func(ctx context.Context, plan *Plan) (map[string]Object, error) { return nil, check(ctx, plan) }, accept)
+				err = p.ResumeRetainedAcceptance(ctx, b, sha, RetainedFailure{jsha, "deployment.post-deploy"}, root, check, func(ctx context.Context, plan *Plan) (map[string]Object, error) { return nil, check(ctx, plan) }, accept)
 			}
 			if (err == nil) != (mode == "399") {
 				t.Fatalf("outcome: %v", err)
@@ -151,19 +151,27 @@ func TestRetainedAcceptanceFreshInventory(t *testing.T) {
 			}
 			id := p.Resources[0].ID
 			fences, accepted := 0, false
+			qualified := false
+			qualify := func(context.Context, *Plan) error {
+				if qualified || b.leaseHeld || len(b.waits) != 0 {
+					t.Fatal("qualification must precede the Lease")
+				}
+				qualified = true
+				return nil
+			}
 			inventory := func(context.Context, *Plan) (map[string]Object, error) {
 				fences++
-				if len(b.waits) != fences-1 || accepted != (fences == 3) {
+				if !qualified || !b.leaseHeld || len(b.waits) != fences || accepted != (fences == 2) {
 					t.Fatalf("fence %d waits=%d accepted=%v", fences, len(b.waits), accepted)
 				}
 				obj := Clone(b.objects[id])
-				if mode == "pre-owner" && fences == 2 || mode == "post-owner" && fences == 3 {
+				if mode == "pre-owner" && fences == 1 || mode == "post-owner" && fences == 2 {
 					Map(obj["metadata"])["uid"] = "replaced"
 				}
-				if mode == "post-baseline" && fences == 3 {
+				if mode == "post-baseline" && fences == 2 {
 					Map(obj["metadata"])["annotations"] = map[string]any{"unplanned": "true"}
 				}
-				if mode == "post-error" && fences == 3 {
+				if mode == "post-error" && fences == 2 {
 					return nil, errors.New("inventory unavailable")
 				}
 				if mode == "missing" {
@@ -172,16 +180,16 @@ func TestRetainedAcceptanceFreshInventory(t *testing.T) {
 				return map[string]Object{id: obj}, nil
 			}
 			accept := func(context.Context, *Plan) error {
-				if fences != 2 || accepted {
+				if fences != 1 || accepted {
 					t.Fatal("missing pre-acceptance verification")
 				}
 				accepted = true
 				return nil
 			}
-			err := p.ResumeRetainedAcceptance(t.Context(), b, sha, RetainedFailure{Digest(j), "deployment.post-deploy"}, root, inventory, accept)
-			wantFences, wantGets := 3, 0
+			err := p.ResumeRetainedAcceptance(t.Context(), b, sha, RetainedFailure{Digest(j), "deployment.post-deploy"}, root, qualify, inventory, accept)
+			wantFences, wantGets := 2, 0
 			if mode == "pre-owner" {
-				wantFences = 2
+				wantFences = 1
 			}
 			if mode == "missing" {
 				wantGets = 2

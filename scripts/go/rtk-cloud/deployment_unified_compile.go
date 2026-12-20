@@ -630,39 +630,41 @@ func (c *compiledEnvironmentDeployment) FenceInventory(ctx context.Context, plan
 	return c.fenceInventory(ctx, plan, nil)
 }
 
-// Keep the exact collection for a same-phase workload probe. The indexed
-// observations can also contain individual owner lookups outside that list.
-func (c *compiledEnvironmentDeployment) fenceInventory(ctx context.Context, plan *deploymentplan.Plan, collection *[]deploymentplan.Object) (map[string]deploymentplan.Object, error) {
+// Verify the frozen inputs independently of live resource discovery. Only
+// retained recovery can defer its first full collection until it holds the Lease.
+func (c *compiledEnvironmentDeployment) fenceInputs(ctx context.Context, plan *deploymentplan.Plan) (deploymentConfig, error) {
+	ctx, finish := acceptanceStage(ctx, "inputs")
+	defer finish()
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return deploymentConfig{}, err
 	}
 	if c == nil || c.Plan == nil || plan == nil || plan.SHA256() != c.Plan.SHA256() {
-		return nil, environmentFenceFailure(nil, "deployment.inputs.plan", "selected execution plan changed")
+		return deploymentConfig{}, environmentFenceFailure(nil, "deployment.inputs.plan", "selected execution plan changed")
 	}
 	if err := checkGenerationRemovalIdle(c.Store.Root); err != nil {
-		return nil, err
+		return deploymentConfig{}, err
 	}
 	fresh, err := resolveDeploymentConfig(c.Configuration.Workspace, c.Configuration.Environment, c.Configuration.EnvironmentRoot)
 	if err != nil {
-		return nil, environmentFenceFailure(err, "deployment.inputs.configuration-resolution", "maintained environment configuration cannot be re-resolved")
+		return deploymentConfig{}, environmentFenceFailure(err, "deployment.inputs.configuration-resolution", "maintained environment configuration cannot be re-resolved")
 	}
 	if c.Proof != nil {
 		if err := validateEnvironmentExecutionProof(ctx, c, fresh, plan, time.Now().UTC()); err != nil {
-			return nil, err
+			return deploymentConfig{}, err
 		}
 		if err := verifyEnvironmentActivePreflightProof(c); err != nil {
-			return nil, err
+			return deploymentConfig{}, err
 		}
 	}
 	digest, err := environmentDeploymentInputDigestContext(ctx, fresh, c.Store)
 	if err != nil {
-		return nil, environmentFenceFailure(err, "deployment.inputs.snapshot", "selected canonical configuration and credential snapshot could not be read")
+		return deploymentConfig{}, environmentFenceFailure(err, "deployment.inputs.snapshot", "selected canonical configuration and credential snapshot could not be read")
 	}
 	if digest != plan.ConfigurationSHA256 {
-		return nil, environmentFenceFailure(nil, "deployment.inputs.configuration", "maintained configuration or environment credentials changed")
+		return deploymentConfig{}, environmentFenceFailure(nil, "deployment.inputs.configuration", "maintained configuration or environment credentials changed")
 	}
 	if deploymentplan.Digest(c.Release) != plan.ReleaseSHA256 {
-		return nil, environmentFenceFailure(nil, "deployment.inputs.release", "pinned CI image selection changed")
+		return deploymentConfig{}, environmentFenceFailure(nil, "deployment.inputs.release", "pinned CI image selection changed")
 	}
 	if c.SourceCommand != nil {
 		var sourceErr error
@@ -680,18 +682,32 @@ func (c *compiledEnvironmentDeployment) fenceInventory(ctx context.Context, plan
 			sourceErr = verifyEnvironmentImageSources(ctx, fresh, c.Release, c.SourceCommand)
 		}
 		if err := sourceErr; err != nil {
-			return nil, environmentFenceFailure(err, "deployment.inputs.release-source", "selected immutable release source could not be verified")
+			return deploymentConfig{}, environmentFenceFailure(err, "deployment.inputs.release-source", "selected immutable release source could not be verified")
 		}
 	}
 	if deploymentplan.Digest(c.Bindings) != plan.BindingsSHA256 {
-		return nil, environmentFenceFailure(nil, "deployment.inputs.bindings", "observed identity or ownership bindings changed")
+		return deploymentConfig{}, environmentFenceFailure(nil, "deployment.inputs.bindings", "observed identity or ownership bindings changed")
 	}
 	if c.RequirePreflightBindings {
 		if err := verifyEnvironmentPreflightBindings(c); err != nil {
-			return nil, err
+			return deploymentConfig{}, err
 		}
 	}
-	live, err := c.Backend.Inventory(ctx, plan.Stack)
+	return fresh, ctx.Err()
+}
+
+// Keep the exact collection for a same-phase workload probe. The indexed
+// observations can also contain individual owner lookups outside that list.
+func (c *compiledEnvironmentDeployment) fenceInventory(ctx context.Context, plan *deploymentplan.Plan, collection *[]deploymentplan.Object) (map[string]deploymentplan.Object, error) {
+	fresh, err := c.fenceInputs(ctx, plan)
+	if err != nil {
+		return nil, err
+	}
+	listCtx, listed := acceptanceStage(ctx, "inventory-list")
+	live, err := c.Backend.Inventory(listCtx, plan.Stack)
+	listed()
+	ctx, checked := acceptanceStage(ctx, "inventory-owners")
+	defer checked()
 	if err != nil {
 		return nil, environmentFenceFailure(err, "deployment.inventory", "current Kubernetes inventory could not be read or decoded")
 	}
