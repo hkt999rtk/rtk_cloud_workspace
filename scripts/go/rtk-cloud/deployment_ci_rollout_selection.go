@@ -138,17 +138,90 @@ func readEnvironmentCIRolloutSelection(ctx context.Context, cfg deploymentConfig
 		if err != nil {
 			return nil, err
 		}
-		if object == nil {
-			return nil, nil
+		return decodeCIRolloutConfigMap(object)
+	})
+}
+
+func decodeCIRolloutConfigMap(object deploymentplan.Object) (*ciRolloutState, error) {
+	if object == nil {
+		return nil, nil
+	}
+	raw := deploymentplan.String(deploymentplan.Map(object["data"])["state.json"])
+	if raw == "" {
+		return nil, nil
+	}
+	var state ciRolloutState
+	if decodeEnvironmentJSON([]byte(raw), &state) != nil {
+		return nil, errors.New("CI rollout: malformed completed environment state")
+	}
+	return &state, nil
+}
+
+// A retained phase uses the original frozen backend. Fetch only absent
+// ConfigMaps, and never let a second GET hide a conflicting observation.
+func (c *compiledEnvironmentDeployment) retainedCIRolloutSelection(ctx context.Context, cfg deploymentConfig, selection environmentImageSelection, observed map[string]deploymentplan.Object) (environmentImageSelection, error) {
+	if cfg.Environment != "dev" {
+		return selection, nil
+	}
+	policy, err := readCIBranchSelection(cfg)
+	if err != nil {
+		return environmentImageSelection{}, err
+	}
+	type result struct {
+		repo, id string
+		object   deploymentplan.Object
+	}
+	rows := make([]result, 0, len(policy))
+	for repo := range policy {
+		name, err := ciRolloutStateName(repo)
+		if err != nil {
+			return environmentImageSelection{}, err
 		}
-		raw := deploymentplan.String(deploymentplan.Map(object["data"])["state.json"])
-		if raw == "" {
-			return nil, nil
+		rows = append(rows, result{repo: repo, id: "ConfigMap/" + cfg.Values["CLOUD_STACK_NAME"] + "-video-cloud/" + name})
+	}
+	err = runBoundedInspections(ctx, len(rows), func(ctx context.Context, i int) error {
+		row := &rows[i]
+		obj, found := observed[row.id]
+		if !found {
+			var err error
+			obj, err = c.Backend.Read(ctx, row.id)
+			if err != nil {
+				return err
+			}
 		}
-		var state ciRolloutState
-		if decodeEnvironmentJSON([]byte(raw), &state) != nil {
-			return nil, errors.New("CI rollout: malformed completed environment state")
+		expected, bound := c.Bindings.Owners[row.id]
+		if obj == nil && !found && !bound {
+			return nil
 		}
-		return &state, nil
+		meta := deploymentplan.Map(obj["metadata"])
+		uid := deploymentplan.String(meta["uid"])
+		if deploymentplan.ID(obj) != row.id || uid == "" || (bound && uid != expected) || meta["deletionTimestamp"] != nil {
+			return &deploymentplan.Blocker{ID: "deployment.ownership.drift", Resource: row.id, Cause: "CI rollout ConfigMap owner is missing, terminating or changed", Next: "verify the original rollout state before recovery"}
+		}
+		if state, present := deploymentplan.Map(obj["data"])["state.json"]; present {
+			if _, ok := state.(string); !ok {
+				return errors.New("CI rollout: malformed completed environment state")
+			}
+		}
+		row.object = obj
+		return nil
+	})
+	if err != nil {
+		return environmentImageSelection{}, err
+	}
+	// Only publish named fallbacks to this phase after all readers joined.
+	// The existing projector applies the states in sorted repository order.
+	byRepo := make(map[string]deploymentplan.Object, len(rows))
+	for _, row := range rows {
+		byRepo[row.repo] = row.object
+		if observed != nil && row.object != nil {
+			observed[row.id] = row.object
+		}
+	}
+	return applyEnvironmentCIRolloutStates(ctx, selection, policy, func(ctx context.Context, repo string) (*ciRolloutState, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return decodeCIRolloutConfigMap(byRepo[repo])
 	})
 }

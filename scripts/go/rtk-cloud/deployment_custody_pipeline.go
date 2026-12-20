@@ -35,7 +35,7 @@ func runHealthCustodyInspections(ctx context.Context, h *devHealthChecks, count 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	p := &custodyPipeline{health: h, slots: make(chan struct{}, 4), cancel: cancel}
-	err := runCustodyAdmissionInspections(ctx, count, func(ctx context.Context, i int) error {
+	err := runLimitedInspections(ctx, count, 6, func(ctx context.Context, i int) error {
 		task := &custodyTask{p, i}
 		return inspect(context.WithValue(ctx, custodyPipelineKey{}, task), i)
 	})
@@ -161,4 +161,15 @@ func custodyJobTerminal(job deploymentplan.Object) (bool, error) {
 		}
 	}
 	return complete, nil
+}
+
+// Both reads must finish on the same side of the logs call. Keep the original
+// deadline, cancel a failed pair and join the sibling before entering cleanup.
+func custodyProofPair(ctx context.Context, job, pod func(context.Context) error) error {
+	return runBoundedInspections(ctx, 2, func(ctx context.Context, i int) error {
+		if i == 0 {
+			return job(ctx)
+		}
+		return pod(ctx)
+	})
 }

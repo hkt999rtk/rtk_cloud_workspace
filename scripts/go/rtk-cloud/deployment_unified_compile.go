@@ -632,7 +632,7 @@ func (c *compiledEnvironmentDeployment) FenceInventory(ctx context.Context, plan
 
 // Verify the frozen inputs independently of live resource discovery. Only
 // retained recovery can defer its first full collection until it holds the Lease.
-func (c *compiledEnvironmentDeployment) fenceInputs(ctx context.Context, plan *deploymentplan.Plan) (deploymentConfig, error) {
+func (c *compiledEnvironmentDeployment) fenceLocalInputs(ctx context.Context, plan *deploymentplan.Plan) (deploymentConfig, error) {
 	ctx, finish := acceptanceStage(ctx, "inputs")
 	defer finish()
 	if err := ctx.Err(); err != nil {
@@ -666,25 +666,6 @@ func (c *compiledEnvironmentDeployment) fenceInputs(ctx context.Context, plan *d
 	if deploymentplan.Digest(c.Release) != plan.ReleaseSHA256 {
 		return deploymentConfig{}, environmentFenceFailure(nil, "deployment.inputs.release", "pinned CI image selection changed")
 	}
-	if c.SourceCommand != nil {
-		var sourceErr error
-		if plan.Operation == "upgrade" {
-			selection, err := readEnvironmentImageSelection(c.Store)
-			if err == nil {
-				selection, err = readEnvironmentCIRolloutSelection(ctx, fresh, selection)
-			}
-			if err != nil {
-				sourceErr = err
-			} else {
-				sourceErr = verifyEnvironmentImageSources(ctx, fresh, c.Release, c.SourceCommand, selection)
-			}
-		} else {
-			sourceErr = verifyEnvironmentImageSources(ctx, fresh, c.Release, c.SourceCommand)
-		}
-		if err := sourceErr; err != nil {
-			return deploymentConfig{}, environmentFenceFailure(err, "deployment.inputs.release-source", "selected immutable release source could not be verified")
-		}
-	}
 	if deploymentplan.Digest(c.Bindings) != plan.BindingsSHA256 {
 		return deploymentConfig{}, environmentFenceFailure(nil, "deployment.inputs.bindings", "observed identity or ownership bindings changed")
 	}
@@ -696,26 +677,82 @@ func (c *compiledEnvironmentDeployment) fenceInputs(ctx context.Context, plan *d
 	return fresh, ctx.Err()
 }
 
+// The pre-Lease check has no snapshot. It still verifies all release sources.
+func (c *compiledEnvironmentDeployment) fenceInputs(ctx context.Context, plan *deploymentplan.Plan) (deploymentConfig, error) {
+	fresh, err := c.fenceLocalInputs(ctx, plan)
+	if err != nil {
+		return deploymentConfig{}, err
+	}
+	return fresh, c.fenceReleaseSources(ctx, plan, fresh, true, nil)
+}
+
+func (c *compiledEnvironmentDeployment) fenceReleaseSources(ctx context.Context, plan *deploymentplan.Plan, fresh deploymentConfig, retained bool, observed map[string]deploymentplan.Object) error {
+	ctx, done := acceptanceStage(ctx, "release-sources")
+	defer done()
+	if c.SourceCommand != nil {
+		var sourceErr error
+		if plan.Operation == "upgrade" {
+			selection, err := readEnvironmentImageSelection(c.Store)
+			if err == nil {
+				if retained {
+					selection, err = c.retainedCIRolloutSelection(ctx, fresh, selection, observed)
+				} else {
+					selection, err = readEnvironmentCIRolloutSelection(ctx, fresh, selection)
+				}
+			}
+			if err != nil {
+				sourceErr = err
+			} else {
+				sourceErr = verifyEnvironmentImageSources(ctx, fresh, c.Release, c.SourceCommand, selection)
+			}
+		} else {
+			sourceErr = verifyEnvironmentImageSources(ctx, fresh, c.Release, c.SourceCommand)
+		}
+		if err := sourceErr; err != nil {
+			return environmentFenceFailure(err, "deployment.inputs.release-source", "selected immutable release source could not be verified")
+		}
+	}
+	return ctx.Err()
+}
+
 // Keep the exact collection for a same-phase workload probe. The indexed
 // observations can also contain individual owner lookups outside that list.
 func (c *compiledEnvironmentDeployment) fenceInventory(ctx context.Context, plan *deploymentplan.Plan, collection *[]deploymentplan.Object) (map[string]deploymentplan.Object, error) {
-	fresh, err := c.fenceInputs(ctx, plan)
+	fresh, err := c.fenceLocalInputs(ctx, plan)
 	if err != nil {
 		return nil, err
+	}
+	// Only the retained acceptance caller requests a same-phase collection.
+	retained := collection != nil && plan.Environment == "dev" && plan.Operation == "upgrade"
+	if !retained {
+		if err := c.fenceReleaseSources(ctx, plan, fresh, false, nil); err != nil {
+			return nil, err
+		}
 	}
 	listCtx, listed := acceptanceStage(ctx, "inventory-list")
 	live, err := c.Backend.Inventory(listCtx, plan.Stack)
 	listed()
-	ctx, checked := acceptanceStage(ctx, "inventory-owners")
-	defer checked()
 	if err != nil {
 		return nil, environmentFenceFailure(err, "deployment.inventory", "current Kubernetes inventory could not be read or decoded")
 	}
 	observed := make(map[string]deploymentplan.Object, len(live))
-	currentOwners := map[string]string{}
 	for _, object := range live {
-		observed[deploymentplan.ID(object)] = object
-		currentOwners[deploymentplan.ID(object)] = deploymentplan.String(deploymentplan.Map(object["metadata"])["uid"])
+		id := deploymentplan.ID(object)
+		if _, exists := observed[id]; retained && exists {
+			return nil, environmentFenceFailure(nil, "deployment.inventory", "current inventory contains duplicate resource identities")
+		}
+		observed[id] = object
+	}
+	if retained {
+		if err := c.fenceReleaseSources(ctx, plan, fresh, true, observed); err != nil {
+			return nil, err
+		}
+	}
+	ctx, checked := acceptanceStage(ctx, "inventory-owners")
+	defer checked()
+	currentOwners := make(map[string]string, len(observed))
+	for id, object := range observed {
+		currentOwners[id] = deploymentplan.String(deploymentplan.Map(object["metadata"])["uid"])
 	}
 	if h, ok := createNormalTailHandoffFromContext(ctx); ok {
 		if err := verifyCreateNormalTailPostgresAccessFromInventory(ctx, fresh, h, c.Backend, observed); err != nil {

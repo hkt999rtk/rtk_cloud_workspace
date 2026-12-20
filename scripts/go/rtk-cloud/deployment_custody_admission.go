@@ -238,11 +238,18 @@ func runCustodyAdmissionInspections(parent context.Context, count int, inspect f
 }
 
 func runBoundedInspections(parent context.Context, count int, inspect func(context.Context, int) error) error {
+	return runLimitedInspections(parent, count, 4, inspect)
+}
+
+func runLimitedInspections(parent context.Context, count, limit int, inspect func(context.Context, int) error) error {
+	if limit <= 0 {
+		return errors.New("a positive inspection concurrency limit is required")
+	}
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	next := make(chan int)
 	var group sync.WaitGroup
-	for range min(4, count) {
+	for range min(limit, count) {
 		group.Go(func() {
 			for i := range next {
 				if ctx.Err() != nil {

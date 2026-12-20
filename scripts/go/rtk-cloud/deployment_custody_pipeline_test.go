@@ -16,8 +16,9 @@ import (
 
 // One isolated Job per account. Each process can return only its own proof.
 // Simulate a 2.2s Job and a 300ms foreground deletion.
-func TestCustodyPipeline14(t *testing.T) {
-	_, store, _, _ := createStateFixture(t, "dev")
+func custodyWorkerFixture(t *testing.T) (environmentKubernetesBackend, string) {
+	t.Helper()
+	store := makeIsolatedTestSecretStore(t, "dev")
 	dir := t.TempDir()
 	script := `#!/usr/bin/env python3
 import sys,json,time,urllib.parse
@@ -25,14 +26,24 @@ from pathlib import Path
 a=sys.argv[4:]
 root=Path(__file__).parent
 ns='video-cloud-dev-video-cloud'
+mode=(root/'mode').read_text() if (root/'mode').exists() else ''
+def reached(side):
+ (root/side).touch()
+ if not mode:return
+ partner={'job-before':'pod-before','pod-before':'job-before','job-after':'pod-after','pod-after':'job-after'}[side]
+ for _ in range(300):
+  if (root/partner).exists():return
+  time.sleep(.01)
+ sys.exit(7)
 def load(name): return json.loads((root/name).read_text())
 def pod(name):
  j=load(name)
- return dict(kind='Pod',metadata=dict(name=name,namespace=ns,uid='pod-'+name,ownerReferences=[dict(kind='Job',name=name,uid=name,controller=True)]),spec=j['spec']['template']['spec'],status=dict(phase='Succeeded'))
+ status=dict(phase='Succeeded',conditions=[dict(type='PodScheduled',status='True',lastTransitionTime='2026-12-01T00:00:02Z')],containerStatuses=[dict(name='inspect',state=dict(terminated=dict(startedAt='2026-12-01T00:00:03Z',finishedAt='2026-12-01T00:00:05.125Z')))])
+ return dict(kind='Pod',metadata=dict(name=name,namespace=ns,creationTimestamp='2026-12-01T00:00:01Z',uid='pod-'+name,ownerReferences=[dict(kind='Job',name=name,uid=name,controller=True)]),spec=j['spec']['template']['spec'],status=status)
 if 'create' in a:
  j=json.load(sys.stdin)
  n=j['metadata']['name']
- j['metadata'].update(uid=n,resourceVersion='1')
+ j['metadata'].update(uid=n,resourceVersion='1',creationTimestamp='2026-12-01T00:00:00Z')
  (root/n).write_text(json.dumps(j))
  print(json.dumps(j))
 elif 'delete' in a:
@@ -42,6 +53,9 @@ elif 'delete' in a:
 elif 'wait' in a:
  time.sleep(.3 if '--for=delete' in a else 2.2)
 elif 'logs' in a:
+ if mode:
+  assert (root/'job-before').exists() and (root/'pod-before').exists()
+  (root/'logs').touch()
  n=a[a.index('logs')+1].split('/')[-1]
  print(pod(n)['spec']['serviceAccountName'])
 elif 'get' in a:
@@ -55,13 +69,27 @@ elif 'get' in a:
    assert key=='metadata.name'
    j=load(n)
    print(json.dumps(dict(type='ADDED',object=j)),flush=True)
-   time.sleep(2.2)
+   if not mode:time.sleep(2.2)
    j['status']=dict(conditions=[dict(type='Complete',status='True')])
    print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
    time.sleep(30)
- elif kind.lower()=='job':print(json.dumps(load(n)))
- elif kind=='pods':print(json.dumps(dict(items=[pod(a[a.index('--selector')+1].split('=')[1])])))
- elif kind.lower()=='pod':print(json.dumps(pod(n)))
+ elif kind.lower()=='job':
+  j=load(n)
+  if mode:
+   side='job-after' if (root/'logs').exists() else 'job-before'
+   reached(side)
+   if mode==side:j['metadata']['uid']='replacement'
+  print(json.dumps(j))
+ elif kind=='pods':
+  item=pod(a[a.index('--selector')+1].split('=')[1])
+  if mode:reached('pod-before')
+  if mode=='pod-before':item['metadata']['ownerReferences'][0]['uid']='replacement'
+  print(json.dumps(dict(items=[item])))
+ elif kind.lower()=='pod':
+  item=pod(n)
+  if mode:reached('pod-after')
+  if mode=='pod-after':item['metadata']['uid']='replacement'
+  print(json.dumps(item))
  else:sys.exit(2)
 else:sys.exit(3)
 `
@@ -71,6 +99,11 @@ else:sys.exit(3)
 	}
 	t.Setenv("RTK_CLOUD_KUBECTL", path)
 	b := environmentKubernetesBackend{Store: store, KubeconfigContent: []byte("isolated"), RolloutTimeout: 15 * time.Second}
+	return b, dir
+}
+
+func TestCustodyPipeline14(t *testing.T) {
+	b, dir := custodyWorkerFixture(t)
 	const ns = "video-cloud-dev-video-cloud"
 	h := &devHealthChecks{}
 	ctx, end := h.stage(t.Context(), "custody")
@@ -92,6 +125,11 @@ else:sys.exit(3)
 	t.Logf("duration=%s jobs=%d kubectl=%d", time.Since(at), s.jobs.Load(), s.queries.Load())
 	if err != nil {
 		t.Fatal(err)
+	}
+	var report strings.Builder
+	h.report(newDeploymentCheckReporter(&report))
+	if strings.Count(report.String(), "job_to_pod_ms=1000 pod_schedule_ms=1000 pod_startup_ms=2000 inspect_run_ms=2125") != 14 {
+		t.Fatal("missing per-owner timing")
 	}
 	if s.queries.Load() != 14*9 {
 		t.Fatalf("unexpected command count %d", s.queries.Load())
@@ -265,5 +303,78 @@ func TestCustodyAdmission14ReaderIdentities(t *testing.T) {
 			t.Fatal("lost owner isolation", owner.ID)
 		}
 		readers[reader] = true
+	}
+}
+
+func TestCustodyParallelProofFences(t *testing.T) {
+	for _, mode := range []string{"pass", "job-before", "job-after", "pod-before", "pod-after"} {
+		t.Run(mode, func(t *testing.T) {
+			b, dir := custodyWorkerFixture(t)
+			writeTestFile(t, filepath.Join(dir, "mode"), mode)
+			const ns = "video-cloud-dev-video-cloud"
+			job := deploymentplan.Object{"apiVersion": "batch/v1", "kind": "Job", "metadata": deploymentplan.Object{"namespace": ns}, "spec": deploymentplan.Object{"template": deploymentplan.Object{"spec": deploymentplan.Object{"serviceAccountName": "owner"}}}}
+			h := &devHealthChecks{}
+			ctx, end := h.stage(t.Context(), "custody")
+			defer end()
+			err := runHealthCustodyInspections(ctx, h, 1, func(ctx context.Context, _ int) error {
+				raw, err := runEnvironmentCustodyJob(ctx, b, job, ns, nil, nil)
+				if err != nil && len(raw) > 0 {
+					t.Error("published unverified proof")
+				}
+				return err
+			})
+			if (err == nil) != (mode == "pass") {
+				t.Fatalf("unexpected proof result: %v", err)
+			}
+			_, e := os.Stat(filepath.Join(dir, "logs"))
+			if (e == nil) == strings.HasSuffix(mode, "before") {
+				t.Fatal("wrong side of logs barrier", e)
+			}
+			if left, _ := filepath.Glob(filepath.Join(dir, "pki-custody-inspect-*")); len(left) > 0 {
+				t.Fatal("missed cleanup")
+			}
+		})
+	}
+}
+
+func TestCustodyWorkerLimits(t *testing.T) {
+	for _, dev := range []bool{false, true} {
+		var h *devHealthChecks
+		want := 4
+		if dev {
+			h = &devHealthChecks{}
+			want = 6
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		started := make(chan struct{}, 14)
+		done := make(chan error, 1)
+		go func() {
+			done <- runHealthCustodyInspections(ctx, h, 14, func(ctx context.Context, _ int) error {
+				started <- struct{}{}
+				<-ctx.Done()
+				return ctx.Err()
+			})
+		}()
+		for range want {
+			select {
+			case <-started:
+			case <-ctx.Done():
+				cancel()
+				<-done
+				t.Fatal("worker limit too low")
+			}
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) || len(started) != 0 {
+			t.Fatalf("unexpected dispatch with limit %d: %v, extra %d", want, err, len(started))
+		}
+	}
+}
+
+func TestCustodyTimingUnavailable(t *testing.T) {
+	for _, v := range []any{nil, "", "malformed", "2026-12-01T00:00:00Z"} {
+		if custodyElapsed("2026-12-01T00:00:01Z", v) != "unavailable" {
+			t.Fatal("bad clock sample reported as latency")
+		}
 	}
 }

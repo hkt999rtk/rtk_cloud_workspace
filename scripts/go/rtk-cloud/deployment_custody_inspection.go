@@ -311,10 +311,21 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	bounded, proofDone := task.stage(bounded, "proof")
 	defer proofDone()
 	var pods []deploymentplan.Object
-	for {
-		raw, err = b.command(bounded, nil, "--namespace", namespace, "get", "pods", "--selector", "batch.kubernetes.io/controller-uid="+uid, "-o", "json")
-		pods, err = decodeCustodyHelperPods(raw, err)
+	listPods := func(ctx context.Context) error {
+		raw, readErr := b.command(ctx, nil, "--namespace", namespace, "get", "pods", "--selector", "batch.kubernetes.io/controller-uid="+uid, "-o", "json")
+		list, err := decodeCustodyHelperPods(raw, readErr)
 		if err != nil {
+			return err
+		}
+		pods = list
+		return nil
+	}
+	for {
+		if task != nil {
+			if err := custodyProofPair(bounded, verifyJob, listPods); err != nil {
+				return nil, err
+			}
+		} else if err := listPods(bounded); err != nil {
 			return nil, err
 		}
 		if len(pods) == 1 {
@@ -407,22 +418,34 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		}
 		return result, nil
 	}
-	if err := verifyJob(bounded); err != nil {
-		return nil, err
+	if task == nil {
+		if err := verifyJob(bounded); err != nil {
+			return nil, err
+		}
 	}
 	result, err = b.command(bounded, nil, "--namespace", namespace, "logs", "Pod/"+podName, "--container", "inspect", "--limit-bytes=65536")
 	if err := custodyHelperProofError(bounded, len(result), err); err != nil {
 		return nil, err
 	}
-	if err := verifyJob(bounded); err != nil {
-		return nil, err
+	recheckPod := func(ctx context.Context) error {
+		current, err := b.Read(ctx, "Pod/"+namespace+"/"+podName)
+		if err != nil {
+			return blocked("original custody helper Pod could not be rechecked")
+		}
+		return verifyPod(current)
 	}
-	pod, err = b.Read(bounded, "Pod/"+namespace+"/"+podName)
-	if err != nil {
-		return nil, blocked("original custody helper Pod could not be rechecked")
-	}
-	if err := verifyPod(pod); err != nil {
-		return nil, err
+	if task != nil {
+		if err := custodyProofPair(bounded, verifyJob, recheckPod); err != nil {
+			return nil, err
+		}
+		task.recordPodTiming(bounded, actual, pod)
+	} else {
+		if err := verifyJob(bounded); err != nil {
+			return nil, err
+		}
+		if err := recheckPod(bounded); err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
 }
