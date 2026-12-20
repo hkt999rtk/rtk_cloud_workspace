@@ -177,7 +177,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		return nil, blocked("original environment and bounded custody helper are required")
 	}
 	interactive := len(arguments) > 0
-	if interactive && (len(arguments) != 4 || (arguments[0] != "inspect-public-crl" && arguments[0] != "apply-public-crl")) {
+	if interactive && !(retain != nil && input == nil && validPublicCRLBatch(arguments)) && (len(arguments) != 4 || (arguments[0] != "inspect-public-crl" && arguments[0] != "apply-public-crl")) {
 		return nil, blocked("unsupported public custody operation")
 	}
 	job = deploymentplan.Clone(job)
@@ -330,8 +330,18 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 			if len(callInput) > 0 {
 				command = append(command, "-i")
 			}
-			command = append(command, "Pod/"+podName, "--container", "inspect", "--", "/app/serviceidentity-bootstrap")
-			command = append(command, callArgs...)
+			command = append(command, "Pod/"+podName, "--container", "inspect", "--")
+			if validPublicCRLBatch(callArgs) {
+				command = append(command, "/bin/sh", "-ec", inspectPublicCRLsScript, "inspect-public-crls")
+				command = append(command, callArgs[1:]...)
+			} else {
+				command = append(command, "/app/serviceidentity-bootstrap")
+				command = append(command, callArgs...)
+			}
+			if s, ok := callCtx.Value(devHealthStageKey{}).(*devHealthStage); ok && (callArgs[0] == "inspect-public-crl" || callArgs[0] == "inspect-public-crls") {
+				s.helperExec.Add(1)
+				s.requestedCRLs.Add(int64((len(callArgs) - 1) / 3))
+			}
 			output, err := b.command(callCtx, callInput, command...)
 			if err := custodyHelperProofError(callCtx, len(output), err); err != nil {
 				return nil, err

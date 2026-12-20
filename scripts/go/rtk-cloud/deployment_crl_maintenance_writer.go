@@ -77,6 +77,10 @@ func (r *maintenanceRuntime) consumerDeployment(ctx context.Context, c crlMainte
 	if err != nil || deploymentplan.String(deploymentplan.Map(object["metadata"])["uid"]) != c.PodUID {
 		return "", nil, errors.New("original CRL writer Pod changed")
 	}
+	return r.consumerDeploymentFromPod(ctx, c, object)
+}
+
+func (r *maintenanceRuntime) consumerDeploymentFromPod(ctx context.Context, c crlMaintenanceConsumer, object deploymentplan.Object) (string, deploymentplan.Object, error) {
 	for depth := 0; depth < 2; depth++ {
 		var owner deploymentplan.Object
 		for _, value := range certIssuerObjectList(deploymentplan.Map(object["metadata"])["ownerReferences"]) {

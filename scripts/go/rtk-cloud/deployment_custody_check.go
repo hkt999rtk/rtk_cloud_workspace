@@ -99,8 +99,26 @@ func (r *maintenanceRuntime) checkConsumerCRL(ctx context.Context, namespace, ta
 }
 
 func (r *maintenanceRuntime) checkConsumerCRLUsing(ctx context.Context, namespace, target, container string, entry livePKICRLManifestEntry, reader *maintenanceRuntime) (environmentCustodyCRLState, string, error) {
-	var empty environmentCustodyCRLState
-	bad := func(detail string) (environmentCustodyCRLState, string, error) {
+	selected, _, err := r.discoverCRLConsumer(ctx, namespace, target, container, entry)
+	if err != nil {
+		return environmentCustodyCRLState{}, "", err
+	}
+	issuer := manifestCRLIssuer(entry)
+	// A discovery snapshot can be shared. Re-read the actual Pod and full
+	// owner chain around each independent committed-state inspection.
+	state, err := reader.installedCRL(ctx, *selected, issuer)
+	if err != nil {
+		var staged *custodyCRLStageError
+		if !errors.As(err, &staged) {
+			err = &custodyCRLStageError{stage: "committed-readback", cause: err}
+		}
+	}
+	return state, selected.ConsumerID, err
+}
+
+func (r *maintenanceRuntime) discoverCRLConsumer(ctx context.Context, namespace, target, container string, entry livePKICRLManifestEntry) (*crlMaintenanceConsumer, string, error) {
+	var empty *crlMaintenanceConsumer
+	bad := func(detail string) (*crlMaintenanceConsumer, string, error) {
 		return empty, "", custodyConsumerDiscoveryFailure(detail, errors.New("CRL check lacks its original unique workload, custody scope or issuer"))
 	}
 	id := "Deployment/" + namespace + "/" + target
@@ -143,17 +161,11 @@ func (r *maintenanceRuntime) checkConsumerCRLUsing(ctx context.Context, namespac
 	if selected == nil {
 		return bad("consumer-pod")
 	}
-	issuer := environmentCreateRegisteredIssuer{ID: entry.Issuer.ID, Environment: entry.Issuer.Environment, Domain: entry.Issuer.Domain, Status: entry.Issuer.Status, Certificate: entry.Issuer.Certificate, RootFingerprint: entry.Issuer.Fingerprint, Document: map[string]any{"certificate_fingerprint_sha256": entry.Issuer.Fingerprint}}
-	// A discovery snapshot can be shared. Re-read the actual Pod and full
-	// owner chain around each independent committed-state inspection.
-	state, err := reader.installedCRL(ctx, *selected, issuer)
-	if err != nil {
-		var staged *custodyCRLStageError
-		if !errors.As(err, &staged) {
-			err = &custodyCRLStageError{stage: "committed-readback", cause: err}
-		}
-	}
-	return state, selected.ConsumerID, err
+	return selected, uid, nil
+}
+
+func manifestCRLIssuer(entry livePKICRLManifestEntry) environmentCreateRegisteredIssuer {
+	return environmentCreateRegisteredIssuer{ID: entry.Issuer.ID, Environment: entry.Issuer.Environment, Domain: entry.Issuer.Domain, Status: entry.Issuer.Status, Certificate: entry.Issuer.Certificate, RootFingerprint: entry.Issuer.Fingerprint, Document: map[string]any{"certificate_fingerprint_sha256": entry.Issuer.Fingerprint}}
 }
 
 func (r *deploymentCheckRuntime) committedCRLState(namespace, environment, target, container string, entry livePKICRLManifestEntry) ([]byte, string, error) {
@@ -170,7 +182,7 @@ func (r *deploymentCheckRuntime) committedCRLState(namespace, environment, targe
 	// The invocation's frozen target and original workload are checked by the
 	// native reader. Reuse that public observation for now/window validation;
 	// each caller still independently validates its requested expiration cutoff.
-	key, _ := json.Marshal([]string{"custody-crl", namespace, target, container, entry.StatePath, entry.Issuer.ID, entry.Issuer.Fingerprint})
+	key, _ := json.Marshal([]string{"custody-crl", namespace, target, container, entry.StatePath, entry.Issuer.ID, entry.Issuer.Fingerprint, entry.Issuer.Environment, entry.Issuer.Domain, entry.Issuer.Status})
 	raw, err := r.cached(string(key), func() ([]byte, error) {
 		reader := r.custodyReader
 		if r.devHealth != nil {
@@ -183,7 +195,14 @@ func (r *deploymentCheckRuntime) committedCRLState(namespace, environment, targe
 		}
 		ctx, end := r.devHealth.stage(r.ctx, stage)
 		defer end()
-		state, consumer, err := reader.checkConsumerCRLUsing(ctx, namespace, target, container, entry, r.custodyReader)
+		var state environmentCustodyCRLState
+		var consumer string
+		var err error
+		if load := r.devHealth.crlReader(namespace, target, container, entry); load != nil {
+			state, consumer, err = load(ctx)
+		} else {
+			state, consumer, err = reader.checkConsumerCRLUsing(ctx, namespace, target, container, entry, r.custodyReader)
+		}
 		if err != nil {
 			var staged *custodyCRLStageError
 			if !errors.As(err, &staged) {

@@ -12,9 +12,10 @@ import (
 // caller, never to whichever parallel stage happened to start most recently.
 type devHealthStageKey struct{}
 type devHealthStage struct {
-	start, end         time.Time
-	calls              int
-	queries, jobs, sql atomic.Int64
+	start, end                time.Time
+	calls                     int
+	queries, jobs, sql        atomic.Int64
+	helperExec, requestedCRLs atomic.Int64
 }
 
 func (h *devHealthChecks) stage(ctx context.Context, name string) (context.Context, func()) {
@@ -52,7 +53,7 @@ func (h *devHealthChecks) report(r *deploymentCheckReporter) {
 	for _, name := range names {
 		s := h.stages[name]
 		// Time spans first start to last completion, including queueing within the scope.
-		line := fmt.Sprintf("[PKI] stage=%s duration_ms=%d calls=%d kubectl=%d jobs=%d psql=%d\n", name, s.end.Sub(s.start).Milliseconds(), s.calls, s.queries.Load(), s.jobs.Load(), s.sql.Load())
+		line := fmt.Sprintf("[PKI] stage=%s duration_ms=%d calls=%d kubectl=%d jobs=%d psql=%d helper_exec=%d requested_crls=%d\n", name, s.end.Sub(s.start).Milliseconds(), s.calls, s.queries.Load(), s.jobs.Load(), s.sql.Load(), s.helperExec.Load(), s.requestedCRLs.Load())
 		fmt.Fprint(r.out, line)
 		if r.log != nil {
 			fmt.Fprint(r.log, line)

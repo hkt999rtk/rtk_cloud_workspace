@@ -232,6 +232,10 @@ func verifyEnvironmentCommittedCustodyWithOutputs(runtime *deploymentCheckRuntim
 // Record the triggering failure before cancelling other owners. Wait for every
 // running inspection so its UID-fenced cleanup completes before reporting.
 func runCustodyAdmissionInspections(parent context.Context, count int, inspect func(context.Context, int) error) error {
+	return runBoundedInspections(parent, count, inspect)
+}
+
+func runBoundedInspections(parent context.Context, count int, inspect func(context.Context, int) error) error {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
 	next := make(chan int)

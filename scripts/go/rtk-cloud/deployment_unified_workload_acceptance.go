@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -30,14 +31,16 @@ func (b environmentKubernetesBackend) checkTargetWorkloads(ctx context.Context, 
 	return waitTargetWorkloadReadiness(ctx, b.RolloutTimeout, time.Second, func(ctx context.Context) error {
 		// Consume the post-wait collection once. A retry must observe live
 		// Pods and controllers again, including OnDelete revision evidence.
+		inventoryCtx, done := acceptanceStage(ctx, "workload-inventory")
 		objects := initial
 		initial = nil
 		var err error
 		if objects == nil {
-			objects, err = b.TargetWorkloadInventory(ctx, plan)
+			objects, err = b.TargetWorkloadInventory(inventoryCtx, plan)
 		} else {
-			objects, err = appendOnDeleteInitRevisions(ctx, plan, objects, b.Read)
+			objects, err = appendOnDeleteInitRevisions(inventoryCtx, plan, objects, b.Read)
 		}
+		done()
 		if err != nil {
 			return targetWorkloadBlocker("", "complete native workload inventory is unavailable")
 		}
@@ -290,7 +293,7 @@ func verifyEnvironmentTargetWorkloads(ctx context.Context, plan *deploymentplan.
 	if plan.Operation == "scoped" && !runtimeRequired {
 		return ctx.Err()
 	}
-	cache := map[string]map[string]bool{}
+	var images runtimeImageChecks
 	for _, pod := range objects {
 		meta := deploymentplan.Map(pod["metadata"])
 		if pod["kind"] != "Pod" {
@@ -325,7 +328,7 @@ func verifyEnvironmentTargetWorkloads(ctx context.Context, plan *deploymentplan.
 			if deploymentplan.Map(pod["status"])["phase"] != "Succeeded" {
 				continue
 			}
-			if err := verifyEnvironmentPodContainers(ctx, job, pod, cache, imageDigests); err != nil {
+			if err := collectRuntimeImages(job, pod, images.record(owner, true)); err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return err
 				}
@@ -344,7 +347,7 @@ func verifyEnvironmentTargetWorkloads(ctx context.Context, plan *deploymentplan.
 		if err != nil {
 			return targetWorkloadBlocker(owner, err.Error())
 		}
-		if err := verifyEnvironmentPodContainers(ctx, runtimeController, pod, cache, imageDigests); err != nil {
+		if err := collectRuntimeImages(runtimeController, pod, images.record(owner, false)); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
@@ -383,6 +386,9 @@ func verifyEnvironmentTargetWorkloads(ctx context.Context, plan *deploymentplan.
 				return targetWorkloadBlocker(id, err.Error())
 			}
 		}
+	}
+	if err := images.verify(ctx, plan.Environment == "dev" && plan.Operation == "upgrade", imageDigests); err != nil {
+		return err
 	}
 	// This one-time isolated data helper has no workload controller. Its exact
 	// maintained create recipe and original child-journal UID are bound above;
@@ -495,6 +501,102 @@ func environmentPodController(pod deploymentplan.Object, live map[string]deploym
 }
 
 func verifyEnvironmentPodContainers(ctx context.Context, controller, pod deploymentplan.Object, cache map[string]map[string]bool, imageDigests func(context.Context, string) (map[string]bool, error)) error {
+	return collectRuntimeImages(controller, pod, func(image, digest string) error {
+		return verifyRuntimeDigest(ctx, cache, imageDigests, image, digest)
+	})
+}
+
+type runtimeImageResolver func(context.Context, string) (map[string]bool, error)
+
+func verifyRuntimeDigest(ctx context.Context, cache map[string]map[string]bool, resolve runtimeImageResolver, image, digest string) error {
+	if cache[image] == nil {
+		accepted, err := resolve(ctx, image)
+		// Keep canonical cancellation separate from private OCI failures.
+		// The readiness waiter can then retain its last actual observation.
+		if errors.Is(err, context.Canceled) {
+			return context.Canceled
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
+		if err != nil || len(accepted) == 0 {
+			message := ""
+			if err != nil {
+				message = err.Error()
+			}
+			return errors.New("immutable runtime image evidence unavailable: " + environmentRuntimeImageFailureCause(message))
+		}
+		cache[image] = accepted
+	}
+	if !cache[image][digest] {
+		return errors.New("running digest differs from the approved image")
+	}
+	return nil
+}
+
+type runtimeImageCheck struct {
+	owner, image, digest string
+	job                  bool
+}
+type runtimeImageChecks []runtimeImageCheck
+
+func (checks *runtimeImageChecks) record(owner string, job bool) func(string, string) error {
+	return func(image, digest string) error {
+		*checks = append(*checks, runtimeImageCheck{owner, image, digest, job})
+		return nil
+	}
+}
+
+// Resolve only declared images from verified Pod/controller pairs. Each attempt
+// has a fresh cache. Do not share Docker client state between concurrent readers.
+func (checks runtimeImageChecks) verify(ctx context.Context, parallel bool, resolve runtimeImageResolver) error {
+	ctx, done := acceptanceStage(ctx, "oci")
+	defer done()
+	var groups [][]runtimeImageCheck
+	index := map[string]int{}
+	for _, c := range checks {
+		i, ok := index[c.image]
+		if !ok {
+			i = len(groups)
+			index[c.image] = i
+			groups = append(groups, nil)
+		}
+		groups[i] = append(groups[i], c)
+	}
+	check := func(ctx context.Context, i int) error {
+		ctx, end := acceptanceStage(ctx, fmt.Sprintf("oci-image-%02d", i+1))
+		defer end()
+		cache := map[string]map[string]bool{}
+		for _, c := range groups[i] {
+			err := verifyRuntimeDigest(ctx, cache, resolve, c.image, c.digest)
+			if err == nil {
+				continue
+			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return err
+			}
+			prefix := "owned Pod startup and approved immutable runtime image evidence could not be verified: "
+			if c.job {
+				prefix = "completed Job startup and immutable image evidence could not be verified: "
+			}
+			return targetWorkloadBlocker(c.owner, prefix+environmentPodEvidenceFailureCause(err))
+		}
+		return ctx.Err()
+	}
+	if parallel && len(groups) > 1 {
+		lookupCtx := ctx
+		ctx = context.WithValue(ctx, buildxLookupKey{}, sync.OnceValues(func() (string, error) { return installedBuildxDirectory(lookupCtx) }))
+		return runBoundedInspections(ctx, len(groups), check)
+	}
+	for i := range groups {
+		if err := check(ctx, i); err != nil {
+			return err
+		}
+	}
+	return ctx.Err()
+}
+
+func collectRuntimeImages(controller, pod deploymentplan.Object, record func(string, string) error) error {
 	expected := deploymentplan.Map(deploymentplan.Map(deploymentplan.Map(controller["spec"])["template"])["spec"])
 	if controller["kind"] == "Pod" {
 		expected = deploymentplan.Map(controller["spec"])
@@ -546,25 +648,6 @@ func verifyEnvironmentPodContainers(ctx context.Context, controller, pod deploym
 			} else if len(deploymentplan.Map(state["running"])) == 0 || running["ready"] != true || running["started"] == false || container["startupProbe"] != nil && running["started"] != true || state["waiting"] != nil || state["terminated"] != nil {
 				return errors.New("container not running and ready")
 			}
-			if cache[image] == nil {
-				accepted, err := imageDigests(ctx, image)
-				// Keep canonical cancellation separate from private OCI failures.
-				// The readiness waiter can then retain its last actual observation.
-				if errors.Is(err, context.Canceled) {
-					return context.Canceled
-				}
-				if errors.Is(err, context.DeadlineExceeded) {
-					return context.DeadlineExceeded
-				}
-				if err != nil || len(accepted) == 0 {
-					message := ""
-					if err != nil {
-						message = err.Error()
-					}
-					return errors.New("immutable runtime image evidence unavailable: " + environmentRuntimeImageFailureCause(message))
-				}
-				cache[image] = accepted
-			}
 			imageID := deploymentplan.String(running["imageID"])
 			_, digest, found := strings.Cut(imageID, "@")
 			if !found {
@@ -573,8 +656,11 @@ func verifyEnvironmentPodContainers(ctx context.Context, controller, pod deploym
 					digest = imageID
 				}
 			}
-			if !deploymentImageDigestPattern.MatchString(digest) || !cache[image][digest] {
+			if !deploymentImageDigestPattern.MatchString(digest) {
 				return errors.New("running digest differs from the approved image")
+			}
+			if err := record(image, digest); err != nil {
+				return err
 			}
 		}
 	}
@@ -613,7 +699,9 @@ func environmentRuntimeImageDigests(ctx context.Context, store secretStore, imag
 		command.WaitDelay = time.Second
 		var output environmentAPIOutput
 		command.Stdout = &output
+		finish := beginDeploymentQuery(readCtx, "docker")
 		err := command.Run()
+		finish(err)
 		raw := output.buffer.Bytes()
 		cancel()
 		if err != nil || len(raw) > 4<<20 || fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) != digest {
@@ -692,34 +780,10 @@ func environmentPrivateImageAccess(ctx context.Context, store secretStore) (stri
 	if username != "" {
 		auths["ghcr.io"] = map[string]string{"auth": base64.StdEncoding.EncodeToString([]byte(username + ":" + token))}
 	}
-	toolCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	metadata, err := exec.CommandContext(toolCtx, "docker", "info", "--format", "{{json .ClientInfo.Plugins}}").Output()
-	cancel()
-	if err := ctx.Err(); err != nil {
+	pluginDirectory, err := buildxDirectory(ctx)
+	if err != nil {
 		cleanup()
 		return "", nil, err
-	}
-	var plugins []struct {
-		Name string
-		Path string
-	}
-	if err != nil || len(metadata) > 1<<20 || json.Unmarshal(metadata, &plugins) != nil {
-		cleanup()
-		return "", nil, errors.New("installed Docker client plugin inventory unavailable")
-	}
-	pluginDirectory := ""
-	for _, plugin := range plugins {
-		if plugin.Name == "buildx" && filepath.IsAbs(plugin.Path) {
-			if pluginDirectory != "" {
-				cleanup()
-				return "", nil, errors.New("ambiguous installed Buildx plugin")
-			}
-			pluginDirectory = filepath.Dir(plugin.Path)
-		}
-	}
-	if pluginDirectory == "" {
-		cleanup()
-		return "", nil, errors.New("installed Buildx plugin unavailable")
 	}
 	raw, err := json.Marshal(map[string]any{"auths": auths, "cliPluginsExtraDirs": []string{pluginDirectory}})
 	if err != nil {
@@ -731,4 +795,45 @@ func environmentPrivateImageAccess(ctx context.Context, store secretStore) (stri
 		return "", nil, err
 	}
 	return directory, cleanup, nil
+}
+
+// Share only Docker's installed plugin directory within a workload attempt.
+// Each image retains a private auth file, process group and Buildx directory.
+type buildxLookupKey struct{}
+
+func buildxDirectory(ctx context.Context) (string, error) {
+	if lookup, ok := ctx.Value(buildxLookupKey{}).(func() (string, error)); ok {
+		return lookup()
+	}
+	return installedBuildxDirectory(ctx)
+}
+func installedBuildxDirectory(ctx context.Context) (string, error) {
+	toolCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	finish := beginDeploymentQuery(toolCtx, "docker")
+	metadata, err := exec.CommandContext(toolCtx, "docker", "info", "--format", "{{json .ClientInfo.Plugins}}").Output()
+	finish(err)
+	cancel()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var plugins []struct {
+		Name string
+		Path string
+	}
+	if err != nil || len(metadata) > 1<<20 || json.Unmarshal(metadata, &plugins) != nil {
+		return "", errors.New("installed Docker client plugin inventory unavailable")
+	}
+	pluginDirectory := ""
+	for _, plugin := range plugins {
+		if plugin.Name == "buildx" && filepath.IsAbs(plugin.Path) {
+			if pluginDirectory != "" {
+				return "", errors.New("ambiguous installed Buildx plugin")
+			}
+			pluginDirectory = filepath.Dir(plugin.Path)
+		}
+	}
+	if pluginDirectory == "" {
+		return "", errors.New("installed Buildx plugin unavailable")
+	}
+	return pluginDirectory, nil
 }

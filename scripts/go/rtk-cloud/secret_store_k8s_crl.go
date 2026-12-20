@@ -132,6 +132,7 @@ func verifyMountedPKICRLManifestsAt(kubeconfig, namespace, environment string, d
 			return fmt.Errorf("%s CRL consumer deployment is missing", target)
 		}
 	}
+	var pending []mountedCRLCheck
 	for _, deployment := range deployments.Items {
 		if deployment.Metadata.Name != target {
 			continue
@@ -192,7 +193,7 @@ func verifyMountedPKICRLManifestsAt(kubeconfig, namespace, environment string, d
 							return nil
 						}
 						if batch != nil {
-							batch.submitCRL(runtimes[0].ctx, target, check)
+							pending = append(pending, mountedCRLCheck{spec.container, entry, check})
 						} else if err := check(); err != nil {
 							return err
 						}
@@ -200,6 +201,9 @@ func verifyMountedPKICRLManifestsAt(kubeconfig, namespace, environment string, d
 				}
 			}
 		}
+	}
+	if len(pending) > 0 {
+		runtimes[0].scheduleMountedCRLs(namespace, target, pending)
 	}
 	if target == "certissuer" && logIngesterCRLRuntimeRequired(deployments) {
 		// This existing entry point receives the complete Video Cloud inventory.

@@ -22,10 +22,11 @@ func BenchmarkDevPKIHelpers(b *testing.B) {
 		if pooled {
 			name = "pooled"
 		}
-		b.Run(name, func(b *testing.B) { benchmarkDevHealthReaders(b, pooled) })
+		b.Run(name, func(b *testing.B) { benchmarkDevHealthReaders(b, pooled, false) })
 	}
+	b.Run("batched", func(b *testing.B) { benchmarkDevHealthReaders(b, true, true) })
 }
-func benchmarkDevHealthReaders(b *testing.B, pooled bool) {
+func benchmarkDevHealthReaders(b *testing.B, pooled, batched bool) {
 	root := b.TempDir()
 	store, err := newSecretStore(filepath.Join(root, "rtk_cloud"), "dev")
 	if err != nil {
@@ -76,6 +77,13 @@ func benchmarkDevHealthReaders(b *testing.B, pooled bool) {
 		}
 		run := func(owner, index int) error {
 			ns, job, args := devHealthHelperFixture(owner, index)
+			if batched && counts[owner] > 1 {
+				args[0] = "inspect-public-crls"
+				for j := 1; j < counts[owner]; j++ {
+					_, _, next := devHealthHelperFixture(owner, j)
+					args = append(args, next[1:]...)
+				}
+			}
 			_, err := runEnvironmentCustodyJob(ctx, backend, job, ns, args, nil)
 			return err
 		}
@@ -90,8 +98,10 @@ func benchmarkDevHealthReaders(b *testing.B, pooled bool) {
 			for _, owner := range []int{4, 0, 1, 2, 3} {
 				for i := range counts[owner] {
 					h.submitCRL(ctx, fmt.Sprint(owner), func() error {
-						if err := run(owner, i); err != nil {
-							return err
+						if !batched || i == 0 {
+							if err := run(owner, i); err != nil {
+								return err
+							}
 						}
 						if owner == 4 && i < 2 {
 							if err := sql(owner, i); err != nil {
@@ -152,7 +162,11 @@ func benchmarkDevHealthReaders(b *testing.B, pooled bool) {
 	if pooled {
 		wantJobs, wantSQL = 5, 1
 	}
-	for kind, want := range map[string]int{"create": wantJobs, "exec": 16, "psql": wantSQL, "delete": wantJobs} {
+	wantExec := 16
+	if batched {
+		wantExec = 5
+	}
+	for kind, want := range map[string]int{"create": wantJobs, "exec": wantExec, "psql": wantSQL, "delete": wantJobs} {
 		if got := strings.Count(string(calls), kind+"\n"); got != want*b.N {
 			b.Fatalf("%s calls=%d, want %d", kind, got, want*b.N)
 		}
