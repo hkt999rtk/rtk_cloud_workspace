@@ -104,22 +104,24 @@ func beginDeploymentQuery(ctx context.Context, kind string) func(error) {
 		switch kind {
 		case "kubectl":
 			a.kube.Add(1)
+		case "kube-http":
+			a.api.Add(1)
 		case "docker":
 			a.docker.Add(1)
 		default:
 			a.other.Add(1)
 		}
 	}
-	if kind == "kubectl" {
+	if kind == "kubectl" || kind == "kube-http" {
 		if s, ok := ctx.Value(devHealthStageKey{}).(*devHealthStage); ok {
-			s.queries.Add(1)
+			s.countKube(kind)
 			if parent, ok := ctx.Value(custodyParentKey{}).(*devHealthStage); ok && parent != s {
-				parent.queries.Add(1)
+				parent.countKube(kind)
 			}
 		}
 	}
 	switch kind {
-	case "kubectl", "pki-http", "provider-http", "dns-http", "github", "docker", "git":
+	case "kubectl", "kube-http", "pki-http", "provider-http", "dns-http", "github", "docker", "git":
 	default:
 		return func(error) {}
 	}

@@ -34,6 +34,7 @@ type environmentKubernetesBackend struct {
 	openBaoBeforeRestart    func(context.Context) error
 	OpenBaoReplacementReady func(context.Context, deploymentplan.Object, deploymentplan.Object) error
 	custodyJobs             *environmentCustodyJobPool
+	custodyProof            *custodyProofClient
 }
 
 const environmentDeploymentCheckConcurrency = deploymentplan.MaxCheckConcurrency
@@ -90,6 +91,24 @@ func (b *environmentPrivateAPIErrorOutput) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+type environmentKubeconfig struct {
+	Version  string `yaml:"apiVersion"`
+	Kind     string `yaml:"kind"`
+	Current  string `yaml:"current-context"`
+	Clusters []struct {
+		Name    string         `yaml:"name"`
+		Cluster map[string]any `yaml:"cluster"`
+	} `yaml:"clusters"`
+	Users []struct {
+		Name string         `yaml:"name"`
+		User map[string]any `yaml:"user"`
+	} `yaml:"users"`
+	Contexts []struct {
+		Name    string         `yaml:"name"`
+		Context map[string]any `yaml:"context"`
+	} `yaml:"contexts"`
+}
+
 // Freeze the single selected API/authentication identity. External credential
 // files, token refresh commands and alternate contexts would introduce inputs
 // that were not hashed with the approved plan.
@@ -103,23 +122,7 @@ func newEnvironmentKubernetesBackendAt(raw, environment string, checkedAt time.T
 	if !secretEnvironmentPattern.MatchString(environment) {
 		return environmentKubernetesBackend{}, errors.New("deployment.access: explicit selected environment required")
 	}
-	var config struct {
-		Version  string `yaml:"apiVersion"`
-		Kind     string `yaml:"kind"`
-		Current  string `yaml:"current-context"`
-		Clusters []struct {
-			Name    string         `yaml:"name"`
-			Cluster map[string]any `yaml:"cluster"`
-		} `yaml:"clusters"`
-		Users []struct {
-			Name string         `yaml:"name"`
-			User map[string]any `yaml:"user"`
-		} `yaml:"users"`
-		Contexts []struct {
-			Name    string         `yaml:"name"`
-			Context map[string]any `yaml:"context"`
-		} `yaml:"contexts"`
-	}
+	var config environmentKubeconfig
 	if len(raw) == 0 || len(raw) > 4<<20 || yaml.Unmarshal([]byte(raw), &config) != nil || config.Version != "v1" || config.Kind != "Config" || config.Current == "" {
 		return environmentKubernetesBackend{}, errors.New("deployment.access: a bounded selected Kubernetes context is required")
 	}

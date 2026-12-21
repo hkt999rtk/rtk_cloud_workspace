@@ -199,6 +199,13 @@ func verifyEnvironmentCommittedCustodyWithOutputs(runtime *deploymentCheckRuntim
 	if err != nil {
 		return err
 	}
+	if runtime.devHealth != nil && backend.Store.Environment == "dev" {
+		backend.custodyProof, err = newCustodyProofClient(backend)
+		if err != nil {
+			return err
+		}
+		defer backend.custodyProof.transport.CloseIdleConnections()
+	}
 	public := make([][]environmentCustodyPublicState, len(jobs))
 	err = runHealthCustodyInspections(ctx, runtime.devHealth, len(jobs), func(ctx context.Context, i int) error {
 		job := jobs[i]

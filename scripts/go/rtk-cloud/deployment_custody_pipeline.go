@@ -73,6 +73,53 @@ func (t *custodyTask) stage(ctx context.Context, step string) (context.Context, 
 	return t.pool.health.custodyStep(ctx, fmt.Sprintf("custody-%02d-%s", t.index+1, step))
 }
 
+func custodySuccessCriteria(job deploymentplan.Object) bool {
+	for _, v := range certIssuerObjectList(deploymentplan.Map(job["status"])["conditions"]) {
+		c := deploymentplan.Map(v)
+		if c["type"] == "SuccessCriteriaMet" && c["status"] == "True" {
+			return true
+		}
+	}
+	return false
+}
+
+// Only a verified, nonterminal success criterion can start provisional reads.
+// The caller must join the original watcher before the final ownership checks.
+func (t *custodyTask) watchUntilProof(ctx context.Context, cancel context.CancelFunc, b environmentKubernetesBackend, actual deploymentplan.Object, verify func(deploymentplan.Object) error) (bool, func() error) {
+	watchCtx, watched := t.stage(ctx, "watch")
+	ready, done := make(chan struct{}), make(chan struct{})
+	var watchErr error
+	go func() {
+		defer close(done)
+		defer watched()
+		t.watch.started = time.Now()
+		signalled := false
+		watchErr = b.watchCustodyJob(watchCtx, actual, func(o deploymentplan.Object) error {
+			if err := verify(o); err != nil {
+				return err
+			}
+			if !signalled && custodySuccessCriteria(o) {
+				if complete, err := custodyJobTerminal(o); !complete && err == nil {
+					signalled = true
+					close(ready)
+				}
+			}
+			return nil
+		})
+		t.finishWatchTiming(watchCtx, watchErr)
+		if watchErr != nil {
+			cancel()
+		}
+	}()
+	join := func() error { <-done; return watchErr }
+	select {
+	case <-ready:
+		return true, join
+	case <-done:
+		return false, join
+	}
+}
+
 // Watch exactly the original Job from the creation (or reconciliation)
 // resourceVersion. A new named kubectl get --watch would start at version 0.
 func (b environmentKubernetesBackend) watchCustodyJob(ctx context.Context, initial deploymentplan.Object, verify func(deploymentplan.Object) error) (err error) {
