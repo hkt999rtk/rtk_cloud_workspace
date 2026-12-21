@@ -3870,8 +3870,17 @@ capabilities and the identity Lease permissions. Explicit CRL installation
 uses the writer account under deployment execution ownership.
 
 Dev health batches credential checks within each owner. Up to six independent
-admission Jobs run concurrently. Each follows a name-scoped watch starting at
-its original Job resource version. A verified `SuccessCriteriaMet=True`
+admission Jobs run concurrently. Each health invocation allows six Job starts
+at once across admission and read-only CRL helpers, including at most two CRL
+helper starts. Queueing counts against the existing timeout. A helper releases
+its slot after Ready and verification of the original Pod. Helper reuse,
+proof reads and cleanup need no startup slot.
+
+Each admission Job follows a name-scoped watch starting at its original Job
+resource version. The first verified ready count of one releases the startup
+slot. Short-lived Jobs can skip Ready and release it on verified success
+criteria or completion. Ready alone never authorizes a read.
+A verified `SuccessCriteriaMet=True`
 event permits provisional proof collection. The original Job and its only
 Pod must match the requested scope, the Pod must be Succeeded and the
 inspect container must have exited successfully before this early read.
@@ -3897,6 +3906,15 @@ attempts including retries. Watch metrics record the first verified event
 failed, terminating, uncounted successes, uncounted failures and condition,
 separated by slashes. Only the first 32 entries are retained. They describe
 observed Job status changes, with no direct measurement of finalizer latency.
+
+Startup metrics include queue wait, slot duration, concurrent starts on
+admission and the invocation peak. The node and the three Pod synchronization
+intervals come from the existing proof read. On a Succeeded Pod, the single
+kubelet status entry in `managedFields` provides an estimate of when the
+status reached the API server. The report measures from inspect exit and
+from the final `PodReadyToStartContainers=False` transition to that estimate,
+then from the estimate to success criteria. A missing, ambiguous or out-of-order
+sample is unavailable. These intervals cannot attribute delay to one component.
 
 Per-owner timings cover Pod creation, scheduling, startup, inspect execution,
 finish to success criteria, criteria to completion, finish to completion and

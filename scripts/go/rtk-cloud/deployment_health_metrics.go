@@ -20,7 +20,7 @@ type devHealthStage struct {
 	helperExec, requestedCRLs atomic.Int64
 	podTiming                 *custodyPodTiming
 	watchDetail               string
-	proofDetail               string
+	proofDetail, startDetail  string
 }
 
 func (s *devHealthStage) countKube(kind string) {
@@ -67,10 +67,13 @@ func (h *devHealthChecks) report(r *deploymentCheckReporter) {
 		s := h.stages[name]
 		// Time spans first start to last completion, including queueing within the scope.
 		line := fmt.Sprintf("[PKI] stage=%s duration_ms=%d calls=%d kubectl=%d jobs=%d psql=%d helper_exec=%d requested_crls=%d", name, s.end.Sub(s.start).Milliseconds(), s.calls, s.queries.Load(), s.jobs.Load(), s.sql.Load(), s.helperExec.Load(), s.requestedCRLs.Load())
-		line += fmt.Sprintf(" kube_http=%d", s.api.Load()) + s.watchDetail + s.proofDetail
+		line += fmt.Sprintf(" kube_http=%d", s.api.Load()) + s.watchDetail + s.proofDetail + s.startDetail
+		if name == "shared-health" && h.starts != nil {
+			line += fmt.Sprintf(" start_limit=%d crl_start_limit=%d peak_starting=%d", cap(h.starts), cap(h.crlStarts), h.peakStarts)
+		}
 		if p := s.podTiming; p != nil {
 			line += fmt.Sprintf(" job_to_pod_ms=%s pod_schedule_ms=%s pod_startup_ms=%s inspect_run_ms=%s inspect_finished_to_job_complete_ms=%s", p.creation, p.schedule, p.startup, p.run, p.terminal)
-			line += " inspect_finished_to_criteria_ms=" + p.criteria
+			line += " inspect_finished_to_criteria_ms=" + p.criteria + p.syncDetail
 		}
 		line += "\n"
 		fmt.Fprint(r.out, line)
@@ -93,7 +96,7 @@ func (h *devHealthChecks) custodyStep(ctx context.Context, name string) (context
 
 // Startup spans creation through the inspect container's start and includes
 // scheduling. These are server timestamps, independent of the operator clock.
-type custodyPodTiming struct{ creation, schedule, startup, run, terminal, criteria string }
+type custodyPodTiming struct{ creation, schedule, startup, run, terminal, criteria, syncDetail string }
 
 func custodyElapsed(start, end any) string {
 	from, e1 := time.Parse(time.RFC3339Nano, deploymentplan.String(start))
@@ -102,6 +105,40 @@ func custodyElapsed(start, end any) string {
 		return "unavailable"
 	}
 	return fmt.Sprint(to.Sub(from).Milliseconds())
+}
+
+// A successful Pod has no phase transition timestamp. Its last kubelet
+// status write is only an estimate. Never use these timings for admission.
+func (w *custodyWatchTiming) podSyncDetail(pod deploymentplan.Object, finished any) string {
+	node := deploymentplan.String(deploymentplan.Map(pod["spec"])["nodeName"])
+	if validateManagedDNSHostname(node) != nil {
+		node = "unavailable"
+	}
+	status := deploymentplan.Map(pod["status"])
+	var stamp, sandbox any
+	matches := 0
+	for _, v := range certIssuerObjectList(deploymentplan.Map(pod["metadata"])["managedFields"]) {
+		m := deploymentplan.Map(v)
+		if m["manager"] == "kubelet" && m["subresource"] == "status" {
+			matches++
+			stamp = m["time"]
+		}
+	}
+	source := "unavailable"
+	if status["phase"] == "Succeeded" && matches == 1 && custodyElapsed(finished, stamp) != "unavailable" &&
+		(w.criteria == "" || custodyElapsed(stamp, w.criteria) != "unavailable") &&
+		(w.complete == "" || custodyElapsed(stamp, w.complete) != "unavailable") {
+		source = "kubelet_managed_fields"
+		for _, v := range certIssuerObjectList(status["conditions"]) {
+			c := deploymentplan.Map(v)
+			if c["type"] == "PodReadyToStartContainers" && c["status"] == "False" && custodyElapsed(finished, c["lastTransitionTime"]) != "unavailable" {
+				sandbox = c["lastTransitionTime"]
+			}
+		}
+	} else {
+		stamp = nil
+	}
+	return fmt.Sprintf(" node=%s pod_sync_source=%s inspect_finished_to_pod_succeeded_ms=%s pod_succeeded_to_success_criteria_ms=%s sandbox_not_ready_to_pod_succeeded_ms=%s", node, source, custodyElapsed(finished, stamp), custodyElapsed(stamp, w.criteria), custodyElapsed(sandbox, stamp))
 }
 
 func (t *custodyTask) recordPodTiming(ctx context.Context, job, pod deploymentplan.Object) {
@@ -122,12 +159,13 @@ func (t *custodyTask) recordPodTiming(ctx context.Context, job, pod deploymentpl
 	inspect := managedNamedField(status["containerStatuses"], "inspect")
 	terminated := deploymentplan.Map(deploymentplan.Map(inspect["state"])["terminated"])
 	timing := &custodyPodTiming{
-		criteria: custodyElapsed(terminated["finishedAt"], t.watch.criteria),
-		terminal: custodyElapsed(terminated["finishedAt"], t.watch.complete),
-		creation: custodyElapsed(deploymentplan.Map(job["metadata"])["creationTimestamp"], created),
-		schedule: custodyElapsed(created, scheduled),
-		startup:  custodyElapsed(created, terminated["startedAt"]),
-		run:      custodyElapsed(terminated["startedAt"], terminated["finishedAt"]),
+		syncDetail: t.watch.podSyncDetail(pod, terminated["finishedAt"]),
+		criteria:   custodyElapsed(terminated["finishedAt"], t.watch.criteria),
+		terminal:   custodyElapsed(terminated["finishedAt"], t.watch.complete),
+		creation:   custodyElapsed(deploymentplan.Map(job["metadata"])["creationTimestamp"], created),
+		schedule:   custodyElapsed(created, scheduled),
+		startup:    custodyElapsed(created, terminated["startedAt"]),
+		run:        custodyElapsed(terminated["startedAt"], terminated["finishedAt"]),
 	}
 	t.pool.health.mu.Lock()
 	s.podTiming = timing

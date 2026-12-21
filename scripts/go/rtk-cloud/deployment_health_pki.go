@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -14,18 +15,81 @@ import (
 // a timeout. Every in-flight reader must finish its UID-fenced Job cleanup.
 type devHealthChecks struct {
 	// Only the submitting goroutine owns these queues.
-	consumers []string
-	queued    map[string][]func()
-	mu        sync.Mutex
-	stages    map[string]*devHealthStage
-	acks      crlACKBatch
-	readers   map[mountedCRLKey]mountedCRLReader
-	jobs      *environmentCustodyJobPool
-	slots     chan struct{}
-	pending   []<-chan error
-	inventory []deploymentplan.Object
-	once      sync.Once
-	discovery *maintenanceRuntime
+	consumers            []string
+	queued               map[string][]func()
+	mu                   sync.Mutex
+	stages               map[string]*devHealthStage
+	starts, crlStarts    chan struct{}
+	starting, peakStarts int
+	acks                 crlACKBatch
+	readers              map[mountedCRLKey]mountedCRLReader
+	jobs                 *environmentCustodyJobPool
+	slots                chan struct{}
+	pending              []<-chan error
+	inventory            []deploymentplan.Object
+	once                 sync.Once
+	discovery            *maintenanceRuntime
+}
+
+// One budget per dev health invocation. Only newly created helpers enter it.
+// Queue CRL starts before the shared semaphore so a wave of readers cannot
+// take every slot. Existing helpers, RPCs and cleanup never need a slot.
+const devJobStartLimit = 6
+
+func newDevHealthChecks(ctx context.Context, limit int) *devHealthChecks {
+	h := &devHealthChecks{slots: make(chan struct{}, 6), starts: make(chan struct{}, limit), crlStarts: make(chan struct{}, 2)}
+	h.jobs = &environmentCustodyJobPool{parent: ctx, readOnly: true, health: h}
+	return h
+}
+
+func (h *devHealthChecks) acquireJobStart(ctx context.Context, task *custodyTask, crl bool) (func(), error) {
+	if h == nil || h.starts == nil {
+		return func() {}, nil
+	}
+	trace, done := task.stage(ctx, "start")
+	queued := time.Now()
+	if crl {
+		select {
+		case h.crlStarts <- struct{}{}:
+		case <-ctx.Done():
+			done()
+			return nil, ctx.Err()
+		}
+	}
+	select {
+	case h.starts <- struct{}{}:
+	case <-ctx.Done():
+		if crl {
+			<-h.crlStarts
+		}
+		done()
+		return nil, ctx.Err()
+	}
+	acquired := time.Now()
+	h.mu.Lock()
+	h.starting++
+	active := h.starting
+	h.peakStarts = max(h.peakStarts, active)
+	h.mu.Unlock()
+	release := sync.OnceFunc(func() {
+		held := time.Since(acquired)
+		h.mu.Lock()
+		h.starting--
+		if s, _ := trace.Value(devHealthStageKey{}).(*devHealthStage); s != nil {
+			s.startDetail = fmt.Sprintf(" start_limit=%d starting=%d start_queue_ms=%d start_held_ms=%d", cap(h.starts), active, acquired.Sub(queued).Milliseconds(), held.Milliseconds())
+		}
+		h.mu.Unlock()
+		<-h.starts
+		if crl {
+			<-h.crlStarts
+		}
+		done()
+	})
+	if err := ctx.Err(); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 func (h *devHealthChecks) submit(ctx context.Context, check func() error) {

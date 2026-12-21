@@ -27,6 +27,8 @@ a=sys.argv[4:]
 root=Path(__file__).parent
 ns='video-cloud-dev-video-cloud'
 mode=(root/'mode').read_text() if (root/'mode').exists() else ''
+mixed=mode.startswith('mixed-')
+if mixed:mode=''
 if mode=='legacy-14':
  if 'logs' in a or ('get' in a and '--raw' not in a):time.sleep(.08)
  mode=''
@@ -42,7 +44,8 @@ def load(name): return json.loads((root/name).read_text())
 def pod(name):
  j=load(name)
  status=dict(phase='Succeeded',conditions=[dict(type='PodScheduled',status='True',lastTransitionTime='2026-12-01T00:00:02Z')],containerStatuses=[dict(name='inspect',state=dict(terminated=dict(startedAt='2026-12-01T00:00:03Z',finishedAt='2026-12-01T00:00:05.125Z')))])
- return dict(kind='Pod',metadata=dict(name=name,namespace=ns,creationTimestamp='2026-12-01T00:00:01Z',uid='pod-'+name,ownerReferences=[dict(kind='Job',name=name,uid=name,controller=True)]),spec=j['spec']['template']['spec'],status=status)
+ if mixed and j['spec']['template']['spec']['serviceAccountName'].startswith('reader-'):status=dict(phase='Running')
+ return dict(kind='Pod',metadata=dict(name=name,namespace=j['metadata']['namespace'],creationTimestamp='2026-12-01T00:00:01Z',uid='pod-'+name,ownerReferences=[dict(kind='Job',name=name,uid=name,controller=True)]),spec=j['spec']['template']['spec'],status=status)
 if 'create' in a:
  j=json.load(sys.stdin)
  n=j['metadata']['name']
@@ -55,7 +58,11 @@ elif 'delete' in a:
  (root/n).unlink()
  for suffix in ('.logs','.terminal'):(root/(n+suffix)).unlink(missing_ok=True)
 elif 'wait' in a:
- time.sleep(.3 if '--for=delete' in a else 2.2)
+ if mixed:time.sleep(.1 if '--for=delete' in a else .35)
+ else:time.sleep(.3 if '--for=delete' in a else 2.2)
+elif mixed and 'exec' in a:
+ n=a[a.index('exec')+1].split('/')[-1]
+ print(pod(n)['spec']['serviceAccountName'])
 elif 'logs' in a:
  if mode:
   assert (root/'job-before').exists() and (root/'pod-before').exists()
@@ -73,12 +80,14 @@ elif 'get' in a:
    assert key=='metadata.name'
    j=load(n)
    print(json.dumps(dict(type='ADDED',object=j)),flush=True)
-   if not mode or mode=='late-14':time.sleep(2.2)
-   if mode.startswith('early-'):
+   if not mixed and (not mode or mode=='late-14'):time.sleep(2.2)
+   if mixed or mode.startswith('early-'):
+    if mixed:time.sleep(.4)
     if mode=='early-14':time.sleep(1.2)
     j['status']=dict(uncountedTerminatedPods={'succeeded':['pod-'+n]},conditions=[dict(type='SuccessCriteriaMet',status='True',lastTransitionTime='2026-12-01T00:00:06.125Z')])
     print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
-    if mode=='early-14':time.sleep(1)
+    if mixed:time.sleep(.15)
+    elif mode=='early-14':time.sleep(1)
     else:
      for _ in range(500):
       if (root/(n+'.logs')).exists():break
@@ -90,7 +99,7 @@ elif 'get' in a:
      j['status']=dict(conditions=[dict(type='Failed',status='True',reason='BackoffLimitExceeded')])
      print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
      sys.exit(0)
-   if mode.startswith(('early-','late-')):(root/(n+'.terminal')).touch()
+   if mixed or mode.startswith(('early-','late-')):(root/(n+'.terminal')).touch()
    j['status']=dict(conditions=[dict(type='Complete',status='True',lastTransitionTime='2026-12-01T00:00:07.125Z')])
    print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
    time.sleep(30)
@@ -423,5 +432,59 @@ func TestCustodyWatchTiming(t *testing.T) {
 		if w.detail() != " watch_events=2 watch_connect_ms=1000 watch_stream_ms=2500 job_complete_to_observed_ms="+tc.want {
 			t.Fatal(w.detail())
 		}
+	}
+}
+
+func TestCustodyTimingPodSyncUnavailable(t *testing.T) {
+	const finish = "2026-12-01T00:00:05Z"
+	w := custodyWatchTiming{criteria: "2026-12-01T00:00:07Z", complete: "2026-12-01T00:00:08Z"}
+	field := deploymentplan.Object{"manager": "kubelet", "subresource": "status", "time": "2026-12-01T00:00:06Z"}
+	meta := deploymentplan.Object{}
+	status := deploymentplan.Object{"phase": "Succeeded", "conditions": []any{deploymentplan.Object{"type": "PodReadyToStartContainers", "status": "False", "lastTransitionTime": "2026-12-01T00:00:02Z"}}}
+	pod := deploymentplan.Object{"metadata": meta, "status": status, "spec": deploymentplan.Object{"nodeName": "bad node\n"}}
+	for _, fields := range [][]any{nil, {field, field}, {deploymentplan.Object{"manager": "other", "subresource": "status", "time": field["time"]}}} {
+		meta["managedFields"] = fields
+		if got := w.podSyncDetail(pod, finish); strings.Count(got, "=unavailable") != 5 {
+			t.Fatal(got)
+		}
+	}
+	meta["managedFields"] = []any{field}
+	if got := w.podSyncDetail(pod, finish); !strings.Contains(got, "sandbox_not_ready_to_pod_succeeded_ms=unavailable") {
+		t.Fatal(got)
+	}
+	for _, stamp := range []string{"bad", "2026-12-01T00:00:04Z", "2026-12-01T00:00:07.5Z"} {
+		field["time"] = stamp
+		if got := w.podSyncDetail(pod, finish); strings.Count(got, "=unavailable") != 5 {
+			t.Fatal(got)
+		}
+	}
+}
+
+// The initial object has no resource version, so the watch must fail locally.
+// Ready can still return a slot, but must never authorize a proof read.
+func TestCustodyWatchReadyOnlyReleasesStart(t *testing.T) {
+	for _, mode := range []string{"ready", "active", "replaced"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			h := newDevHealthChecks(ctx, 3)
+			task := &custodyTask{pool: &custodyPipeline{health: h}}
+			status := deploymentplan.Object{"active": float64(1)}
+			if mode != "active" {
+				status["ready"] = float64(1)
+			}
+			job := deploymentplan.Object{"status": status}
+			verify := func(deploymentplan.Object) error {
+				if mode == "replaced" {
+					return errors.New("changed UID")
+				}
+				return nil
+			}
+			released := false
+			early, join := task.watchUntilProof(ctx, cancel, environmentKubernetesBackend{}, job, verify, func() { released = true })
+			if join() == nil || early || released != (mode == "ready") {
+				t.Fatal("incorrect admission on nonterminal watch")
+			}
+		})
 	}
 }

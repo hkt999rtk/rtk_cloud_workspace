@@ -481,7 +481,7 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 		store.checkRuntime.custodyRequired && store.checkRuntime.custodyReader != nil && store.checkRuntime.preflightPlan == nil {
 		if cfg.Environment == "dev" {
 			rt := store.checkRuntime
-			h := &devHealthChecks{slots: make(chan struct{}, 6), jobs: &environmentCustodyJobPool{parent: rt.ctx, readOnly: true}}
+			h := newDevHealthChecks(rt.ctx, devJobStartLimit)
 			rt.devHealth = h
 			rt.custodyReader.backend.custodyJobs = h.jobs
 			rt.ctx, endHealth = h.stage(rt.ctx, "shared-health")

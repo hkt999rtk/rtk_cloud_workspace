@@ -18,6 +18,7 @@ type environmentCustodyJobHandle struct {
 // One operation owns the helpers; only recipes and verified handles are reused.
 // Every RPC still executes natively and checks the original Job and Pod twice.
 type environmentCustodyJobPool struct {
+	health   *devHealthChecks
 	mu       sync.Mutex
 	parent   context.Context
 	jobs     map[string]*custodyJobSlot
@@ -93,7 +94,7 @@ func (p *environmentCustodyJobPool) run(ctx context.Context, b environmentKubern
 		}
 		deploymentplan.Map(job["spec"])["activeDeadlineSeconds"] = seconds
 	}
-	b.custodyJobs = nil
+	// Call the one-shot path directly, retaining the shared dev startup budget.
 	return runEnvironmentCustodyJobOnce(callCtx, b, job, namespace, args, input, func(helper *environmentCustodyJobHandle) {
 		slot.helper = helper
 	})

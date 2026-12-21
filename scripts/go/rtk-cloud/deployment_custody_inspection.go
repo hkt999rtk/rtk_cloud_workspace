@@ -194,12 +194,23 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	}
 	bounded, cancel := context.WithTimeout(ctx, b.RolloutTimeout)
 	defer cancel()
-	if s, ok := ctx.Value(devHealthStageKey{}).(*devHealthStage); ok {
-		s.jobs.Add(1)
-	}
 	task, _ := ctx.Value(custodyPipelineKey{}).(*custodyTask)
 	if interactive {
 		task = nil
+	}
+	var health *devHealthChecks
+	if task != nil {
+		health = task.pool.health
+	} else if pool := b.custodyJobs; pool != nil && pool.readOnly && retain != nil {
+		health = pool.health
+	}
+	releaseStart, err := health.acquireJobStart(bounded, task, interactive)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseStart()
+	if s, ok := ctx.Value(devHealthStageKey{}).(*devHealthStage); ok {
+		s.jobs.Add(1)
 	}
 	createCtx, created := task.stage(bounded, "create")
 	raw, createErr := b.command(createCtx, body, "create", "-f", "-", "-o", "json")
@@ -243,6 +254,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	}
 	retained := false
 	defer func() {
+		releaseStart()
 		if retained {
 			return
 		}
@@ -294,7 +306,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	var joinWatch func() error
 	early := false
 	if task != nil {
-		early, joinWatch = task.watchUntilProof(bounded, cancel, b, actual, checkJob)
+		early, joinWatch = task.watchUntilProof(bounded, cancel, b, actual, checkJob, releaseStart)
 		// A failed proof cancels the watch. A failed watch cancels provisional
 		// reads. Always join before UID-fenced cleanup, preserving the first fault.
 		defer func() {
@@ -317,6 +329,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 				return nil, err
 			}
 		}
+		releaseStart()
 	} else if err := verifyJob(bounded); err != nil {
 		return nil, err
 	}
@@ -399,6 +412,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		return nil, err
 	}
 	if interactive {
+		releaseStart()
 		invoke := func(callCtx context.Context, callArgs []string, callInput []byte) ([]byte, error) {
 			if err := verifyJob(callCtx); err != nil {
 				return nil, err
