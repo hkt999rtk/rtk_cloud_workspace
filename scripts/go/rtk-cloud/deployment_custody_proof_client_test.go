@@ -81,7 +81,7 @@ func TestCustodyProofTransport(t *testing.T) {
 // A loopback API reads the same synthetic per-Job records as the kubectl
 // fixture. Post-read checks must start after the watch's terminal event.
 func TestCustodyEarlyProof(t *testing.T) {
-	for _, mode := range []string{"early-14", "late-14", "early-failed", "early-disconnected", "early-replaced", "early-pod-drift", "early-job-drift", "early-incomplete", "early-exit", "early-running", "early-cancel", "mixed-11-14", "mixed-3-14", "mixed-4-14", "mixed-6-14"} {
+	for _, mode := range []string{"early-14", "late-14", "early-failed", "early-disconnected", "early-replaced", "early-pod-drift", "early-job-drift", "early-incomplete", "early-exit", "early-running", "early-cancel", "mixed-14"} {
 		t.Run(mode, func(t *testing.T) {
 			b, dir := custodyWorkerFixture(t)
 			writeTestFile(t, filepath.Join(dir, "mode"), mode)
@@ -94,6 +94,15 @@ func TestCustodyEarlyProof(t *testing.T) {
 			defer cancel()
 			var calls, logs, connections atomic.Int32
 			var peers sync.Map
+			mixed := strings.HasPrefix(mode, "mixed-")
+			if mixed {
+				b.RolloutTimeout = time.Minute
+				replay, err := json.Marshal(devPodReplay)
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeTestFile(t, filepath.Join(dir, "replay.json"), string(replay))
+			}
 			b.custodyProof = custodyTestClient(t, b, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
 				if _, used := peers.LoadOrStore(r.RemoteAddr, true); !used {
@@ -142,9 +151,21 @@ func TestCustodyEarlyProof(t *testing.T) {
 					phase = "Running"
 				}
 				meta := deploymentplan.Object{"name": name, "uid": "pod-" + name, "namespace": ns, "ownerReferences": []any{deploymentplan.Object{"kind": "Job", "controller": true, "name": name, "uid": name}}}
-				status := deploymentplan.Object{"phase": phase, "containerStatuses": []any{deploymentplan.Object{"name": "inspect", "state": deploymentplan.Object{"terminated": deploymentplan.Object{"exitCode": exit, "finishedAt": "2026-12-01T00:00:05.125Z"}}}}}
+				finished, synced := "2026-12-01T00:00:05.125Z", "2026-12-01T00:00:06Z"
+				if mixed {
+					var idx int
+					if _, err := fmt.Sscanf(deploymentplan.String(spec["serviceAccountName"]), "account-%d", &idx); err != nil || idx < 0 || idx >= len(devPodReplay) {
+						t.Error("unexpected replay owner")
+						w.WriteHeader(400)
+						return
+					}
+					end := time.Date(2026, 12, 1, 0, 0, 5, 0, time.UTC)
+					finished = end.Format(time.RFC3339)
+					synced = end.Add(time.Duration(devPodReplay[idx].Sync) * time.Millisecond).Format(time.RFC3339)
+				}
+				status := deploymentplan.Object{"phase": phase, "containerStatuses": []any{deploymentplan.Object{"name": "inspect", "state": deploymentplan.Object{"terminated": deploymentplan.Object{"exitCode": exit, "finishedAt": finished}}}}}
 				spec["nodeName"] = "worker-1.test"
-				meta["managedFields"] = []any{deploymentplan.Object{"manager": "kubelet", "subresource": "status", "time": "2026-12-01T00:00:06Z"}}
+				meta["managedFields"] = []any{deploymentplan.Object{"manager": "kubelet", "subresource": "status", "time": synced}}
 				status["conditions"] = []any{deploymentplan.Object{"type": "PodReadyToStartContainers", "status": "False", "lastTransitionTime": "2026-12-01T00:00:05.750Z"}}
 				pod := deploymentplan.Object{"kind": "Pod", "metadata": meta, "spec": spec, "status": status}
 				enc := json.NewEncoder(w)
@@ -184,25 +205,19 @@ func TestCustodyEarlyProof(t *testing.T) {
 			a := &acceptanceCounters{}
 			top := context.WithValue(ctx, acceptanceCounterKey{}, a)
 			limit := devJobStartLimit
-			mixed := strings.HasPrefix(mode, "mixed-")
-			if mixed {
-				if _, err := fmt.Sscanf(mode, "mixed-%d-14", &limit); err != nil {
-					t.Fatal(err)
-				}
-			}
 			h := newDevHealthChecks(top, limit)
-			if limit == 11 { // Control: six independent workers plus five unrestricted readers.
-				h.crlStarts = make(chan struct{}, 5)
-			}
 			b.custodyJobs = h.jobs
 			ctx, end := h.stage(top, "custody")
 			at := time.Now()
 			if mixed {
 				reader := b
 				reader.custodyProof = nil
+				setupReplayCRLs(t, h, dir)
 				for i := range devHealthCRLCounts {
 					owner := fmt.Sprintf("reader-%d", i)
 					h.submitCRL(top, owner, func() error {
+						// Readers arrive during the second Custody wave.
+						time.Sleep(time.Duration([]int{10, 11, 12, 11, 8}[i]) * time.Second)
 						child, done := h.stage(top, owner)
 						defer done()
 						ns, job, args := devHealthBatchFixture(i)
@@ -213,7 +228,7 @@ func TestCustodyEarlyProof(t *testing.T) {
 						if strings.TrimSpace(string(raw)) != owner {
 							return fmt.Errorf("unexpected CRL reader for %s", owner)
 						}
-						return nil
+						return replayProjections(child, reader, dir, i)
 					})
 				}
 			}
@@ -233,20 +248,27 @@ func TestCustodyEarlyProof(t *testing.T) {
 			wantKube := int64(56)
 			if mixed {
 				problems := h.finish()
-				cleanupErr := h.closeJobs(top)
-				t.Logf("limit=%d peak=%d elapsed_ms=%d kubectl=%d kube_http=%d", limit, h.peakStarts, time.Since(at).Milliseconds(), a.kube.Load(), a.api.Load())
-				if cleanupErr != nil || len(problems) != 0 {
-					t.Fatalf("readers=%v cleanup=%v", problems, cleanupErr)
+				rt := newFrozenDeploymentCheckRuntime(top, "dev", b)
+				problems = append(problems, h.finishHelpers(rt, "selected", len(problems) == 0)...)
+				if len(problems) != 0 {
+					t.Fatal(problems)
 				}
+				ack, cleanup := h.stages["registry-ack"], h.stages["cleanup"]
+				if ack == nil || cleanup == nil || !ack.start.Before(cleanup.end) || !cleanup.start.Before(ack.end) {
+					t.Fatal("registry ACK and cleanup did not overlap")
+				}
+				t.Logf("custody_ms=%d ack_ms=%d cleanup_ms=%d", h.stages["custody"].end.Sub(at).Milliseconds(), ack.end.Sub(ack.start).Milliseconds(), cleanup.end.Sub(cleanup.start).Milliseconds())
+				t.Logf("limit=%d peak=%d elapsed_ms=%d kubectl=%d kube_http=%d", limit, h.peakStarts, time.Since(at).Milliseconds(), a.kube.Load(), a.api.Load())
 				for i := range devHealthCRLCounts {
 					reader := h.stages[fmt.Sprintf("reader-%d", i)]
+					t.Logf("reader-%d%s", i, reader.startDetail)
 					if reader.jobs.Load() != 1 || reader.helperExec.Load() != 1 || reader.requestedCRLs.Load() != int64(devHealthCRLCounts[i]) || reader.startDetail == "" {
 						t.Fatal("missing CRL helper start or exec")
 					}
 				}
-				wantKube += 60
+				wantKube += 60 + 2 + 5 // helper lifecycle, registry ACK and mounted projections
 			}
-			if h.starting != 0 || len(h.starts) != 0 || len(h.crlStarts) != 0 || h.peakStarts > limit {
+			if h.starting != 0 || len(h.starts) != 0 || len(h.turn) != 0 || h.peakStarts > limit {
 				t.Fatal("leaked or exceeded startup slots")
 			}
 			s := h.stages["custody"]
@@ -265,11 +287,25 @@ func TestCustodyEarlyProof(t *testing.T) {
 				h.report(newDeploymentCheckReporter(&out))
 				for i := 1; i <= 14; i++ {
 					start := h.stages[fmt.Sprintf("custody-%02d-start", i)]
-					if start == nil || !strings.Contains(start.startDetail, "start_queue_ms=") || !strings.Contains(start.startDetail, "start_held_ms=") {
+					watch := h.stages[fmt.Sprintf("custody-%02d-watch", i)]
+					if start == nil || watch == nil || start.end.IsZero() || start.end.After(watch.start) {
+						t.Fatal("create permit held by watch", i)
+					}
+					if !strings.Contains(start.startDetail, "start_queue_ms=") || !strings.Contains(start.startDetail, "start_held_ms=") {
 						t.Fatal("missing start timing", i)
 					}
 				}
-				if mode == "early-14" || mixed {
+				if mixed {
+					if strings.Count(out.String(), "proof_early=true") != 14 {
+						t.Fatal("expected fourteen provisional proofs")
+					}
+					for i, sample := range devPodReplay {
+						p := h.stages[fmt.Sprintf("custody-%02d-proof", i+1)].podTiming
+						if p == nil || !strings.Contains(p.syncDetail, fmt.Sprintf("inspect_finished_to_pod_succeeded_ms=%d ", sample.Sync)) {
+							t.Fatalf("missing Pod sample %d", i)
+						}
+					}
+				} else if mode == "early-14" {
 					for _, field := range []string{"node=worker-1.test", "pod_sync_source=kubelet_managed_fields", "inspect_finished_to_pod_succeeded_ms=875", "pod_succeeded_to_success_criteria_ms=125", "sandbox_not_ready_to_pod_succeeded_ms=250", "proof_early=true", "criteria_to_complete_ms=1000", "inspect_finished_to_criteria_ms=1000", "/0/0/0/0/1/0/criteria", "watch_events=3"} {
 						if strings.Count(out.String(), field) != 14 {
 							t.Fatal("missing", field)
@@ -288,4 +324,64 @@ func TestCustodyEarlyProof(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Sanitized millisecond samples from dev #698, in binding order. Zero
+// Ready means no ready event preceded the success criterion. Clock and
+// credentials are synthetic. Never load an operator's store in tests.
+var devPodReplay = [...]struct{ Create, Startup, Sync, Controller, Complete, Ready int }{
+	{1292, 2000, 4000, 1000, 163, 5590}, {934, 2000, 2000, 1000, 168, 0},
+	{1202, 2000, 3000, 1000, 163, 0}, {929, 2000, 7000, 1000, 196, 0},
+	{943, 2000, 4000, 1000, 187, 0}, {1292, 2000, 4000, 0, 184, 5029},
+	{938, 2000, 5000, 1000, 160, 0}, {897, 2000, 5000, 2000, 297, 0},
+	{919, 3000, 4000, 1000, 285, 0}, {922, 3000, 3000, 1000, 189, 0},
+	{922, 1000, 6000, 1000, 188, 0}, {1102, 2000, 4000, 0, 184, 4977},
+	{790, 2000, 4000, 1000, 179, 0}, {1005, 1000, 3000, 1000, 183, 0},
+}
+
+func setupReplayCRLs(t *testing.T, h *devHealthChecks, dir string) {
+	t.Helper()
+	type row struct {
+		crlACKKey
+		crlACKVersion
+		Ack bool
+	}
+	var rows []row
+	for i, n := range devHealthCRLCounts {
+		for j := range n {
+			key := crlACKKey{fmt.Sprintf("11111111-1111-4111-8111-%012d", j), fmt.Sprintf("reader-%d", i)}
+			version := crlACKVersion{"digest", "4"}
+			if err := h.expectACK(key, version); err != nil {
+				t.Fatal(err)
+			}
+			rows = append(rows, row{key, version, true})
+		}
+	}
+	raw, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(dir, "acks.json"), string(raw))
+}
+
+func replayProjections(ctx context.Context, b environmentKubernetesBackend, dir string, i int) error {
+	ns, _, _ := devHealthHelperFixture(i, 0)
+	r := maintenanceRuntime{backend: b}
+	var consumers []crlMaintenanceConsumer
+	var results []environmentCustodyCRLState
+	for j := range devHealthCRLCounts[i] {
+		name := fmt.Sprintf("%d-%d", i, j)
+		file := filepath.Join(dir, name+".json")
+		state := environmentCustodyCRLState{IssuerSHA256: name}
+		raw, err := json.Marshal(state)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(file, raw, 0600); err != nil {
+			return err
+		}
+		consumers = append(consumers, crlMaintenanceConsumer{Namespace: ns, Pod: "projection", PodUID: "fixture", Container: "reader", ConsumerID: fmt.Sprint(i), StatePath: file, IssuerID: name})
+		results = append(results, state)
+	}
+	return r.verifyCRLProjections(ctx, consumers, deploymentplan.Object{}, results)
 }

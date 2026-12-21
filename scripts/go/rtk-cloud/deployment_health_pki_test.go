@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
@@ -187,40 +188,44 @@ func TestDevHealthDeadlineClassification(t *testing.T) {
 }
 
 func TestDevJobStartBudget(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	h := newDevHealthChecks(ctx, 3)
-	acquire := func(reader bool) func() {
-		t.Helper()
-		release, err := h.acquireJobStart(ctx, nil, reader)
-		if err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		h := newDevHealthChecks(ctx, 2)
+		acquire := func() func() {
+			t.Helper()
+			release, err := h.acquireJobStart(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return release
 		}
-		return release
-	}
-	blocked := func(reader bool) {
-		t.Helper()
-		waiting, stop := context.WithTimeout(ctx, 25*time.Millisecond)
-		defer stop()
-		if release, err := h.acquireJobStart(waiting, nil, reader); release != nil || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatal("unexpected startup admission", err)
+		blocked := func() {
+			t.Helper()
+			wait, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+			defer cancel()
+			if release, err := h.acquireJobStart(wait, nil); release != nil || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal("unexpected create admission", err)
+			}
 		}
-	}
-	first, second := acquire(true), acquire(true)
-	blocked(true) // A third reader must leave the last slot for inspection.
-	third := acquire(false)
-	blocked(false)
-	first()
-	first() // Ready, criteria and deferred cleanup may all release the same start.
-	fourth := acquire(false)
-	blocked(true) // Cancellation after taking the reader slot must return it.
-	if len(h.crlStarts) != 1 {
-		t.Fatal("reader slot leaked")
-	}
-	second()
-	third()
-	fourth()
-	if h.peakStarts != 3 || h.starting != 0 || len(h.starts) != 0 || len(h.crlStarts) != 0 {
-		t.Fatal("shared budget did not drain")
-	}
+		h.turn <- struct{}{}
+		blocked() // queued behind another caller
+		<-h.turn
+		start := time.Now()
+		one := acquire()
+		blocked() // pacing
+		two := acquire()
+		if time.Since(start) != h.createGap {
+			t.Fatal("cancelled wait consumed a reservation")
+		}
+		time.Sleep(h.createGap)
+		blocked() // in-flight cap
+		one()
+		one()
+		three := acquire()
+		two()
+		three()
+		if h.peakStarts != 2 || h.starting != 0 || len(h.starts) != 0 || len(h.turn) != 0 {
+			t.Fatal("shared budget did not drain")
+		}
+	})
 }

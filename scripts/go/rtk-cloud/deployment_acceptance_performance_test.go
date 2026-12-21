@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -58,7 +59,7 @@ func testMountedCRLBatch(t *testing.T, cfg deploymentConfig, store secretStore, 
 			rt := newFrozenDeploymentCheckRuntime(ctx, "dev", b)
 			reader := &maintenanceRuntime{backend: b, cfg: cfg, store: store, image: "ghcr.io/fixture/native@sha256:" + strings.Repeat("d", 64)}
 			rt.devHealth, rt.custodyReader, rt.custodyRequired = h, reader, true
-			var pods, owners, cats atomic.Int32
+			var pods, owners, projectionReads atomic.Int32
 			reader.readOverride = func(_ context.Context, id string) (deploymentplan.Object, error) {
 				switch id {
 				case deploymentplan.ID(pod):
@@ -76,14 +77,23 @@ func testMountedCRLBatch(t *testing.T, cfg deploymentConfig, store secretStore, 
 				}
 				return nil, errors.New("unexpected owner")
 			}
-			reader.commandOverride = func(_ context.Context, _ []byte, args ...string) ([]byte, error) {
-				if args[len(args)-2] != "cat" {
+			reader.commandOverride = func(_ context.Context, input []byte, args ...string) ([]byte, error) {
+				want := []string{"--namespace", ns, "exec", "pod/" + fmt.Sprint(deploymentplan.Map(pod["metadata"])["name"]), "--container", "app", "--",
+					"/bin/sh", "-ec", readCRLProjectionsScript, "read-projections", entries[0].StatePath, entries[1].StatePath}
+				if input != nil || !slices.Equal(args, want) {
 					return nil, errors.New("unexpected projection command")
 				}
-				if cats.Add(1) == 2 && mode == "projection" {
-					return []byte("{}"), nil
+				projectionReads.Add(1)
+				var raw bytes.Buffer
+				for i, e := range entries {
+					if i == 1 && mode == "projection" {
+						raw.WriteString("{}")
+					} else {
+						raw.Write(projections[e.StatePath])
+					}
+					raw.WriteByte(0)
 				}
-				return projections[args[len(args)-1]], nil
+				return raw.Bytes(), nil
 			}
 			var pending []mountedCRLCheck
 			for i, e := range entries {
@@ -119,14 +129,17 @@ func testMountedCRLBatch(t *testing.T, cfg deploymentConfig, store secretStore, 
 			if (len(problems) == 0) != (mode == "ok") {
 				t.Fatalf("unexpected verification result %v", problems)
 			}
+			if (mode == "ok" || mode == "projection") && projectionReads.Load() != 1 {
+				t.Fatalf("projection batches=%d, want one for both files", projectionReads.Load())
+			}
 			if mode == "ok" {
 				stage := h.stages["crl-other"]
 				if stage.helperExec.Load() != 1 || stage.requestedCRLs.Load() != 2 {
 					t.Fatal("wrong helper or record counts")
 				}
 			}
-			if mode == "ok" && (len(h.acks) != 2 || cats.Load() != 2 || pods.Load() != 3 || owners.Load() != 3) {
-				t.Fatalf("ACKs=%d projections=%d source=%d/%d", len(h.acks), cats.Load(), pods.Load(), owners.Load())
+			if mode == "ok" && (len(h.acks) != 2 || pods.Load() != 3 || owners.Load() != 3) {
+				t.Fatalf("ACKs=%d source=%d/%d", len(h.acks), pods.Load(), owners.Load())
 			}
 			calls, _ := os.ReadFile(filepath.Join(root, "calls"))
 			for _, op := range []string{"create", "exec", "delete"} {

@@ -219,10 +219,8 @@ func (r *maintenanceRuntime) readPublicCRLBatch(ctx context.Context, target, uid
 		return nil, errors.New("public CRL consumer changed during read")
 	}
 	if maintenanceConsumerRunning(after, first.Container) {
-		for i, c := range consumers {
-			if err := r.verifyCRLProjection(ctx, c, after, results[i]); err != nil {
-				return nil, err
-			}
+		if err := r.verifyCRLProjections(ctx, consumers, after, results); err != nil {
+			return nil, err
 		}
 		if _, err := r.publicCRLSource(ctx, first, parentID, uid); err != nil {
 			return nil, err
@@ -254,4 +252,44 @@ func decodePublicCRLBatch(raw []byte, entries []livePKICRLManifestEntry, ops []p
 		return nil, errors.New("unexpected native public CRL proof")
 	}
 	return results, nil
+}
+
+// Frame every file, including empty ones. Concatenating JSON alone could
+// allow two records from one file to mask a missing projection in another.
+// The program is constant and receives only validated absolute paths.
+const readCRLProjectionsScript = `for file do
+ cat "$file" || exit 1
+ printf '\000'
+done`
+
+func (r *maintenanceRuntime) verifyCRLProjections(ctx context.Context, consumers []crlMaintenanceConsumer, pod deploymentplan.Object, want []environmentCustodyCRLState) error {
+	if len(consumers) == 0 || len(consumers) > maxCRLBatch || len(consumers) != len(want) {
+		return crlProjectionFailure()
+	}
+	first := consumers[0]
+	if len(consumers) == 1 {
+		return r.verifyCRLProjection(ctx, first, pod, want[0])
+	}
+	args := []string{"/bin/sh", "-ec", readCRLProjectionsScript, "read-projections"}
+	for _, c := range consumers {
+		if c.PodUID == "" || c.PodUID != first.PodUID || c.Namespace != first.Namespace || c.Pod != first.Pod || c.Container != first.Container || c.ConsumerID == "" || c.ConsumerID != first.ConsumerID || !path.IsAbs(c.StatePath) || path.Clean(c.StatePath) != c.StatePath {
+			return crlProjectionFailure()
+		}
+		args = append(args, c.StatePath)
+	}
+	raw, err := r.localConsumerCommand(ctx, first, pod, nil, args...)
+	if err != nil {
+		return crlProjectionFailure()
+	}
+	for _, expected := range want {
+		record, rest, ok := bytes.Cut(raw, []byte{0})
+		if !ok || len(record) > 1<<20 || !matchesCRLProjection(record, expected) {
+			return crlProjectionFailure()
+		}
+		raw = rest
+	}
+	if len(raw) != 0 {
+		return crlProjectionFailure()
+	}
+	return ctx.Err()
 }

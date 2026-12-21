@@ -19,7 +19,9 @@ type devHealthChecks struct {
 	queued               map[string][]func()
 	mu                   sync.Mutex
 	stages               map[string]*devHealthStage
-	starts, crlStarts    chan struct{}
+	starts, turn         chan struct{}
+	nextCreate           time.Time
+	createGap            time.Duration
 	starting, peakStarts int
 	acks                 crlACKBatch
 	readers              map[mountedCRLKey]mountedCRLReader
@@ -31,39 +33,63 @@ type devHealthChecks struct {
 	discovery            *maintenanceRuntime
 }
 
-// One budget per dev health invocation. Only newly created helpers enter it.
-// Queue CRL starts before the shared semaphore so a wave of readers cannot
-// take every slot. Existing helpers, RPCs and cleanup never need a slot.
-const devJobStartLimit = 6
+// One create queue per dev health invocation. The six Custody workers
+// and bounded CRL reader pool still own their Jobs until verification.
+const devJobStartLimit = 3
+const devJobCreateGap = 250 * time.Millisecond
 
 func newDevHealthChecks(ctx context.Context, limit int) *devHealthChecks {
-	h := &devHealthChecks{slots: make(chan struct{}, 6), starts: make(chan struct{}, limit), crlStarts: make(chan struct{}, 2)}
+	h := &devHealthChecks{
+		slots:     make(chan struct{}, 6),
+		starts:    make(chan struct{}, limit),
+		turn:      make(chan struct{}, 1),
+		createGap: devJobCreateGap,
+	}
 	h.jobs = &environmentCustodyJobPool{parent: ctx, readOnly: true, health: h}
 	return h
 }
 
-func (h *devHealthChecks) acquireJobStart(ctx context.Context, task *custodyTask, crl bool) (func(), error) {
+// Only the head of the queue waits on a timer or the in-flight limit.
+// Charge spacing from actual admission so slow creates cannot cause a burst.
+// Cancellation leaves neither a future reservation nor a blocked dispatcher.
+func (h *devHealthChecks) waitCreate(ctx context.Context) error {
+	select {
+	case h.turn <- struct{}{}:
+		defer func() { <-h.turn }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if delay := time.Until(h.nextCreate); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	select {
+	case h.starts <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-h.starts
+			return err
+		}
+		h.nextCreate = time.Now().Add(h.createGap)
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *devHealthChecks) acquireJobStart(ctx context.Context, task *custodyTask) (func(), error) {
 	if h == nil || h.starts == nil {
 		return func() {}, nil
 	}
 	trace, done := task.stage(ctx, "start")
 	queued := time.Now()
-	if crl {
-		select {
-		case h.crlStarts <- struct{}{}:
-		case <-ctx.Done():
-			done()
-			return nil, ctx.Err()
-		}
-	}
-	select {
-	case h.starts <- struct{}{}:
-	case <-ctx.Done():
-		if crl {
-			<-h.crlStarts
-		}
+	if err := h.waitCreate(ctx); err != nil {
 		done()
-		return nil, ctx.Err()
+		return nil, err
 	}
 	acquired := time.Now()
 	h.mu.Lock()
@@ -71,7 +97,7 @@ func (h *devHealthChecks) acquireJobStart(ctx context.Context, task *custodyTask
 	active := h.starting
 	h.peakStarts = max(h.peakStarts, active)
 	h.mu.Unlock()
-	release := sync.OnceFunc(func() {
+	return sync.OnceFunc(func() {
 		held := time.Since(acquired)
 		h.mu.Lock()
 		h.starting--
@@ -80,16 +106,8 @@ func (h *devHealthChecks) acquireJobStart(ctx context.Context, task *custodyTask
 		}
 		h.mu.Unlock()
 		<-h.starts
-		if crl {
-			<-h.crlStarts
-		}
 		done()
-	})
-	if err := ctx.Err(); err != nil {
-		release()
-		return nil, err
-	}
-	return release, nil
+	}), nil
 }
 
 func (h *devHealthChecks) submit(ctx context.Context, check func() error) {
@@ -209,4 +227,21 @@ func (h *devHealthChecks) closeJobs(ctx context.Context) error {
 	cleanup, end := h.stage(cleanup, "cleanup")
 	defer end()
 	return h.jobs.Close(cleanup)
+}
+
+// All readers have joined. ACK checks only use the frozen registry reader,
+// so the helpers can be deleted concurrently. Always join both outcomes.
+func (h *devHealthChecks) finishHelpers(rt *deploymentCheckRuntime, kubeconfig string, readersOK bool) []string {
+	cleanup := make(chan error, 1)
+	go func() { cleanup <- h.closeJobs(rt.ctx) }()
+	var failures []string
+	if readersOK && rt.ctx.Err() == nil {
+		if err := h.verifyACKs(rt, kubeconfig); err != nil {
+			failures = append(failures, err.Error())
+		}
+	}
+	if err := <-cleanup; err != nil {
+		failures = append(failures, "PKI inspection helper cleanup failed")
+	}
+	return failures
 }

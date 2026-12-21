@@ -479,14 +479,7 @@ func verifySecretStoreK8SRuntime(store secretStore, now time.Time) error {
 		failures = append(failures, h.finish()...)
 		end()
 		if h.jobs != nil {
-			if len(failures) == 0 && rt.ctx.Err() == nil {
-				if err := h.verifyACKs(rt, kubeconfig); err != nil {
-					failures = append(failures, err.Error())
-				}
-			}
-			if err := h.closeJobs(rt.ctx); err != nil {
-				failures = append(failures, "PKI inspection helper cleanup failed")
-			}
+			failures = append(failures, h.finishHelpers(rt, kubeconfig, len(failures) == 0)...)
 		}
 		if rt.ctx.Err() != nil {
 			code := "CHECK_TIMEOUT"
