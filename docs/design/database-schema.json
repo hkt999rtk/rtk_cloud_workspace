@@ -1,5 +1,5 @@
 {
-  "captured_at": "2026-12-15T13:40:14.644911+00:00",
+  "captured_at": "2026-12-21T17:34:25.107294+00:00",
   "environment": null,
   "format_version": 1,
   "revisions": {
@@ -7,7 +7,7 @@
     "Billing": "ff166d4effd3",
     "Cloud Admin": "18ee6ba39409",
     "Cloud Frontend": "153b95a9583b",
-    "Video Cloud": "515faece4227"
+    "Video Cloud": "f8797b128326"
   },
   "schema_hash": "eaa5e254ed4a11e16cd1b624243fad932909034ab40997e4afdedcc2d1f05a07",
   "source_dirty": {
