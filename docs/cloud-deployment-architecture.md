@@ -3870,18 +3870,18 @@ capabilities and the identity Lease permissions. Explicit CRL installation
 uses the writer account under deployment execution ownership.
 
 Dev health batches credential checks within each owner. Up to six independent
-admission Jobs run concurrently. Each health invocation allows six Job starts
-at once across admission and read-only CRL helpers, including at most two CRL
-helper starts. Queueing counts against the existing timeout. A helper releases
-its slot after Ready and verification of the original Pod. Helper reuse,
-proof reads and cleanup need no startup slot.
+admission workers and the bounded read-only CRL readers share a single Job
+creation queue. At most three creates can be in flight. Admission times are
+at least 250 ms apart, measured from the last admission. Queueing and any
+reconciliation count against the existing deadline. A verified create
+response or reconciled Job with the original UID and manifest releases the
+slot. A failed create also returns its slot. Reused helpers skip the queue.
+The reader still waits for Ready and verifies the original Pod before exec.
 
 Each admission Job follows a name-scoped watch starting at its original Job
-resource version. The first verified ready count of one releases the startup
-slot. Short-lived Jobs can skip Ready and release it on verified success
-criteria or completion. Ready alone never authorizes a read.
-A verified `SuccessCriteriaMet=True`
-event permits provisional proof collection. The original Job and its only
+resource version. Ready alone never authorizes a read. A verified
+`SuccessCriteriaMet=True` event permits provisional proof collection.
+The original Job and its only
 Pod must match the requested scope, the Pod must be Succeeded and the
 inspect container must have exited successfully before this early read.
 Without that signal the reader waits for `Complete=True`. The watch stays
@@ -3898,6 +3898,15 @@ and closes idle connections at batch exit. Up to four cleanups can overlap
 later inspections. All started cleanups must verify UID-fenced deletion
 before admission succeeds.
 
+For each batch of mounted CRLs on one Pod UID, container and consumer, a
+single exec reads the files with a separate boundary for each path. Each
+file must match its own validated OpenBao record. The original consumer
+and controller are checked around the read. Once all readers have joined,
+registry ACK verification can overlap helper deletion. Both must succeed.
+A reader error skips ACK verification and still requires cleanup. When both
+steps run, the cleanup report includes `ack_cleanup_overlap_ms` measured
+from their local start and finish times.
+
 Metrics follow the original binding order. The custody total includes cleanup.
 `kubectl` counts command invocations and `kube_http` counts direct read
 attempts including retries. Watch metrics record the first verified event
@@ -3907,10 +3916,11 @@ failed, terminating, uncounted successes, uncounted failures and condition,
 separated by slashes. Only the first 32 entries are retained. They describe
 observed Job status changes, with no direct measurement of finalizer latency.
 
-Startup metrics include queue wait, slot duration, concurrent starts on
-admission and the invocation peak. The node and the three Pod synchronization
-intervals come from the existing proof read. On a Succeeded Pod, the single
-kubelet status entry in `managedFields` provides an estimate of when the
+Creation metrics include queue wait, minimum admission interval, time holding
+the create slot, current concurrency and the invocation peak. Slot duration
+ends before the Job watch or Pod readiness wait. The existing proof read
+supplies the node and the three Pod synchronization intervals. On a
+Succeeded Pod, the single kubelet status entry in `managedFields` provides an estimate of when the
 status reached the API server. The report measures from inspect exit and
 from the final `PodReadyToStartContainers=False` transition to that estimate,
 then from the estimate to success criteria. A missing, ambiguous or out-of-order

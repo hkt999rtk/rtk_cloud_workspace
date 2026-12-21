@@ -85,7 +85,7 @@ func custodySuccessCriteria(job deploymentplan.Object) bool {
 
 // Only a verified, nonterminal success criterion can start provisional reads.
 // The caller must join the original watcher before the final ownership checks.
-func (t *custodyTask) watchUntilProof(ctx context.Context, cancel context.CancelFunc, b environmentKubernetesBackend, actual deploymentplan.Object, verify func(deploymentplan.Object) error, releaseStart func()) (bool, func() error) {
+func (t *custodyTask) watchUntilProof(ctx context.Context, cancel context.CancelFunc, b environmentKubernetesBackend, actual deploymentplan.Object, verify func(deploymentplan.Object) error) (bool, func() error) {
 	watchCtx, watched := t.stage(ctx, "watch")
 	ready, done := make(chan struct{}), make(chan struct{})
 	var watchErr error
@@ -97,11 +97,6 @@ func (t *custodyTask) watchUntilProof(ctx context.Context, cancel context.Cancel
 		watchErr = b.watchCustodyJob(watchCtx, actual, func(o deploymentplan.Object) error {
 			if err := verify(o); err != nil {
 				return err
-			}
-			// Active alone includes unscheduled Pods. Ready only frees a startup
-			// slot and never satisfies the proof or terminal watch.
-			if deploymentplan.Map(o["status"])["ready"] == float64(1) {
-				releaseStart()
 			}
 			if !signalled && custodySuccessCriteria(o) {
 				if complete, err := custodyJobTerminal(o); !complete && err == nil {

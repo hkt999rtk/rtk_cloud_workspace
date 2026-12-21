@@ -3,12 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
 func TestDevHealthBatchACK(t *testing.T) {
@@ -151,5 +155,108 @@ func TestDevHealthReaderLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "calls=4 kubectl=35 jobs=3") || !strings.Contains(out.String(), "stage=cleanup") || strings.Contains(out.String(), "fixture-secret") || strings.Contains(out.String(), args[1]) {
 		t.Fatal(out.String())
+	}
+}
+
+func TestDevHealthProjectionFrames(t *testing.T) {
+	a := crlMaintenanceConsumer{Namespace: "ns", Pod: "pod", PodUID: "uid", ConsumerID: "owner", Container: "service", StatePath: "/mounted/a.json"}
+	b := a
+	b.StatePath = "/mounted/b.json"
+	want := []environmentCustodyCRLState{{IssuerSHA256: "a"}, {IssuerSHA256: "b"}}
+	frame := func(i int) []byte {
+		raw, err := json.Marshal(want[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return append(raw, 0)
+	}
+	valid := append(frame(0), frame(1)...)
+	var calls int
+	var response []byte
+	var commandErr error
+	r := maintenanceRuntime{commandOverride: func(ctx context.Context, in []byte, args ...string) ([]byte, error) {
+		calls++
+		if in != nil || args[len(args)-2] != a.StatePath || args[len(args)-1] != b.StatePath {
+			t.Error("paths must be separate arguments")
+		}
+		return response, commandErr
+	}}
+	check := func() error {
+		return r.verifyCRLProjections(t.Context(), []crlMaintenanceConsumer{a, b}, deploymentplan.Object{}, want)
+	}
+	response = valid
+	if err := check(); err != nil || calls != 1 {
+		t.Fatal("expected one successful exec", err)
+	}
+	for _, raw := range [][]byte{nil, valid[:len(valid)-1], append(frame(1), frame(0)...), append(frame(0), 0), append(frame(0), frame(0)...), append(valid, 0), append(valid, 'x'), append(bytes.Repeat([]byte(" "), 1<<20), valid...)} {
+		response = raw
+		if check() == nil {
+			t.Fatal("accepted malformed or mismatched projection")
+		}
+	}
+	response, commandErr = valid, errors.New("private-marker")
+	if err := check(); err == nil || strings.Contains(err.Error(), "private-marker") {
+		t.Fatal("unverified or unsafe exec error")
+	}
+	commandErr = nil
+	before := calls
+	b.PodUID = "replacement"
+	if check() == nil || calls != before {
+		t.Fatal("mixed Pod scope")
+	}
+	b.PodUID = a.PodUID
+	b.ConsumerID = "other"
+	if check() == nil || calls != before {
+		t.Fatal("mixed consumer scope")
+	}
+}
+
+func TestDevHealthACKAndCleanupFailures(t *testing.T) {
+	for _, mode := range []string{"both", "cleanup", "ack", "cancel", "read-error"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			h := newDevHealthChecks(ctx, 3)
+			if mode != "cleanup" {
+				h.acks = crlACKBatch{crlACKKey{"bad", "owner"}: crlACKVersion{}}
+			}
+			cleaned := false
+			helper := &environmentCustodyJobHandle{cleanup: func(cleanup context.Context) error {
+				cleaned = true
+				if cleanup.Err() != nil {
+					t.Error("cancelled cleanup")
+				}
+				if mode == "both" || mode == "cleanup" {
+					return errors.New("private-marker")
+				}
+				return nil
+			}}
+			h.jobs.jobs = map[string]*custodyJobSlot{"helper": {helper: helper}}
+			if mode == "cancel" {
+				cancel()
+			}
+			errs := h.finishHelpers(&deploymentCheckRuntime{ctx: ctx}, "", mode != "read-error")
+			expected := map[string]int{"both": 2, "ack": 1, "cleanup": 1}[mode]
+			if !cleaned || len(errs) != expected || strings.Contains(strings.Join(errs, " "), "private-marker") {
+				t.Fatal("lost result or cleanup", errs)
+			}
+		})
+	}
+}
+
+func TestDevHealthACKOverlapReport(t *testing.T) {
+	base := time.Now()
+	for _, tc := range []struct{ start, end, want int }{
+		{-5, 0, 0}, {-4, 6, 6}, {2, 8, 6}, {4, 12, 6}, {-1, 12, 10}, {11, 16, 0},
+	} {
+		h := &devHealthChecks{stages: map[string]*devHealthStage{
+			"cleanup":      {start: base, end: base.Add(10 * time.Millisecond)},
+			"registry-ack": {start: base.Add(time.Duration(tc.start) * time.Millisecond), end: base.Add(time.Duration(tc.end) * time.Millisecond)},
+		}}
+		var out bytes.Buffer
+		h.report(newDeploymentCheckReporter(&out))
+		if !strings.Contains(out.String(), fmt.Sprintf(" ack_cleanup_overlap_ms=%d\n", tc.want)) {
+			t.Fatalf("%+v: %s", tc, out.String())
+		}
 	}
 }

@@ -238,9 +238,17 @@ func (r *maintenanceRuntime) prepareCustodyCRL(ctx context.Context, pod deployme
 
 func (r *maintenanceRuntime) verifyCRLProjection(ctx context.Context, c crlMaintenanceConsumer, after deploymentplan.Object, result environmentCustodyCRLState) error {
 	raw, err := r.localConsumerCommand(ctx, c, after, nil, "cat", c.StatePath)
-	var projected environmentCustodyCRLState
-	if err != nil || json.Unmarshal(raw, &projected) != nil || deploymentplan.Digest(projected) != deploymentplan.Digest(result) {
-		return &custodyCRLStageError{stage: "running-projection", cause: environmentCreateBootstrapBlocker("running public CRL projection differs from its committed OpenBao state")}
+	if err != nil || !matchesCRLProjection(raw, result) {
+		return crlProjectionFailure()
 	}
 	return nil
+}
+
+func matchesCRLProjection(raw []byte, expected environmentCustodyCRLState) bool {
+	var projected environmentCustodyCRLState
+	return json.Unmarshal(raw, &projected) == nil && deploymentplan.Digest(projected) == deploymentplan.Digest(expected)
+}
+
+func crlProjectionFailure() error {
+	return &custodyCRLStageError{stage: "running-projection", cause: environmentCreateBootstrapBlocker("running public CRL projection differs from its committed OpenBao state")}
 }

@@ -68,8 +68,19 @@ func (h *devHealthChecks) report(r *deploymentCheckReporter) {
 		// Time spans first start to last completion, including queueing within the scope.
 		line := fmt.Sprintf("[PKI] stage=%s duration_ms=%d calls=%d kubectl=%d jobs=%d psql=%d helper_exec=%d requested_crls=%d", name, s.end.Sub(s.start).Milliseconds(), s.calls, s.queries.Load(), s.jobs.Load(), s.sql.Load(), s.helperExec.Load(), s.requestedCRLs.Load())
 		line += fmt.Sprintf(" kube_http=%d", s.api.Load()) + s.watchDetail + s.proofDetail + s.startDetail
+		if ack := h.stages["registry-ack"]; name == "cleanup" && ack != nil && !ack.end.IsZero() && !s.end.IsZero() {
+			// Both spans are recorded once, on the same monotonic clock.
+			start, end := s.start, s.end
+			if ack.start.After(start) {
+				start = ack.start
+			}
+			if ack.end.Before(end) {
+				end = ack.end
+			}
+			line += fmt.Sprintf(" ack_cleanup_overlap_ms=%d", max(0, end.Sub(start).Milliseconds()))
+		}
 		if name == "shared-health" && h.starts != nil {
-			line += fmt.Sprintf(" start_limit=%d crl_start_limit=%d peak_starting=%d", cap(h.starts), cap(h.crlStarts), h.peakStarts)
+			line += fmt.Sprintf(" start_limit=%d create_gap_ms=%d peak_starting=%d", cap(h.starts), h.createGap.Milliseconds(), h.peakStarts)
 		}
 		if p := s.podTiming; p != nil {
 			line += fmt.Sprintf(" job_to_pod_ms=%s pod_schedule_ms=%s pod_startup_ms=%s inspect_run_ms=%s inspect_finished_to_job_complete_ms=%s", p.creation, p.schedule, p.startup, p.run, p.terminal)

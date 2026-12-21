@@ -204,7 +204,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	} else if pool := b.custodyJobs; pool != nil && pool.readOnly && retain != nil {
 		health = pool.health
 	}
-	releaseStart, err := health.acquireJobStart(bounded, task, interactive)
+	releaseStart, err := health.acquireJobStart(bounded, task)
 	if err != nil {
 		return nil, err
 	}
@@ -235,6 +235,9 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	if uid == "" || !deploymentplan.Matches(job, actual) {
 		return nil, blocked("created custody helper differs from its exact requested scope")
 	}
+	// Creation and reconciliation are fenced above. Releasing the create
+	// slot does not authorize proof reads or bypass the terminal watch.
+	releaseStart()
 	cleanupJob := func(cleanup context.Context) error {
 		request, _ := json.Marshal(deploymentplan.Object{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": deploymentplan.Object{"uid": uid}, "gracePeriodSeconds": float64(0), "propagationPolicy": "Foreground"})
 		endpoint := "/apis/batch/v1/namespaces/" + url.PathEscape(namespace) + "/jobs/" + url.PathEscape(name)
@@ -254,7 +257,6 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	}
 	retained := false
 	defer func() {
-		releaseStart()
 		if retained {
 			return
 		}
@@ -306,7 +308,7 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	var joinWatch func() error
 	early := false
 	if task != nil {
-		early, joinWatch = task.watchUntilProof(bounded, cancel, b, actual, checkJob, releaseStart)
+		early, joinWatch = task.watchUntilProof(bounded, cancel, b, actual, checkJob)
 		// A failed proof cancels the watch. A failed watch cancels provisional
 		// reads. Always join before UID-fenced cleanup, preserving the first fault.
 		defer func() {
@@ -329,7 +331,6 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 				return nil, err
 			}
 		}
-		releaseStart()
 	} else if err := verifyJob(bounded); err != nil {
 		return nil, err
 	}
@@ -412,7 +413,6 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		return nil, err
 	}
 	if interactive {
-		releaseStart()
 		invoke := func(callCtx context.Context, callArgs []string, callInput []byte) ([]byte, error) {
 			if err := verifyJob(callCtx); err != nil {
 				return nil, err

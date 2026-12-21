@@ -21,7 +21,7 @@ func custodyWorkerFixture(t *testing.T) (environmentKubernetesBackend, string) {
 	store := makeIsolatedTestSecretStore(t, "dev")
 	dir := t.TempDir()
 	script := `#!/usr/bin/env python3
-import sys,json,time,urllib.parse
+import sys,json,time,urllib.parse,subprocess
 from pathlib import Path
 a=sys.argv[4:]
 root=Path(__file__).parent
@@ -46,9 +46,25 @@ def pod(name):
  status=dict(phase='Succeeded',conditions=[dict(type='PodScheduled',status='True',lastTransitionTime='2026-12-01T00:00:02Z')],containerStatuses=[dict(name='inspect',state=dict(terminated=dict(startedAt='2026-12-01T00:00:03Z',finishedAt='2026-12-01T00:00:05.125Z')))])
  if mixed and j['spec']['template']['spec']['serviceAccountName'].startswith('reader-'):status=dict(phase='Running')
  return dict(kind='Pod',metadata=dict(name=name,namespace=j['metadata']['namespace'],creationTimestamp='2026-12-01T00:00:01Z',uid='pod-'+name,ownerReferences=[dict(kind='Job',name=name,uid=name,controller=True)]),spec=j['spec']['template']['spec'],status=status)
-if 'create' in a:
+def sample(j):
+ return load("replay.json")[int(j["spec"]["template"]["spec"]["serviceAccountName"].split("-")[1])]
+if mixed and 'app.kubernetes.io/name=postgresql' in sys.argv:
+ print(json.dumps(dict(items=[dict(metadata=dict(name='postgresql-0'))])))
+elif mixed and 'psql' in sys.argv:
+ time.sleep(1.8)
+ print((root/'acks.json').read_text())
+elif mixed and 'exec' in a and 'pod/projection' in a:
+ time.sleep(.6)
+ # Only synthetic files under this fixture may be read.
+ args=a[a.index('--')+1:]
+ assert all(Path(v).parent==root for v in args if v.endswith('.json'))
+ sys.exit(subprocess.call(args))
+elif 'create' in a:
  j=json.load(sys.stdin)
  n=j['metadata']['name']
+ if mixed:
+  account=j['spec']['template']['spec']['serviceAccountName']
+  time.sleep(1 if account.startswith("reader-") else sample(j)["Create"]/1000)
  j['metadata'].update(uid=n,resourceVersion='1',creationTimestamp='2026-12-01T00:00:00Z')
  (root/n).write_text(json.dumps(j))
  print(json.dumps(j))
@@ -58,7 +74,11 @@ elif 'delete' in a:
  (root/n).unlink()
  for suffix in ('.logs','.terminal'):(root/(n+suffix)).unlink(missing_ok=True)
 elif 'wait' in a:
- if mixed:time.sleep(.1 if '--for=delete' in a else .35)
+ if mixed:
+  if '--for=delete' in a:time.sleep(1)
+  else:
+   account=pod(a[a.index('--for=condition=Ready')+1].split('/')[-1])['spec']['serviceAccountName']
+   time.sleep([6.093,3.546,3.131,3.872,5.161][int(account[-1])])
  else:time.sleep(.3 if '--for=delete' in a else 2.2)
 elif mixed and 'exec' in a:
  n=a[a.index('exec')+1].split('/')[-1]
@@ -82,11 +102,19 @@ elif 'get' in a:
    print(json.dumps(dict(type='ADDED',object=j)),flush=True)
    if not mixed and (not mode or mode=='late-14'):time.sleep(2.2)
    if mixed or mode.startswith('early-'):
-    if mixed:time.sleep(.4)
+    criteria='2026-12-01T00:00:06.125Z'
+    if mixed:
+     r=sample(j)
+     if r['Ready']:
+      time.sleep(r['Ready']/1000)
+      j['status']=dict(active=1,ready=1)
+      print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
+     time.sleep((r['Startup']+r['Sync']+r['Controller']-r['Ready'])/1000)
+     criteria='2026-12-01T00:00:%02dZ'%(5+(r['Sync']+r['Controller'])//1000)
     if mode=='early-14':time.sleep(1.2)
-    j['status']=dict(uncountedTerminatedPods={'succeeded':['pod-'+n]},conditions=[dict(type='SuccessCriteriaMet',status='True',lastTransitionTime='2026-12-01T00:00:06.125Z')])
+    j['status']=dict(uncountedTerminatedPods={'succeeded':['pod-'+n]},conditions=[dict(type='SuccessCriteriaMet',status='True',lastTransitionTime=criteria)])
     print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
-    if mixed:time.sleep(.15)
+    if mixed:time.sleep(r['Complete']/1000)
     elif mode=='early-14':time.sleep(1)
     else:
      for _ in range(500):
@@ -100,7 +128,7 @@ elif 'get' in a:
      print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
      sys.exit(0)
    if mixed or mode.startswith(('early-','late-')):(root/(n+'.terminal')).touch()
-   j['status']=dict(conditions=[dict(type='Complete',status='True',lastTransitionTime='2026-12-01T00:00:07.125Z')])
+   j['status']=dict(conditions=[dict(type='Complete',status='True',lastTransitionTime=criteria if mixed else '2026-12-01T00:00:07.125Z')])
    print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
    time.sleep(30)
  elif kind.lower()=='job':
@@ -461,8 +489,8 @@ func TestCustodyTimingPodSyncUnavailable(t *testing.T) {
 }
 
 // The initial object has no resource version, so the watch must fail locally.
-// Ready can still return a slot, but must never authorize a proof read.
-func TestCustodyWatchReadyOnlyReleasesStart(t *testing.T) {
+// Ready must never authorize a proof read.
+func TestCustodyWatchReadyCannotAuthorizeProof(t *testing.T) {
 	for _, mode := range []string{"ready", "active", "replaced"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -480,9 +508,8 @@ func TestCustodyWatchReadyOnlyReleasesStart(t *testing.T) {
 				}
 				return nil
 			}
-			released := false
-			early, join := task.watchUntilProof(ctx, cancel, environmentKubernetesBackend{}, job, verify, func() { released = true })
-			if join() == nil || early || released != (mode == "ready") {
+			early, join := task.watchUntilProof(ctx, cancel, environmentKubernetesBackend{}, job, verify)
+			if join() == nil || early {
 				t.Fatal("incorrect admission on nonterminal watch")
 			}
 		})
