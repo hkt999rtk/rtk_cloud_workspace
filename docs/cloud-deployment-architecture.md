@@ -3871,21 +3871,40 @@ uses the writer account under deployment execution ownership.
 
 Dev health batches credential checks within each owner. Up to six independent
 admission Jobs run concurrently. Each follows a name-scoped watch starting at
-its original Job resource version. Before reading the proof, both the Job and
-Pod checks must finish successfully. The same requirement applies after the read.
-Within each pair the checks run concurrently. An interrupted watch without
-completion fails admission. Up to
-four cleanups may overlap the next inspections. Every started cleanup must
-finish and verify UID-fenced deletion before admission succeeds. Timing and
-command counts use the original binding order for each inspection and include
-its cleanup in the custody total. Each proof records Job creation to Pod creation,
-Pod scheduling, Pod creation to inspect container start (including scheduling),
-inspect execution and inspect finish to the Job Complete transition. These
-timings use existing Kubernetes timestamps. Watch metrics include the number
-of verified events, time to the first event (including server silence) and
-time from first to last event. The Complete-to-observation interval compares
-server and operator clocks and can include clock skew. Missing or reversed
-samples are reported as unavailable. Timing data never grants readiness.
+its original Job resource version. A verified `SuccessCriteriaMet=True`
+event permits provisional proof collection. The original Job and its only
+Pod must match the requested scope, the Pod must be Succeeded and the
+inspect container must have exited successfully before this early read.
+Without that signal the reader waits for `Complete=True`. The watch stays
+active through completion. A failed or interrupted watch discards the proof.
+After both the bounded log read and completion, the reader rechecks the
+original Job and Pod and requires the Job to remain complete. Both checks
+run concurrently on each side of the read. The existing per-owner PKI
+validation, including the validity window, is required in either order.
+
+Only the five proof reads per owner share a batch-local HTTPS transport
+using the frozen operator credentials and selected cluster CA. This shares
+no workload credentials or response cache. The transport refuses redirects
+and closes idle connections at batch exit. Up to four cleanups can overlap
+later inspections. All started cleanups must verify UID-fenced deletion
+before admission succeeds.
+
+Metrics follow the original binding order. The custody total includes cleanup.
+`kubectl` counts command invocations and `kube_http` counts direct read
+attempts including retries. Watch metrics record the first verified event
+(including server silence), stream duration and event count. Each entry in
+`job_events_ms` gives the local offset from watch start, active, succeeded,
+failed, terminating, uncounted successes, uncounted failures and condition,
+separated by slashes. Only the first 32 entries are retained. They describe
+observed Job status changes, with no direct measurement of finalizer latency.
+
+Per-owner timings cover Pod creation, scheduling, startup, inspect execution,
+finish to success criteria, criteria to completion, finish to completion and
+completion to local observation. Server timestamps can include clock skew.
+Local criteria-to-completion observations, proof overlap and time waiting
+after the log read use the operator clock. Overlapping durations cannot be
+summed. Missing or reversed server samples are unavailable. Timing data never
+grants readiness.
 
 Admitted creation establishes a CAS-required KV v2 mount and generation/workload
 policies before SQL migration and native enrollment. Provider configuration is

@@ -271,32 +271,51 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		}
 		return nil
 	}
-	verifyJob := func(checkCtx context.Context) error {
-		observed, err := b.Read(checkCtx, id)
+	readJob := func(checkCtx context.Context, final bool) error {
+		observed, err := b.readCustodyObject(checkCtx, "Job", namespace, name)
 		if err != nil {
 			return err
 		}
-		return checkJob(observed)
+		if err := checkJob(observed); err != nil {
+			return err
+		}
+		if task != nil {
+			complete, failure := custodyJobTerminal(observed)
+			if failure != nil {
+				return failure
+			}
+			if final && b.custodyProof != nil && !complete {
+				return blocked("original Job no longer reports Complete [PKI_CUSTODY_JOB_INCOMPLETE]")
+			}
+		}
+		return nil
 	}
+	verifyJob := func(ctx context.Context) error { return readJob(ctx, false) }
+	var joinWatch func() error
+	early := false
 	if task != nil {
-		watchCtx, watched := task.stage(bounded, "watch")
-		task.watch.started = time.Now()
-		err := b.watchCustodyJob(watchCtx, actual, checkJob)
-		task.finishWatchTiming(watchCtx, err)
-		watched()
-		if err != nil {
-			if bounded.Err() != nil {
-				return nil, blocked("custody Job watch interrupted [" + classifyDeploymentRuntimeError(bounded, nil, bounded.Err(), false).code + "]")
+		early, joinWatch = task.watchUntilProof(bounded, cancel, b, actual, checkJob)
+		// A failed proof cancels the watch. A failed watch cancels provisional
+		// reads. Always join before UID-fenced cleanup, preserving the first fault.
+		defer func() {
+			cancel()
+			if failure := joinWatch(); failure != nil && !errors.Is(failure, context.Canceled) {
+				result, resultErr = nil, blocked(failure.Error())
+				var blocker *deploymentplan.Blocker
+				var classified *deploymentRuntimeError
+				if errors.As(failure, &blocker) {
+					resultErr = blocker
+				} else if errors.As(failure, &classified) {
+					resultErr = resourceReadBlocker(id, classified)
+				} else if errors.Is(failure, context.DeadlineExceeded) {
+					resultErr = blocked("custody Job watch interrupted [KUBE_TIMEOUT]")
+				}
 			}
-			var failure *deploymentRuntimeError
-			if errors.As(err, &failure) {
-				return nil, resourceReadBlocker(id, failure)
+		}()
+		if !early {
+			if err := joinWatch(); err != nil {
+				return nil, err
 			}
-			var blocker *deploymentplan.Blocker
-			if errors.As(err, &blocker) {
-				return nil, blocker
-			}
-			return nil, blocked(err.Error())
 		}
 	} else if err := verifyJob(bounded); err != nil {
 		return nil, err
@@ -314,7 +333,14 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 	defer proofDone()
 	var pods []deploymentplan.Object
 	listPods := func(ctx context.Context) error {
-		raw, readErr := b.command(ctx, nil, "--namespace", namespace, "get", "pods", "--selector", "batch.kubernetes.io/controller-uid="+uid, "-o", "json")
+		var raw []byte
+		var readErr error
+		selector := "batch.kubernetes.io/controller-uid=" + uid
+		if b.custodyProof != nil {
+			raw, readErr = b.custodyProof.get(ctx, "/api/v1/namespaces/"+url.PathEscape(namespace)+"/pods?labelSelector="+url.QueryEscape(selector), 32<<20)
+		} else {
+			raw, readErr = b.command(ctx, nil, "--namespace", namespace, "get", "pods", "--selector", selector, "-o", "json")
+		}
 		list, err := decodeCustodyHelperPods(raw, readErr)
 		if err != nil {
 			return err
@@ -425,19 +451,40 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 			return nil, err
 		}
 	}
-	result, err = b.command(bounded, nil, "--namespace", namespace, "logs", "Pod/"+podName, "--container", "inspect", "--limit-bytes=65536")
+	if early {
+		status := deploymentplan.Map(pod["status"])
+		inspect := managedNamedField(status["containerStatuses"], "inspect")
+		term := deploymentplan.Map(deploymentplan.Map(inspect["state"])["terminated"])
+		if term["exitCode"] != float64(0) {
+			return nil, blocked("original inspect container has no successful termination")
+		}
+	}
+	if b.custodyProof != nil {
+		result, err = b.custodyProof.get(bounded, "/api/v1/namespaces/"+url.PathEscape(namespace)+"/pods/"+url.PathEscape(podName)+"/log?container=inspect&limitBytes=65536", 65536)
+	} else {
+		result, err = b.command(bounded, nil, "--namespace", namespace, "logs", "Pod/"+podName, "--container", "inspect", "--limit-bytes=65536")
+	}
 	if err := custodyHelperProofError(bounded, len(result), err); err != nil {
 		return nil, err
 	}
 	recheckPod := func(ctx context.Context) error {
-		current, err := b.Read(ctx, "Pod/"+namespace+"/"+podName)
+		current, err := b.readCustodyObject(ctx, "Pod", namespace, podName)
 		if err != nil {
 			return blocked("original custody helper Pod could not be rechecked")
 		}
 		return verifyPod(current)
 	}
 	if task != nil {
-		if err := custodyProofPair(bounded, verifyJob, recheckPod); err != nil {
+		logsDone := time.Now()
+		if err := joinWatch(); err != nil {
+			return nil, err
+		}
+		if err := bounded.Err(); err != nil {
+			return nil, err
+		}
+		task.recordProofOverlap(bounded, logsDone, early)
+		recheckJob := func(ctx context.Context) error { return readJob(ctx, true) }
+		if err := custodyProofPair(bounded, recheckJob, recheckPod); err != nil {
 			return nil, err
 		}
 		task.recordPodTiming(bounded, actual, pod)

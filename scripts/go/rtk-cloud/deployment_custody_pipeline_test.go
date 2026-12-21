@@ -27,6 +27,9 @@ a=sys.argv[4:]
 root=Path(__file__).parent
 ns='video-cloud-dev-video-cloud'
 mode=(root/'mode').read_text() if (root/'mode').exists() else ''
+if mode=='legacy-14':
+ if 'logs' in a or ('get' in a and '--raw' not in a):time.sleep(.08)
+ mode=''
 def reached(side):
  (root/side).touch()
  if not mode:return
@@ -50,6 +53,7 @@ elif 'delete' in a:
  n=a[a.index('--raw')+1].split('/')[-1]
  assert json.load(sys.stdin)['preconditions']['uid']==n
  (root/n).unlink()
+ for suffix in ('.logs','.terminal'):(root/(n+suffix)).unlink(missing_ok=True)
 elif 'wait' in a:
  time.sleep(.3 if '--for=delete' in a else 2.2)
 elif 'logs' in a:
@@ -69,7 +73,24 @@ elif 'get' in a:
    assert key=='metadata.name'
    j=load(n)
    print(json.dumps(dict(type='ADDED',object=j)),flush=True)
-   if not mode:time.sleep(2.2)
+   if not mode or mode=='late-14':time.sleep(2.2)
+   if mode.startswith('early-'):
+    if mode=='early-14':time.sleep(1.2)
+    j['status']=dict(uncountedTerminatedPods={'succeeded':['pod-'+n]},conditions=[dict(type='SuccessCriteriaMet',status='True',lastTransitionTime='2026-12-01T00:00:06.125Z')])
+    print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
+    if mode=='early-14':time.sleep(1)
+    else:
+     for _ in range(500):
+      if (root/(n+'.logs')).exists():break
+      time.sleep(.01)
+     else:sys.exit(8)
+    if mode=='early-disconnected':sys.exit(0)
+    if mode=='early-replaced':j['metadata']['uid']='replacement'
+    if mode=='early-failed':
+     j['status']=dict(conditions=[dict(type='Failed',status='True',reason='BackoffLimitExceeded')])
+     print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
+     sys.exit(0)
+   if mode.startswith(('early-','late-')):(root/(n+'.terminal')).touch()
    j['status']=dict(conditions=[dict(type='Complete',status='True',lastTransitionTime='2026-12-01T00:00:07.125Z')])
    print(json.dumps(dict(type='MODIFIED',object=j)),flush=True)
    time.sleep(30)
@@ -104,6 +125,7 @@ else:sys.exit(3)
 
 func TestCustodyPipeline14(t *testing.T) {
 	b, dir := custodyWorkerFixture(t)
+	writeTestFile(t, filepath.Join(dir, "mode"), "legacy-14")
 	const ns = "video-cloud-dev-video-cloud"
 	h := &devHealthChecks{}
 	ctx, end := h.stage(t.Context(), "custody")

@@ -16,10 +16,19 @@ type devHealthStageKey struct{}
 type devHealthStage struct {
 	start, end                time.Time
 	calls                     int
-	queries, jobs, sql        atomic.Int64
+	queries, jobs, sql, api   atomic.Int64
 	helperExec, requestedCRLs atomic.Int64
 	podTiming                 *custodyPodTiming
 	watchDetail               string
+	proofDetail               string
+}
+
+func (s *devHealthStage) countKube(kind string) {
+	if kind == "kube-http" {
+		s.api.Add(1)
+	} else {
+		s.queries.Add(1)
+	}
 }
 
 func (h *devHealthChecks) stage(ctx context.Context, name string) (context.Context, func()) {
@@ -58,9 +67,10 @@ func (h *devHealthChecks) report(r *deploymentCheckReporter) {
 		s := h.stages[name]
 		// Time spans first start to last completion, including queueing within the scope.
 		line := fmt.Sprintf("[PKI] stage=%s duration_ms=%d calls=%d kubectl=%d jobs=%d psql=%d helper_exec=%d requested_crls=%d", name, s.end.Sub(s.start).Milliseconds(), s.calls, s.queries.Load(), s.jobs.Load(), s.sql.Load(), s.helperExec.Load(), s.requestedCRLs.Load())
-		line += s.watchDetail
+		line += fmt.Sprintf(" kube_http=%d", s.api.Load()) + s.watchDetail + s.proofDetail
 		if p := s.podTiming; p != nil {
 			line += fmt.Sprintf(" job_to_pod_ms=%s pod_schedule_ms=%s pod_startup_ms=%s inspect_run_ms=%s inspect_finished_to_job_complete_ms=%s", p.creation, p.schedule, p.startup, p.run, p.terminal)
+			line += " inspect_finished_to_criteria_ms=" + p.criteria
 		}
 		line += "\n"
 		fmt.Fprint(r.out, line)
@@ -83,7 +93,7 @@ func (h *devHealthChecks) custodyStep(ctx context.Context, name string) (context
 
 // Startup spans creation through the inspect container's start and includes
 // scheduling. These are server timestamps, independent of the operator clock.
-type custodyPodTiming struct{ creation, schedule, startup, run, terminal string }
+type custodyPodTiming struct{ creation, schedule, startup, run, terminal, criteria string }
 
 func custodyElapsed(start, end any) string {
 	from, e1 := time.Parse(time.RFC3339Nano, deploymentplan.String(start))
@@ -112,6 +122,7 @@ func (t *custodyTask) recordPodTiming(ctx context.Context, job, pod deploymentpl
 	inspect := managedNamedField(status["containerStatuses"], "inspect")
 	terminated := deploymentplan.Map(deploymentplan.Map(inspect["state"])["terminated"])
 	timing := &custodyPodTiming{
+		criteria: custodyElapsed(terminated["finishedAt"], t.watch.criteria),
 		terminal: custodyElapsed(terminated["finishedAt"], t.watch.complete),
 		creation: custodyElapsed(deploymentplan.Map(job["metadata"])["creationTimestamp"], created),
 		schedule: custodyElapsed(created, scheduled),
@@ -124,13 +135,17 @@ func (t *custodyTask) recordPodTiming(ctx context.Context, job, pod deploymentpl
 }
 
 // First event includes apiserver silence, not just TCP connection time.
-// Retain timestamps only, never a Job body or any credential material.
+// Retain timing and bounded state counters only, never a Job body or any credential material.
 type custodyWatchTiming struct {
 	started, first, last time.Time
 	events               int
-	complete             string
+	complete, criteria   string
+	transitions          string
+	observedCriteria     time.Time
 }
 
+// Only numeric counters and fixed condition names are retained. Offsets are
+// local receive times, not timestamps for kubelet/finalizer operations.
 func (w *custodyWatchTiming) observe(job deploymentplan.Object, now time.Time) {
 	if w.events == 0 {
 		w.first = now
@@ -138,13 +153,52 @@ func (w *custodyWatchTiming) observe(job deploymentplan.Object, now time.Time) {
 	w.events++
 	w.last = now
 	status := deploymentplan.Map(job["status"])
+	state := "pending"
 	for _, v := range certIssuerObjectList(status["conditions"]) {
 		c := deploymentplan.Map(v)
-		if c["type"] == "Complete" && c["status"] == "True" {
+		if c["status"] != "True" {
+			continue
+		}
+		switch c["type"] {
+		case "SuccessCriteriaMet":
+			if w.observedCriteria.IsZero() {
+				w.observedCriteria = now
+				w.criteria = deploymentplan.String(c["lastTransitionTime"])
+			}
+			if state == "pending" {
+				state = "criteria"
+			}
+		case "Complete":
 			w.complete = deploymentplan.String(c["lastTransitionTime"])
-			break
+			state = "complete"
+		case "Failed", "FailureTarget":
+			state = "failed"
 		}
 	}
+	if w.events <= 32 {
+		count := func(key string) int { n, _ := status[key].(float64); return int(n) }
+		pending := deploymentplan.Map(status["uncountedTerminatedPods"])
+		uncounted := func(key string) int { ids, _ := pending[key].([]any); return len(ids) }
+		w.transitions += fmt.Sprintf("%d/%d/%d/%d/%d/%d/%d/%s,", now.Sub(w.started).Milliseconds(), count("active"), count("succeeded"), count("failed"), count("terminating"), uncounted("succeeded"), uncounted("failed"), state)
+	}
+}
+
+func (t *custodyTask) recordProofOverlap(ctx context.Context, logsDone time.Time, early bool) {
+	s, _ := ctx.Value(devHealthStageKey{}).(*devHealthStage)
+	if s == nil {
+		return
+	}
+	t.pool.health.mu.Lock()
+	defer t.pool.health.mu.Unlock()
+	overlap := time.Duration(0)
+	if early {
+		end := t.watch.last
+		if logsDone.Before(end) {
+			end = logsDone
+		}
+		overlap = max(0, end.Sub(s.start))
+	}
+	s.proofDetail = fmt.Sprintf(" proof_early=%t proof_overlap_ms=%d proof_wait_complete_ms=%d", early, overlap.Milliseconds(), max(0, t.watch.last.Sub(logsDone).Milliseconds()))
 }
 
 func (w custodyWatchTiming) detail() string {
@@ -171,7 +225,12 @@ func (t *custodyTask) finishWatchTiming(ctx context.Context, err error) {
 	s, _ := ctx.Value(devHealthStageKey{}).(*devHealthStage)
 	if s != nil {
 		t.pool.health.mu.Lock()
-		s.watchDetail = t.watch.detail()
+		w := t.watch
+		lead := "unavailable"
+		if !w.observedCriteria.IsZero() && err == nil && w.events > 0 {
+			lead = fmt.Sprint(w.last.Sub(w.observedCriteria).Milliseconds())
+		}
+		s.watchDetail = w.detail() + " criteria_to_complete_ms=" + custodyElapsed(w.criteria, w.complete) + " criteria_to_complete_observed_ms=" + lead + " job_events_ms=" + w.transitions
 		t.pool.health.mu.Unlock()
 	}
 }
