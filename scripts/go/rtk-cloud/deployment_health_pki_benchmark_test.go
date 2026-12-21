@@ -50,7 +50,7 @@ func benchmarkDevHealthReaders(b *testing.B, pooled, batched bool) {
 		crlACKVersion
 		Ack bool
 	}
-	counts := []int{4, 4, 1, 3, 4}
+	counts := devHealthCRLCounts
 	var rows []receipt
 	for owner, count := range counts {
 		for i := range count {
@@ -77,12 +77,8 @@ func benchmarkDevHealthReaders(b *testing.B, pooled, batched bool) {
 		}
 		run := func(owner, index int) error {
 			ns, job, args := devHealthHelperFixture(owner, index)
-			if batched && counts[owner] > 1 {
-				args[0] = "inspect-public-crls"
-				for j := 1; j < counts[owner]; j++ {
-					_, _, next := devHealthHelperFixture(owner, j)
-					args = append(args, next[1:]...)
-				}
+			if batched {
+				ns, job, args = devHealthBatchFixture(owner)
 			}
 			_, err := runEnvironmentCustodyJob(ctx, backend, job, ns, args, nil)
 			return err
@@ -183,5 +179,17 @@ func devHealthHelperFixture(owner, index int) (string, deploymentplan.Object, []
 	pod := deploymentplan.Object{"serviceAccountName": fmt.Sprintf("reader-%d", owner), "restartPolicy": "Never", "containers": []any{deploymentplan.Object{"name": "inspect", "image": "ghcr.io/fixture/native@sha256:" + strings.Repeat("a", 64), "command": []any{"/bin/sh", "-ec", "sleep 60"}}}}
 	job := deploymentplan.Object{"apiVersion": "batch/v1", "kind": "Job", "metadata": deploymentplan.Object{"name": "public-custody", "namespace": ns}, "spec": deploymentplan.Object{"activeDeadlineSeconds": float64(15), "template": deploymentplan.Object{"metadata": deploymentplan.Object{"labels": deploymentplan.Object{}}, "spec": pod}}}
 	args := []string{"inspect-public-crl", fmt.Sprintf("/memory/%d.json", index), fmt.Sprintf("11111111-1111-4111-8111-%012d", index), strings.Repeat("b", 64)}
+	return ns, job, args
+}
+
+var devHealthCRLCounts = [...]int{4, 4, 1, 3, 4}
+
+func devHealthBatchFixture(owner int) (string, deploymentplan.Object, []string) {
+	ns, job, args := devHealthHelperFixture(owner, 0)
+	for j := 1; j < devHealthCRLCounts[owner]; j++ {
+		args[0] = "inspect-public-crls"
+		_, _, next := devHealthHelperFixture(owner, j)
+		args = append(args, next[1:]...)
+	}
 	return ns, job, args
 }
