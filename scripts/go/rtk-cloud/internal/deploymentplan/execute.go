@@ -759,6 +759,11 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 		return err
 	}
 	phase := ""
+	var reads Backend
+	if finalFence != nil && !resumable {
+		reads = p.upgradeReads(backend)
+	}
+	var retained map[string]Object
 	readinessFence := func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -781,10 +786,12 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 		if p.SHA256() != expectedDigest {
 			return errors.New("plan changed during execution")
 		}
-		if err := lease.Check(ctx); err != nil {
-			journal.Failed = resource.ID
-			_ = saveJournal(directory, journal)
-			return blocked("deployment.execution.lease", resource.ID, "the exact cluster execution owner changed or cannot be verified", "stop all dependent writes and review the interrupted owner's recovery journal; never acquire a replacement lease implicitly")
+		if _, checked := retained[resource.ID]; !checked {
+			if err := lease.Check(ctx); err != nil {
+				journal.Failed = resource.ID
+				_ = saveJournal(directory, journal)
+				return blocked("deployment.execution.lease", resource.ID, "the exact cluster execution owner changed or cannot be verified", "stop all dependent writes and review the interrupted owner's recovery journal; never acquire a replacement lease implicitly")
+			}
 		}
 		if resource.Phase != phase {
 			emitProgress(resource.Phase, "fence")
@@ -886,7 +893,24 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 			_ = saveJournal(directory, journal)
 			return err
 		}
-		if err := p.waitWorkloadReadinessDependencies(ctx, backend, journal, resource, readinessFence); err != nil {
+		if reads != nil && len(retained) == 0 {
+			wave := passiveWave(p.Resources[index:], min(MaxCheckConcurrency, retainedConcurrency(reads)))
+			if len(wave) > 1 {
+				var failed string
+				var readErr error
+				retained, failed, readErr = readRetains(ctx, reads, lease, wave)
+				if readErr != nil {
+					journal.Failed = failed
+					_ = saveJournal(directory, journal)
+					return readErr
+				}
+			}
+		}
+		dependencyBackend := backend
+		if reads != nil {
+			dependencyBackend = reads
+		}
+		if err := p.waitWorkloadReadinessDependencies(ctx, dependencyBackend, journal, resource, readinessFence); err != nil {
 			journal.Failed = resource.ID
 			_ = saveJournal(directory, journal)
 			return err
@@ -894,7 +918,13 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 		if err := emitResourceProgress(index, resource, "read"); err != nil {
 			return err
 		}
-		current, err := backend.Read(ctx, resource.ID)
+		current, buffered := retained[resource.ID]
+		var err error
+		if buffered {
+			delete(retained, resource.ID)
+		} else {
+			current, err = backend.Read(ctx, resource.ID)
+		}
 		if err != nil {
 			err = preserveReadBlocker(err, blocked("deployment.access", resource.ID, "cannot read the selected resource", "restore environment-local read access; preserve the execution journal and ownership fences"))
 		}
@@ -979,7 +1009,7 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 		}
 		if index+1 == len(p.Resources) || p.Resources[index+1].Phase != phase {
 			if phase == "workload" {
-				if failedID, err := p.waitWorkloadReadinessBlock(ctx, backend, journal, index, readinessFence, func(index int, resource Resource) error {
+				if failedID, err := p.waitWorkloadReadinessBlock(ctx, backend, reads, journal, index, readinessFence, func(index int, resource Resource) error {
 					return emitResourceProgress(index, resource, "wait")
 				}); err != nil {
 					journal.Failed = failedID

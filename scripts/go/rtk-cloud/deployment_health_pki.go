@@ -38,6 +38,13 @@ type devHealthChecks struct {
 const devJobStartLimit = 3
 const devJobCreateGap = 250 * time.Millisecond
 
+func (r *deploymentCheckRuntime) startDevHealthReaders() *devHealthChecks {
+	h := newDevHealthChecks(r.ctx, devJobStartLimit)
+	r.devHealth = h
+	r.custodyReader.backend.custodyJobs = h.jobs
+	return h
+}
+
 func newDevHealthChecks(ctx context.Context, limit int) *devHealthChecks {
 	h := &devHealthChecks{
 		slots:     make(chan struct{}, 6),

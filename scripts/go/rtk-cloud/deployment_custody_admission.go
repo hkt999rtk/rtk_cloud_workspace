@@ -199,6 +199,11 @@ func verifyEnvironmentCommittedCustodyWithOutputs(runtime *deploymentCheckRuntim
 	if err != nil {
 		return err
 	}
+	// Concurrent upgrade Jobs belong to the enclosing custody stage. Their
+	// individual waits must not restore another worker's rollout timer.
+	if runtime.environment == "dev" && runtime.preflightPlan != nil && runtime.preflightPlan.Operation == "upgrade" {
+		backend.parallelRetained = true
+	}
 	if runtime.devHealth != nil && backend.Store.Environment == "dev" {
 		backend.custodyProof, err = newCustodyProofClient(backend)
 		if err != nil {

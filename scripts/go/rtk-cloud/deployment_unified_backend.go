@@ -54,6 +54,18 @@ func (b environmentKubernetesBackend) VerificationBackend() deploymentplan.Backe
 	return b
 }
 
+// Independent, read-only upgrade checks use the same frozen client and
+// concurrency bound as verification. Native waits with side effects stay serial.
+func (b environmentKubernetesBackend) UpgradeReadBackend() deploymentplan.Backend {
+	return b.VerificationBackend()
+}
+
+func (b environmentKubernetesBackend) DeploymentReady(o deploymentplan.Object) bool {
+	return b.parallelRetained && b.RolloutTimeout > 0 && o["kind"] == "Deployment" &&
+		deploymentplan.Map(o["metadata"])["deletionTimestamp"] == nil &&
+		deploymentplan.Map(o["spec"])["paused"] != true && retainedSnapshotReady(o)
+}
+
 func (b environmentKubernetesBackend) RetainedCheckConcurrency() int {
 	if b.parallelRetained {
 		return environmentDeploymentCheckConcurrency

@@ -49,11 +49,37 @@ func (c *compiledEnvironmentDeployment) verifyRuntimePKIWindow(ctx context.Conte
 			}
 		}
 		step([]string{"deployment.pki.runtime-now", "deployment.pki.runtime-window"}[index])
-		if err := verifySecretStoreK8SRuntime(store, at); err != nil {
+		if err := r.withUpgradeReaders(ctx, func() error {
+			return verifySecretStoreK8SRuntime(store, at)
+		}); err != nil {
 			return environmentRuntimePKIQualificationError(err)
 		}
 	}
 	return nil
+}
+
+// Share only this invocation's signed public observations between now and
+// the window. Each cutoff owns fresh readers, ACK obligations and cleanup.
+// Custody admission above still inspects every owner independently.
+func (r *deploymentCheckRuntime) withUpgradeReaders(ctx context.Context, verify func() error) error {
+	if r != nil && r.environment == "dev" && r.preflightPlan != nil && r.preflightPlan.Operation == "upgrade" && r.managedRegistrationScope() {
+		if r.devHealth != nil || r.custodyReader.backend.custodyJobs != nil {
+			return errors.New("upgrade requires an independent read-only PKI inspection scope")
+		}
+		h := r.startDevHealthReaders()
+		defer func() {
+			r.devHealth = nil
+			r.custodyReader.backend.custodyJobs = nil
+			if progress, ok := ctx.Value(environmentProgressKey{}).(*environmentProgress); ok {
+				progress.mu.Lock()
+				defer progress.mu.Unlock()
+				if progress.log != nil {
+					h.report(newDeploymentCheckReporter(progress.log))
+				}
+			}
+		}()
+	}
+	return verify()
 }
 
 func (r *deploymentCheckRuntime) managedRegistrationScope() bool {
