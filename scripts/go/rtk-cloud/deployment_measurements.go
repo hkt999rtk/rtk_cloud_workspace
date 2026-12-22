@@ -125,6 +125,13 @@ func beginDeploymentQuery(ctx context.Context, kind string) func(error) {
 	default:
 		return func(error) {}
 	}
+	// Count actual native attempts, including retries. Progress operations
+	// can nest (Read and command), or be satisfied by cached evidence.
+	if p, _ := ctx.Value(environmentProgressKey{}).(*environmentProgress); p != nil {
+		p.mu.Lock()
+		p.queries++
+		p.mu.Unlock()
+	}
 	m, ok := ctx.Value(deploymentMeasurementsKey{}).(*deploymentMeasurements)
 	if !ok {
 		return func(error) {}

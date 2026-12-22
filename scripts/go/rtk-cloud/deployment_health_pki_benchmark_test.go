@@ -17,16 +17,13 @@ import (
 // fixture. Five readers, sixteen distinct paths and eighteen ACK obligations.
 // No real credentials, cluster, signature verification or provider calls.
 func BenchmarkDevPKIHelpers(b *testing.B) {
-	for _, pooled := range []bool{false, true} {
-		name := "serial-account"
-		if pooled {
-			name = "pooled"
-		}
-		b.Run(name, func(b *testing.B) { benchmarkDevHealthReaders(b, pooled, false) })
+	for _, mode := range []string{"upgrade-serial", "serial-account", "pooled", "batched"} {
+		b.Run(mode, func(b *testing.B) { benchmarkDevHealthReaders(b, mode) })
 	}
-	b.Run("batched", func(b *testing.B) { benchmarkDevHealthReaders(b, true, true) })
 }
-func benchmarkDevHealthReaders(b *testing.B, pooled, batched bool) {
+func benchmarkDevHealthReaders(b *testing.B, mode string) {
+	batched := mode == "batched"
+	pooled := batched || mode == "pooled"
 	root := b.TempDir()
 	store, err := newSecretStore(filepath.Join(root, "rtk_cloud"), "dev")
 	if err != nil {
@@ -72,7 +69,7 @@ func benchmarkDevHealthReaders(b *testing.B, pooled, batched bool) {
 		backend := environmentKubernetesBackend{Store: store, KubeconfigContent: []byte("isolated"), RolloutTimeout: 15 * time.Second}
 		h := &devHealthChecks{slots: make(chan struct{}, 6)}
 		if pooled {
-			h.jobs = &environmentCustodyJobPool{readOnly: true, parent: ctx}
+			h = newDevHealthChecks(ctx, devJobStartLimit)
 			backend.custodyJobs = h.jobs
 		}
 		run := func(owner, index int) error {
@@ -111,11 +108,24 @@ func benchmarkDevHealthReaders(b *testing.B, pooled, batched bool) {
 			if problems := h.finish(); len(problems) > 0 {
 				b.Fatal(problems)
 			}
-			if err := h.verifyACKs(rt, "selected"); err != nil {
-				b.Fatal(err)
+			if problems := h.finishHelpers(rt, "selected", true); len(problems) > 0 {
+				b.Fatal(problems)
 			}
-			if err := h.closeJobs(ctx); err != nil {
-				b.Fatal(err)
+		} else if mode == "upgrade-serial" {
+			for owner, count := range counts {
+				for i := range count {
+					if err := run(owner, i); err != nil {
+						b.Fatal(err)
+					}
+					if err := sql(owner, i); err != nil {
+						b.Fatal(err)
+					}
+					if owner == 4 && i < 2 {
+						if err := sql(owner, i); err != nil {
+							b.Fatal(err)
+						}
+					}
+				}
 			}
 		} else {
 			for owner, count := range counts[:4] {

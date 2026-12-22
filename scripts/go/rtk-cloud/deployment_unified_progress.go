@@ -42,6 +42,14 @@ func environmentProgressRoundField(round string) string {
 	return " round=" + round
 }
 
+// A resumed parent spans its children. A completed stage never lends its
+// start time to a later invocation with the same stage and round.
+type stageTiming struct {
+	start                                   time.Time
+	total                                   time.Duration
+	initial, initialQueries, queries, calls int
+}
+
 type environmentProgress struct {
 	mu                     sync.Mutex
 	out                    io.Writer
@@ -50,7 +58,8 @@ type environmentProgress struct {
 	round                  string
 	status                 string
 	started                time.Time
-	stageStarted           map[string]time.Time
+	timings                map[string]stageTiming
+	finished, queries      int
 	announced              map[string]bool
 	lastDisplay            string
 	lastLogHeartbeat       time.Time
@@ -378,6 +387,7 @@ func environmentDeploymentOperation(ctx context.Context, action, resource string
 		if _, exists := progress.operations[id]; exists {
 			delete(progress.operations, id)
 			progress.settled++
+			progress.finished++
 		}
 	}
 }
@@ -454,19 +464,20 @@ func environmentDeploymentProgressAt(ctx context.Context, stage string, started 
 			return
 		}
 		progress.stage, progress.round, progress.started = stage, round, started
-		if progress.stageStarted == nil {
-			progress.stageStarted = map[string]time.Time{}
+		if progress.timings == nil {
+			progress.timings = make(map[string]stageTiming)
 		}
 		key := environmentProgressStageKey(stage, round)
-		if first, ok := progress.stageStarted[key]; ok {
-			progress.started = first
-		} else {
-			progress.stageStarted[key] = progress.started
+		t := progress.timings[key]
+		if t.start.IsZero() {
+			t.start, t.initial, t.initialQueries = started, progress.finished, progress.queries
+			progress.timings[key] = t
 		}
+		progress.started = t.start
 		progress.status = ""
 		progress.checked, progress.total = 0, -1
 		progress.resource, progress.action, progress.step, progress.rollout = "", "", "", ""
-		progress.settled = 0
+		progress.settled = progress.finished - t.initial
 		progress.writeStart()
 	}
 }
@@ -478,6 +489,9 @@ func environmentDeploymentProgressResume(ctx context.Context, stage string, star
 		defer progress.mu.Unlock()
 		progress.stage, progress.round, progress.started = stage, environmentProgressRound(ctx), started
 		progress.status, progress.rollout = "", ""
+		if t := progress.timings[environmentProgressStageKey(stage, progress.round)]; !t.start.IsZero() {
+			progress.settled = progress.finished - t.initial
+		}
 		progress.writeLog(false)
 		if progress.terminal {
 			progress.writeTerminal()
@@ -496,12 +510,28 @@ func environmentDeploymentProgressResult(ctx context.Context, stage, status stri
 		if !deploymentStatusSuccessful(status) {
 			fmt.Fprintf(progress.out, "%s %s%s\n", deploymentStatusLabelColor(status, progress.color), stage, environmentProgressRoundField(environmentProgressRound(ctx)))
 		}
+		round := environmentProgressRound(ctx)
+		key := environmentProgressStageKey(stage, round)
+		t, tracked := progress.timings[key]
+		// A reporter can start with an already active stage. Adopt its clock
+		// once, never a different round's clock or a completed invocation.
+		if !tracked && progress.stage == stage && progress.round == round {
+			t.start = progress.started
+		}
+		if t.start.IsZero() {
+			return
+		}
+		if progress.timings == nil {
+			progress.timings = make(map[string]stageTiming)
+		}
+		elapsed, queries := time.Since(t.start), progress.queries-t.initialQueries
+		t.total += elapsed
+		t.calls++
+		t.queries += queries
+		t.start = time.Time{}
+		progress.timings[key] = t
 		if progress.log != nil {
-			started := progress.started
-			if at, ok := progress.stageStarted[environmentProgressStageKey(stage, environmentProgressRound(ctx))]; ok {
-				started = at
-			}
-			fmt.Fprintf(progress.log, "%s %s elapsed=%ds%s\n", deploymentStatusLabelColor(status, false), stage, int64(time.Since(started)/time.Second), environmentProgressRoundField(environmentProgressRound(ctx)))
+			fmt.Fprintf(progress.log, "%s %s elapsed=%ds%s duration_ms=%d calls=%d total_ms=%d queries=%d total_queries=%d\n", deploymentStatusLabelColor(status, false), stage, int64(elapsed/time.Second), environmentProgressRoundField(round), elapsed.Milliseconds(), t.calls, t.total.Milliseconds(), queries, t.queries)
 		}
 	}
 }
@@ -620,7 +650,8 @@ func runEnvironmentProgressInterval(ctx context.Context, out io.Writer, stage st
 				fmt.Fprintf(progress.out, "%s %s%s\n", deploymentStatusLabelColor(status, progress.color), stage, environmentProgressRoundField(environmentProgressRound(ctx)))
 			}
 			if progress.log != nil {
-				fmt.Fprintf(progress.log, "%s %s elapsed=%ds%s\n", deploymentStatusLabelColor(status, false), stage, int64(time.Since(started)/time.Second), environmentProgressRoundField(environmentProgressRound(ctx)))
+				elapsed := time.Since(started)
+				fmt.Fprintf(progress.log, "%s %s elapsed=%ds%s duration_ms=%d queries=%d\n", deploymentStatusLabelColor(status, false), stage, int64(elapsed/time.Second), environmentProgressRoundField(environmentProgressRound(ctx)), elapsed.Milliseconds(), progress.queries)
 			}
 		}
 	}()

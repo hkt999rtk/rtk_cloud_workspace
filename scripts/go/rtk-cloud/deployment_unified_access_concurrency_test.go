@@ -214,7 +214,10 @@ func TestPlanAccessReviewCancellationWaitsForLaunchedSubprocesses(t *testing.T) 
 		defer handlers.Done()
 		active.Add(1)
 		defer active.Add(-1)
-		if observed.Add(1) == 4 {
+		// Cancel only after every worker has delivered a complete request.
+		// Killing a sibling between HTTP headers and body would make the
+		// fixture reject a truncated review before it can test cancellation.
+		if observed.Add(1) == environmentDeploymentCheckConcurrency {
 			close(ready)
 		}
 		<-r.Context().Done()
@@ -227,7 +230,7 @@ func TestPlanAccessReviewCancellationWaitsForLaunchedSubprocesses(t *testing.T) 
 	case <-ready:
 	case <-time.After(10 * time.Second):
 		cancel()
-		t.Fatal("access review fixture did not launch four independent probes")
+		t.Fatal("access review fixture did not receive the full first wave")
 	}
 	cancel()
 	select {
@@ -245,10 +248,8 @@ func TestPlanAccessReviewCancellationWaitsForLaunchedSubprocesses(t *testing.T) 
 	case <-time.After(10 * time.Second):
 		t.Fatal("a launched kubectl kept its request alive after cancellation")
 	}
-	// Other workers may already have launched before the fourth handler wakes
-	// this goroutine. Cancellation must reap that bounded in-flight set.
 	launched := observed.Load()
-	if launched < 4 || launched > environmentDeploymentCheckConcurrency || active.Load() != 0 {
+	if launched != environmentDeploymentCheckConcurrency || active.Load() != 0 {
 		t.Fatal("cancellation leaked or exceeded the bounded probes", launched, active.Load())
 	}
 	assertPlanAccessPrivateFilesRemoved(t, backend)

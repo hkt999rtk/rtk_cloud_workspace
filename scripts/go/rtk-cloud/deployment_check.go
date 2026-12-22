@@ -481,9 +481,7 @@ func executeDeploymentCheck(ctx context.Context, o deploymentCheckOptions, cfg d
 		store.checkRuntime.custodyRequired && store.checkRuntime.custodyReader != nil && store.checkRuntime.preflightPlan == nil {
 		if cfg.Environment == "dev" {
 			rt := store.checkRuntime
-			h := newDevHealthChecks(rt.ctx, devJobStartLimit)
-			rt.devHealth = h
-			rt.custodyReader.backend.custodyJobs = h.jobs
+			h := rt.startDevHealthReaders()
 			rt.ctx, endHealth = h.stage(rt.ctx, "shared-health")
 		}
 		store.checkRuntime.admitRegistration = sync.OnceValue(func() error {
