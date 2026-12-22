@@ -170,6 +170,9 @@ func validateEnvironmentOTAStartup(definitions []deploymentplan.Definition) erro
 				return fail("candidate OTA registration path differs from its original read-only identity mount")
 			}
 		}
+		if mode := mqttFoundationEnv(c, "VIDEO_CLOUD_OTA_STORAGE_PROBE"); settings["VIDEO_CLOUD_OTA_STORAGE_PROBE"]["valueFrom"] != nil || !validOTAProbeMode(mode) {
+			return fail("candidate OTA storage probe must be list or marker-v1")
+		}
 		if raw := mqttFoundationEnv(c, "VIDEO_CLOUD_OTA_REPORT_LATENESS"); raw != "" {
 			value, err := time.ParseDuration(raw)
 			if err != nil || value <= 0 || value > 48*time.Hour {

@@ -185,6 +185,12 @@ func lkeOTAServiceDeploymentManifest(env map[string]string) string {
 	videoNS := lkeNamespaceName(env, "video-cloud")
 	platformNS := lkeNamespaceName(env, "platform")
 	accountNS := lkeNamespaceName(env, "account-manager")
+	probeEnv := ""
+	if mode := env["VIDEO_CLOUD_OTA_STORAGE_PROBE"]; mode != "" {
+		probeEnv = fmt.Sprintf(`            - name: VIDEO_CLOUD_OTA_STORAGE_PROBE
+              value: %q
+`, mode)
+	}
 	cdnKeyEnv := ""
 	if env["VIDEO_CLOUD_OTA_CDN_BASE_URL"] != "" {
 		cdnKeyEnv = `            - name: VIDEO_CLOUD_OTA_CDN_TOKEN_KEY_HEX
@@ -296,7 +302,7 @@ spec:
               value: "false"
             - name: VIDEO_CLOUD_WEBRTC_SIGNALING_STORE_ENABLED
               value: "false"
-            - name: VIDEO_CLOUD_BLOB_ENDPOINT
+%s            - name: VIDEO_CLOUD_BLOB_ENDPOINT
               value: %q
             - name: VIDEO_CLOUD_BLOB_REGION
               value: %q
@@ -358,7 +364,7 @@ spec:
 		lkeDeploymentImagePullSecretsManifest(env), lkeVideoCloudImage(env),
 		firstNonEmpty(lkeEnvValue(env, "VIDEO_CLOUD_ENV"), env["CLOUD_ENV_NAME"], env["ACCOUNT_MANAGER_ENV"], "staging"),
 		lkeVideoCloudAPIBaseURL(env), platformNS, env["VIDEO_CLOUD_OTA_TRUSTED_MANIFEST_KEYS_JSON"],
-		lkeAccountManagerInternalURL(env), lkeOTAStorageValue(env, "ENDPOINT"), lkeOTAStorageValue(env, "REGION"),
+		lkeAccountManagerInternalURL(env), probeEnv, lkeOTAStorageValue(env, "ENDPOINT"), lkeOTAStorageValue(env, "REGION"),
 		lkeOTAStorageValue(env, "BUCKET"), lkeOTAStorageValue(env, "PREFIX"), firstNonEmpty(env["VIDEO_CLOUD_BLOB_FORCE_PATH_STYLE"], "false"),
 		lkeOTAStorageSecretName(env), lkeOTAStorageSecretName(env),
 		env["VIDEO_CLOUD_OTA_CDN_BASE_URL"], cdnKeyEnv, firstNonEmpty(env["VIDEO_CLOUD_OTA_CDN_TOKEN_NAME"], "__token__"),

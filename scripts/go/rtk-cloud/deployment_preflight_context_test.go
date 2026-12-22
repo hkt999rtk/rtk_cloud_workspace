@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/route53"
@@ -182,18 +183,22 @@ func (api *canceledPreflightRoute53) ListHostedZonesByName(ctx context.Context, 
 }
 
 func TestDeploymentPreflightContextCancelsDNSDiscovery(t *testing.T) {
-	previous := loadRoute53Client
-	t.Cleanup(func() { loadRoute53Client = previous })
-	api := &canceledPreflightRoute53{}
-	loadRoute53Client = func(context.Context, string) (route53API, error) { return api, nil }
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	cfg := deploymentConfig{Values: map[string]string{"CLOUD_DNS_ROOT_DOMAIN": "example.test"}, DNSValues: map[string]string{"DNS_ADAPTER": "route53"}}
-	err := defaultDeploymentPreflightChecksContext(ctx).validateDNS(cfg)
-	if !api.called || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("DNS discovery did not receive the preflight deadline: called=%t err=%v", api.called, err)
-	}
-	if len(api.changes) != 0 {
-		t.Fatal("DNS preflight sent a mutation")
-	}
+	// Only advance the deadline once the mock blocks, so runner scheduling
+	// cannot expire the context before discovery starts.
+	synctest.Test(t, func(t *testing.T) {
+		previous := loadRoute53Client
+		t.Cleanup(func() { loadRoute53Client = previous })
+		api := &canceledPreflightRoute53{}
+		loadRoute53Client = func(context.Context, string) (route53API, error) { return api, nil }
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		cfg := deploymentConfig{Values: map[string]string{"CLOUD_DNS_ROOT_DOMAIN": "example.test"}, DNSValues: map[string]string{"DNS_ADAPTER": "route53"}}
+		err := defaultDeploymentPreflightChecksContext(ctx).validateDNS(cfg)
+		if !api.called || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("DNS discovery did not receive the preflight deadline: called=%t err=%v", api.called, err)
+		}
+		if len(api.changes) != 0 {
+			t.Fatal("DNS preflight sent a mutation")
+		}
+	})
 }
