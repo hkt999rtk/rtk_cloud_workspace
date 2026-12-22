@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,12 +49,14 @@ func otaStartupFixture(t *testing.T, environment string) ([]deploymentplan.Defin
 
 func TestOTAStartupCandidatesRejectLostStorageAndUnsafeInputsWithoutLiveWorkload(t *testing.T) {
 	for _, environment := range []string{"dev", "staging", "prod"} {
-		for _, mode := range []string{"valid", "empty-bucket", "empty-region", "empty-endpoint", "http-endpoint", "credential-url", "missing-DSN", "wrong-DB", "foreign-DB-host", "wrong-AM-URL", "missing-AM-token", "inline-AWS-secret", "wrong-identity-path", "bad-lateness", "enable-MQTT", "enable-clip", "initialize-schema"} {
+		for _, mode := range []string{"valid", "unknown-probe", "empty-bucket", "empty-region", "empty-endpoint", "http-endpoint", "credential-url", "missing-DSN", "wrong-DB", "foreign-DB-host", "wrong-AM-URL", "missing-AM-token", "inline-AWS-secret", "wrong-identity-path", "bad-lateness", "enable-MQTT", "enable-clip", "initialize-schema"} {
 			t.Run(environment+"/"+mode, func(t *testing.T) {
 				defs, object := otaStartupFixture(t, environment)
 				c := otaStartupContainer(object)
 				key, value := "", ""
 				switch mode {
+				case "unknown-probe":
+					key, value = "VIDEO_CLOUD_OTA_STORAGE_PROBE", "skip"
 				case "empty-bucket":
 					key = "VIDEO_CLOUD_BLOB_BUCKET"
 				case "empty-region":
@@ -351,17 +354,46 @@ func TestOTAStorageObservationRejectsMalformedAndEscapedCanonicalEvidence(t *tes
 	}
 }
 
-func TestOTAStorageAccessUsesOnlySignedPrivacyAndListReads(t *testing.T) {
+func TestOTAStorageAccessUsesOnlySignedReads(t *testing.T) {
 	cfg, observation := otaStorageFixture("dev")
 	store := makeIsolatedTestSecretStore(t, "dev")
 	calls := 0
+	var fault string
+	const marker = "rtk-ota-readiness-v1\n"
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		if r.Method != "GET" {
+		if r.Method != "GET" && r.Method != "HEAD" {
 			t.Errorf("OTA input check attempted a storage write: %s", r.Method)
 		}
 		if r.Header.Get("Authorization") == "" {
 			t.Error("storage read was not signed")
+		}
+		if r.URL.Path == "/"+observation.Bucket+"/"+observation.Prefix+"/ota/readiness/v1.txt" {
+			if r.Method == fault {
+				w.WriteHeader(403)
+				return
+			}
+			if r.Method == "HEAD" {
+				if r.Header.Get("X-Amz-Checksum-Mode") != "ENABLED" {
+					t.Error("HEAD differs from runtime")
+				}
+				w.Header().Set("Content-Length", strconv.Itoa(len(marker)))
+				return
+			}
+			if fault == "large" {
+				_, _ = w.Write([]byte(marker + "extra"))
+				return
+			}
+			if fault == "missing" {
+				w.WriteHeader(404)
+				return
+			}
+			if fault == "wrong" {
+				_, _ = w.Write([]byte("private-canary"))
+				return
+			}
+			_, _ = w.Write([]byte(marker))
+			return
 		}
 		if _, ok := r.URL.Query()["acl"]; ok {
 			_, _ = w.Write([]byte(`<AccessControlPolicy><Owner><ID>isolated-owner</ID></Owner><AccessControlList><Grant><Grantee><ID>isolated-owner</ID></Grantee><Permission>FULL_CONTROL</Permission></Grant></AccessControlList></AccessControlPolicy>`))
@@ -388,7 +420,41 @@ func TestOTAStorageAccessUsesOnlySignedPrivacyAndListReads(t *testing.T) {
 	if err := checkOTAStorageAccess(context.Background(), cfg, store, operator, checker); err != nil || calls != 3 {
 		t.Fatal("read-only storage prerequisite failed or produced extra operations", err, calls)
 	}
+	cfg.Values["VIDEO_CLOUD_OTA_STORAGE_PROBE"] = "marker-v1"
+	for _, scenario := range []string{"", "GET", "HEAD", "wrong", "large", "missing"} {
+		calls = 0
+		fault = scenario
+		err := checkOTAStorageAccess(context.Background(), cfg, store, operator, checker)
+		if (scenario == "") != (err == nil) || (scenario == "" && calls != 5) || (err != nil && strings.Contains(err.Error(), "private-canary")) {
+			t.Fatal("bad marker decision", scenario, err, calls)
+		}
+	}
 	if _, err := readDeploymentStorageState("dev", "storage-preflight-ota.json"); err == nil {
 		t.Fatal("read-only storage prerequisite fabricated a validation receipt")
+	}
+}
+
+func TestOTAMarkerProjection(t *testing.T) {
+	cfg, o := otaStorageFixture("dev")
+	env := map[string]string{"CLOUD_STACK_NAME": "video-cloud-dev"}
+	for _, mode := range []string{"marker-v1", "", "skip"} {
+		cfg.Values["VIDEO_CLOUD_OTA_STORAGE_PROBE"] = mode
+		err := projectOTAStorageRenderInputs(cfg, o, env)
+		if mode == "skip" {
+			if err == nil {
+				t.Fatal("accepted unknown mode")
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		var d deploymentplan.Object
+		if err := yaml.Unmarshal([]byte(lkeOTAServiceDeploymentManifest(env)), &d); err != nil {
+			t.Fatal(err)
+		}
+		if mqttFoundationEnv(otaStartupContainer(deploymentplan.Clone(d)), "VIDEO_CLOUD_OTA_STORAGE_PROBE") != mode {
+			t.Fatal("lost probe mode", mode)
+		}
 	}
 }

@@ -395,6 +395,11 @@ func provisionSignedObjectRequestWithClient(client *http.Client, store provision
 // Keep response metadata available to migration without changing the callers
 // which only need an object body. Every supplied header is covered by SigV4.
 func provisionSignedObjectRequestHeaders(client *http.Client, store provisionObjectStore, method, key string, query url.Values, body []byte, headers http.Header) ([]byte, http.Header, error) {
+	return provisionSignedObjectRequestBounded(client, store, method, key, query, body, headers, 0)
+}
+
+// Bound small validation reads even if an object changes after HEAD.
+func provisionSignedObjectRequestBounded(client *http.Client, store provisionObjectStore, method, key string, query url.Values, body []byte, headers http.Header, maxBytes int64) ([]byte, http.Header, error) {
 	endpointURL, err := url.Parse(store.endpoint)
 	if err != nil {
 		return nil, nil, err
@@ -455,7 +460,14 @@ func provisionSignedObjectRequestHeaders(client *http.Client, store provisionObj
 		return nil, nil, err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
+	var reader io.Reader = resp.Body
+	if maxBytes > 0 {
+		reader = io.LimitReader(reader, maxBytes+1)
+	}
+	data, err := io.ReadAll(reader)
+	if maxBytes > 0 && int64(len(data)) > maxBytes {
+		return nil, resp.Header, fmt.Errorf("object response exceeds read limit")
+	}
 	if err != nil {
 		return nil, nil, err
 	}
