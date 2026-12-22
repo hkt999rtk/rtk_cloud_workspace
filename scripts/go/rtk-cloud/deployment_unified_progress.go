@@ -512,9 +512,17 @@ func environmentDeploymentProgressResult(ctx context.Context, stage, status stri
 		}
 		round := environmentProgressRound(ctx)
 		key := environmentProgressStageKey(stage, round)
-		t := progress.timings[key]
+		t, tracked := progress.timings[key]
+		// A reporter can start with an already active stage. Adopt its clock
+		// once, never a different round's clock or a completed invocation.
+		if !tracked && progress.stage == stage && progress.round == round {
+			t.start = progress.started
+		}
 		if t.start.IsZero() {
 			return
+		}
+		if progress.timings == nil {
+			progress.timings = make(map[string]stageTiming)
 		}
 		elapsed, queries := time.Since(t.start), progress.queries-t.initialQueries
 		t.total += elapsed
