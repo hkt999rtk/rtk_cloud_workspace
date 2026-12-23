@@ -60,20 +60,29 @@ func TestDevCRLWatch(t *testing.T) {
 	heartbeat(now, 1)
 	assert(checkWatch(store, now, true, raw), "run-missing-or-failed")
 	heartbeat(now, 0)
-	if devCRLScheduleIdle(store, now, raw) {
+	installation := map[string]string{"environment": "dev", "stack": "video-cloud-dev"}
+	write("deployment/crl/schedule/installation.json", installation)
+	if strings.Contains(strings.Join(checkWatch(store, now, true, raw).Issues, ","), "pki-doctor-failed-or-stale") {
+		t.Fatal("legacy runner falsely required new heartbeat")
+	}
+	installation["doctor_result"] = "doctor-result.json"
+	write("deployment/crl/schedule/installation.json", installation)
+	assert(checkWatch(store, now, true, raw), "pki-doctor-failed-or-stale")
+	write("deployment/crl/schedule/doctor-result.json", crlScheduleResult{FinishedAt: now})
+	if crlScheduleIdle(store, now, raw) {
 		t.Fatal("missing prior success")
 	}
 	last := crlMaintenanceStatus{Environment: "dev", Completed: true, LastSuccess: now, Issuers: 4}
 	write(crlMaintenanceBase+"/status.json", last)
-	if !devCRLScheduleIdle(store, now, raw) {
+	if !crlScheduleIdle(store, now, raw) {
 		t.Fatal("fresh registry should skip signing")
 	}
-	if devCRLScheduleIdle(store, now.Add(4*24*time.Hour), raw) {
+	if crlScheduleIdle(store, now.Add(4*24*time.Hour), raw) {
 		t.Fatal("did not schedule renewal at 48 hours")
 	}
 	last.Completed = false
 	write(crlMaintenanceBase+"/status.json", last)
-	if devCRLScheduleIdle(store, now, raw) {
+	if crlScheduleIdle(store, now, raw) {
 		t.Fatal("failed maintenance must resume")
 	}
 	assert(checkWatch(store, now, true, raw), "maintenance-incomplete")
@@ -96,7 +105,7 @@ func TestDevCRLWatch(t *testing.T) {
 	last.Issuers = 5
 	write(crlMaintenanceBase+"/status.json", last)
 	assert(checkWatch(store, now, true, raw), "issuer-inventory-changed")
-	if devCRLScheduleIdle(store, now, raw) {
+	if crlScheduleIdle(store, now, raw) {
 		t.Fatal("missing online issuer accepted")
 	}
 	all, _ := json.Marshal(append(roots, online))
@@ -172,8 +181,8 @@ func TestDevCRLWatchInstalledRunner(t *testing.T) {
 func TestDevCRLWatchInstall(t *testing.T) {
 	home := t.TempDir()
 	exe := filepath.Join(home, "dev & tools", "rtk-cloud")
-	path := filepath.Join(home, "Library/LaunchAgents", watchLabel+".plist")
-	if err := installDevCRLWatch(home, exe, func(string) error { return fmt.Errorf("unavailable") }); err == nil {
+	path := filepath.Join(home, "Library/LaunchAgents", watchLabelPrefix+"dev.plist")
+	if err := installCRLWatch("dev", home, exe, func(string) error { return fmt.Errorf("unavailable") }); err == nil {
 		t.Fatal("ignored launchd failure")
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -193,16 +202,16 @@ func TestDevCRLWatchInstall(t *testing.T) {
 		}
 		return nil
 	}
-	if err := installDevCRLWatch(home, exe, bootstrap); err != nil {
+	if err := installCRLWatch("dev", home, exe, bootstrap); err != nil {
 		t.Fatal(err)
 	}
-	if err := installDevCRLWatch(home, exe, bootstrap); err == nil {
+	if err := installCRLWatch("dev", home, exe, bootstrap); err == nil {
 		t.Fatal("replaced installed watch")
 	}
 	if err := bootstrap(path); err != nil {
 		t.Fatal(err)
 	}
-	for _, args := range [][]string{{"watch", "--environment", "prod"}, {"install-watch", "--environment", "staging"}, {"install", "--environment", "staging", "--use-installed-binary"}, {"status", "--environment", "dev", "--use-installed-binary"}} {
+	for _, args := range [][]string{{"watch", "--environment", "prod"}, {"install-watch", "--environment", "invalid"}, {"install", "--environment", "prod", "--use-installed-binary"}, {"status", "--environment", "dev", "--use-installed-binary"}} {
 		if runEnvironmentCRLSchedule(args) == nil {
 			t.Fatal(args)
 		}
@@ -218,10 +227,10 @@ func TestDevCRLWatchEntrypoint(t *testing.T) {
 		calls = append(calls, name+" "+strings.Join(args, " "))
 		return exec.CommandContext(ctx, "/usr/bin/true")
 	}
-	if err := devCRLWatch("install-watch", command); err != nil {
+	if err := runCRLWatch("install-watch", "dev", command); err != nil {
 		t.Fatal(err)
 	}
-	if err := devCRLWatch("watch", command); err == nil || !strings.Contains(err.Error(), "registry-unavailable") {
+	if err := runCRLWatch("watch", "dev", command); err == nil || !strings.Contains(err.Error(), "registry-unavailable") {
 		t.Fatal("missing registry hidden", err)
 	}
 	if len(calls) != 3 || !strings.HasPrefix(calls[0], "/bin/launchctl bootstrap gui/") || !strings.HasPrefix(calls[1], "/bin/launchctl print gui/") || !strings.HasPrefix(calls[2], "/usr/bin/osascript -e display notification") {
@@ -233,26 +242,26 @@ func TestDevCRLWatchEntrypoint(t *testing.T) {
 	}
 	r := maintenanceRuntime{store: store, cfg: deploymentConfig{Environment: "dev", Values: map[string]string{"CLOUD_STACK_NAME": "video-cloud-dev"}}}
 	r.commandOverride = func(ctx context.Context, input []byte, args ...string) ([]byte, error) {
-		if len(input) > 0 || args[len(args)-1] != watchSQL || !strings.Contains(strings.Join(args, " "), "default_transaction_read_only=on") {
+		if len(input) > 0 || args[len(args)-1] != fmt.Sprintf(watchSQLFormat, "dev") || !strings.Contains(strings.Join(args, " "), "default_transaction_read_only=on") {
 			t.Fatal("expected read-only registry query")
 		}
 		return nil, fmt.Errorf("no connection")
 	}
-	if idle, err := r.devCRLScheduleIdle(t.Context()); err == nil || idle {
+	if idle, err := r.crlScheduleIdle(t.Context()); err == nil || idle {
 		t.Fatal("failed query skipped maintenance")
 	}
 	r.commandOverride = func(context.Context, []byte, ...string) ([]byte, error) { return []byte("[]"), nil }
-	if idle, err := r.devCRLScheduleIdle(t.Context()); err != nil || idle {
+	if idle, err := r.crlScheduleIdle(t.Context()); err != nil || idle {
 		t.Fatal("empty inventory qualified")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if idle, err := r.devCRLScheduleIdle(ctx); err == nil || idle {
+	if idle, err := r.crlScheduleIdle(ctx); err == nil || idle {
 		t.Fatal("ignored cancellation")
 	}
-	for _, bad := range [][]string{{"dev", "mutable", strings.Repeat("a", 40)}, {"dev", "registry/app@sha256:" + strings.Repeat("a", 64), "main"}, {"staging", "registry/app@sha256:" + strings.Repeat("b", 64), strings.Repeat("a", 40)}} {
+	for _, bad := range [][]string{{"dev", "mutable", strings.Repeat("a", 40)}, {"dev", "registry/app@sha256:" + strings.Repeat("a", 64), "main"}, {"prod", "registry/app@sha256:" + strings.Repeat("b", 64), strings.Repeat("a", 40)}} {
 		err := runCRLMaintenanceCLI(t.Context(), []string{"--scheduled", "--environment", bad[0], "--image", bad[1], "--helper-revision", bad[2], "--execute", "--recover"}, io.Discard, io.Discard)
-		if err == nil || !strings.Contains(err.Error(), "pinned dev recovery") {
+		if err == nil || !strings.Contains(err.Error(), "pinned dev or staging recovery") {
 			t.Fatal(err)
 		}
 	}

@@ -13,9 +13,9 @@ import (
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
-func createApplicationFinalizeFixture(t *testing.T, environment string) (deploymentConfig, environmentCreateBootstrapPlan, environmentRelease, environmentCreateBootstrapRuntime, environmentCreateServiceCeremony, map[string]environmentCreateRegisteredIssuer, map[string]environmentCreateRegisteredIssuer, []deploymentplan.Definition) {
+func createApplicationFinalizeFixture(t *testing.T, environment string, registration ...*registrationFixtureMaterial) (deploymentConfig, environmentCreateBootstrapPlan, environmentRelease, environmentCreateBootstrapRuntime, environmentCreateServiceCeremony, map[string]environmentCreateRegisteredIssuer, map[string]environmentCreateRegisteredIssuer, []deploymentplan.Definition) {
 	t.Helper()
-	cfg, p, runtime, service := createServiceRecipeFixture(t, environment)
+	cfg, p, runtime, service := createServiceRecipeFixture(t, environment, registration...)
 	service.Root.Reference = "pki-issuers/service/" + service.Root.ID + "/v1"
 	service.Intermediate.Reference = "pki-issuers/service/" + service.Intermediate.ID + "/v1"
 	service.Root.Document["signer_reference"] = service.Root.Reference

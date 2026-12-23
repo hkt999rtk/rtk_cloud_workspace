@@ -168,22 +168,28 @@ func checkOTAStorageAccess(ctx context.Context, cfg deploymentConfig, store secr
 		return otaStartupBlocker("", "unsupported OTA storage probe")
 	}
 	if mode == "marker-v1" {
-		// Verify the exact private marker using the selected runtime identity.
-		// Qualification must never create an object to make this pass.
-		const body = "rtk-ota-readiness-v1\n"
-		key := strings.Trim(observation.Prefix, "/") + "/ota/readiness/v1.txt"
-		_, headers, err := provisionSignedObjectRequestHeaders(checker.client, target, http.MethodHead, key, nil, nil, http.Header{"X-Amz-Checksum-Mode": {"ENABLED"}})
-		if err != nil || headers.Get("Content-Length") != strconv.Itoa(len(body)) {
-			return otaStartupBlocker("", "OTA storage marker HEAD failed or size differs")
-		}
-		got, _, err := provisionSignedObjectRequestBounded(checker.client, target, http.MethodGet, key, nil, nil, nil, int64(len(body)))
-		if err != nil || string(got) != body {
-			return otaStartupBlocker("", "OTA storage marker GET failed or contents differ")
-		}
+		return verifyOTAMarker(checker.client, target, otaMarkerKey(observation.Prefix))
 	}
 	return nil
 }
 
 func validOTAProbeMode(mode string) bool {
 	return mode == "" || mode == "list" || mode == "marker-v1"
+}
+
+const otaMarkerBody = "rtk-ota-readiness-v1\n"
+
+func otaMarkerKey(prefix string) string { return strings.Trim(prefix, "/") + "/ota/readiness/v1.txt" }
+
+// Read-only for both qualification and post-create readback.
+func verifyOTAMarker(client *http.Client, target provisionObjectStore, key string) error {
+	_, headers, err := provisionSignedObjectRequestHeaders(client, target, http.MethodHead, key, nil, nil, http.Header{"X-Amz-Checksum-Mode": {"ENABLED"}})
+	if err != nil || headers.Get("Content-Length") != strconv.Itoa(len(otaMarkerBody)) {
+		return otaStartupBlocker("", "OTA storage marker HEAD failed or size differs")
+	}
+	got, _, err := provisionSignedObjectRequestBounded(client, target, http.MethodGet, key, nil, nil, nil, int64(len(otaMarkerBody)))
+	if err != nil || string(got) != otaMarkerBody {
+		return otaStartupBlocker("", "OTA storage marker GET failed or contents differ")
+	}
+	return nil
 }

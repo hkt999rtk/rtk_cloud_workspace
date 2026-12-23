@@ -50,7 +50,9 @@ func TestCreateAccountVerifierBindingPreservesOriginalCredentialAndNamespace(t *
 	}
 }
 
-func createServiceRecipeFixture(t *testing.T, environment string) (deploymentConfig, environmentCreateBootstrapPlan, environmentCreateBootstrapRuntime, environmentCreateServiceCeremony) {
+type registrationFixtureMaterial struct{ chain, key, crl string }
+
+func createServiceRecipeFixture(t *testing.T, environment string, registration ...*registrationFixtureMaterial) (deploymentConfig, environmentCreateBootstrapPlan, environmentCreateBootstrapRuntime, environmentCreateServiceCeremony) {
 	t.Helper()
 	values, _, release := completeEnvironmentRenderFixture(environment)
 	values["CLOUD_ENV_NAME"] = environment
@@ -65,6 +67,7 @@ func createServiceRecipeFixture(t *testing.T, environment string) (deploymentCon
 	if err != nil {
 		t.Fatal(err)
 	}
+	var serviceSigner *ecdsa.PrivateKey
 	makeCA := func(id, kind string, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) environmentCreateRegisteredIssuer {
 		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
@@ -75,6 +78,8 @@ func createServiceRecipeFixture(t *testing.T, environment string) (deploymentCon
 			parent = template
 			parentKey = k
 			key = k
+		} else {
+			serviceSigner = k
 		}
 		der, err := x509.CreateCertificate(rand.Reader, template, parent, &k.PublicKey, parentKey)
 		if err != nil {
@@ -102,6 +107,19 @@ func createServiceRecipeFixture(t *testing.T, environment string) (deploymentCon
 	intermediate.Document["chain_pem"] = intermediate.ChainPEM
 	intermediate.Document["trust_bundle_version"] = intermediate.BundleVersion
 	intermediate.Document["parent_issuer_id"] = root.ID
+	var rootCRL string
+	if len(registration) > 0 && registration[0] != nil {
+		m := registration[0]
+		name := "account-manager." + p.Stack + "-account-manager.svc.cluster.local"
+		leaf, private, _ := historicalTransportSignedLeaf(t, intermediate, serviceSigner, name, []string{name}, 30*time.Minute)
+		issuer, err := parseFirstCertificatePEM([]byte(intermediate.Certificate))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.chain, m.key = leaf+intermediate.Certificate+root.Certificate, private
+		m.crl = string(lkeTestCRL(t, issuer, serviceSigner, now, nil))
+		rootCRL = string(lkeTestCRL(t, cert, key, now, nil))
+	}
 	transport := makeCA("99999999-9999-4999-8999-999999999999", "root", nil, nil)
 	initial, err := renderEnvironmentCreateInitialPKIListeners(cfg, release, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", map[string]string{"PKI_OPERATOR_SIGNER_REF": "fixture-operator-key"})
 	if err != nil {
@@ -116,6 +134,9 @@ func createServiceRecipeFixture(t *testing.T, environment string) (deploymentCon
 	runtime := environmentCreateBootstrapRuntime{Backend: environmentKubernetesBackend{Store: store}, InitialListeners: initial, TransportCAPEM: transport.Certificate, TransportRootSHA256: transport.RootFingerprint, TransportTrustConfigMap: "pki-create-management-ca", TransportSecrets: map[string]string{"account-manager": "pki-create-account-manager-transport", "certissuer": "pki-create-certissuer-transport", "pki-controller": "pki-create-pki-controller-transport"}}
 	session := "33333333-3333-4333-8333-333333333333"
 	s := environmentCreateServiceCeremony{Root: root, Intermediate: intermediate, BootstrapSessionID: session, BootstrapCredentialSecret: "service-bootstrap-" + session, BootstrapCredentialNamespace: p.Stack + "-video-cloud", BootstrapCredentialNamespaces: []string{p.Stack + "-video-cloud", p.Stack + "-account-manager"}, RootCRLSecret: "pki-create-service-root-crl", RootCRLPEM: "fixture-native-root-crl", CleanupBinding: environmentBootstrapCleanupBinding{Version: 1, Environment: environment, SessionID: session, NamespaceUID: "44444444-4444-4444-8444-444444444444", SecretUID: "55555555-5555-4555-8555-555555555555", PolicySHA256: strings.Repeat("a", 64), KubernetesCA: base64.StdEncoding.EncodeToString([]byte(transport.Certificate))}}
+	if rootCRL != "" {
+		s.RootCRLPEM = rootCRL
+	}
 	return cfg, p, runtime, s
 }
 

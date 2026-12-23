@@ -4399,9 +4399,12 @@ recorded UIDs and mount before rendering, without reopening the old ceremony.
 ## Dev upgrade PKI Doctor
 
 Run `scripts/check-dev-pki.sh` to diagnose the existing dev generation independently.
-It leaves GO evidence untouched. A complete dev upgrade runs the same checks
+For staging use `scripts/deploy-environment.sh pki-doctor --environment staging`.
+Both commands leave GO evidence untouched. Dev and staging upgrades run the same checks
 after invalidating prior GO evidence and checking the execution fence, before
-compiling the plan. The six formal gates and proof readback still apply.
+compiling the plan. Staging keeps this diagnostic read-only. Automatic
+preflight maintenance remains restricted to dev. The six formal gates and
+proof readback still apply.
 
 1. Check the original OpenBao Pod owner, initialization, seal and audit writer.
    Automatic maintenance runs the normal bounded audit rotation policy once
@@ -4686,6 +4689,62 @@ Check both agents with `launchctl print gui/$(id -u)/<label>`. To retire
 the watchdog, boot out `com.rtk-cloud.crl-watch.dev` and remove its matching
 plist from `~/Library/LaunchAgents` separately. Removing the renewal schedule
 alone must leave the alarm active.
+
+### Fresh staging generation and independent CRL alerts
+
+The staging profile targets a new OpenBao generation. Keep the existing
+staging cluster, storage, identity material, schedules and evidence intact
+during preparation. Before creating a new generation, approve the cutover,
+verify backups, segregate old custody and state, and prove target absence
+using the [new deployment identity lifecycle](#new-deployment-identity-lifecycle).
+Use fresh staging identities and scoped storage keys. Never copy dev state.
+A create preflight only qualifies prerequisites.
+
+The selected configuration retains staging DNS, OAuth callbacks, the 10,000
+connection target, its colocated media bucket and dedicated OTA bucket.
+Confirm staging-specific provider quota, DNS authority, registry pulls,
+mail, OAuth and limited object-store credentials before qualification.
+The staging profile enables Account Manager handoff and the Billing inbox.
+Its 14 OpenBao owners use separate Kubernetes identities and 30-second
+leases. Like dev, the fresh profile uses one API replica per role and one
+managed MQTT broker. A second Pod sharing an owner would contend for the
+same identity lease. The 10,000 target fits the configured single-Pod
+capacity assumptions. This profile provides no replica failover for these
+roles. Scaling requires separate replica identities and lease verification.
+
+Only MQTT Foundation, Shadow Worker, OTA, Video Storage and WebRTC
+receive the worker renewal rule for CertIssuer on TCP 18445.
+
+The private OTA readiness marker tests storage only. Before finalizing a
+firmware release, provision the approved staging Ed25519 public key map in
+`VIDEO_CLOUD_OTA_TRUSTED_MANIFEST_KEYS_JSON`. An empty map rejects release
+finalization. Do not import a dev signing key.
+
+After accepted creation and consumer ACK verification, use the durable
+reviewed CLI outside the SecretStore and staging's pinned helper image and
+revision. Install only for the new generation on the designated macOS host.
+
+```bash
+"$CLI" deployment pki-doctor --environment staging --workspace "$WORKSPACE"
+"$CLI" deployment crl-schedule install --environment staging --use-installed-binary \
+  --confirm video-cloud-staging --workspace "$WORKSPACE" --image "$IMAGE" --helper-revision "$REVISION"
+```
+
+Wait for the first successful tick and inspect the staging schedule result,
+initial Root digests or completed journals and daily Doctor report. Then run
+
+```bash
+"$CLI" deployment crl-schedule install-watch --environment staging
+"$CLI" deployment crl-schedule watch --environment staging
+```
+
+Dev and staging use the same hourly runner. A healthy tick makes a single
+registry query. Before starting maintenance the runner checks live OpenBao
+custody against the selected generation. The independent 15-minute watchdog also
+alerts if the daily staging Doctor failed or its result is older than 26 hours.
+Check both `com.rtk-cloud.crl.staging` and `com.rtk-cloud.crl-watch.staging`.
+Local notifications require a logged-in host. Monitor host availability
+separately.
 
 ### Observe an already replaced bootstrap identity Pod
 

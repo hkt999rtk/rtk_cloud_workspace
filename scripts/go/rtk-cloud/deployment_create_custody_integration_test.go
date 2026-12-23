@@ -20,13 +20,24 @@ func TestCreateCustodyBootstrapAgainstRealOpenBao(t *testing.T) {
 	if os.Getenv("RTK_CUSTODY_OPENBAO_INTEGRATION") != "1" {
 		t.Skip("real isolated OpenBao fixture not selected")
 	}
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	for _, environment := range []string{"staging", "dev"} {
+		t.Run(environment, func(t *testing.T) { testCustodyAgainstRealOpenBao(t, environment) })
+	}
+}
+
+func testCustodyAgainstRealOpenBao(t *testing.T, environment string) {
+	// Docker CLI and cross-architecture execution are part of the fixture
+	// budget. No runtime credential TTL is derived from this timeout.
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
 	run := func(input []byte, args ...string) []byte {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, "docker", args...)
 		cmd.Stdin = bytes.NewReader(input)
 		raw, err := cmd.Output()
+		if ctx.Err() != nil {
+			t.Fatal("isolated OpenBao operation interrupted", args[0], ctx.Err())
+		}
 		if err != nil {
 			t.Fatalf("isolated OpenBao operation %s failed (private output suppressed)", args[0])
 		}
@@ -59,8 +70,25 @@ func TestCreateCustodyBootstrapAgainstRealOpenBao(t *testing.T) {
 	// loads that CA even for this fixture's isolated HTTP endpoint.
 	ca := testOpenBaoCAPEM(t)
 	run([]byte(ca), "exec", "-i", id, "/bin/sh", "-ec", "mkdir -p /openbao/transport; cat >/openbao/transport/ca.crt; chmod 0600 /openbao/transport/ca.crt")
-	cfg, store, backend, e, _ := createOpenBaoNativeFixture(t, "valid")
+	cfg, store, operator, artifact := createStateFixture(t, environment)
+	e, err := startEnvironmentCreateExecution(ctx, cfg, artifact, operator, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = e.Close() })
+	backend := environmentKubernetesBackend{Store: store, KubeconfigContent: []byte("private-frozen-test-kubeconfig")}
+	cfg.Values["DEPLOYMENT_PROTECTION_PROFILE"] = "standard"
 	cfg.Values["PKI_STATE_BACKEND"], cfg.Values["PKI_STATE_KV_MOUNT"], cfg.Values["PKI_STATE_LEASE_DURATION"] = "openbao", "identities", "30s"
+	other := "staging"
+	if environment == "staging" {
+		selected, err := resolveDeploymentConfig(mustWorkspaceRoot(t), environment, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.Values = selected.Values
+		other = "dev"
+	}
+	mount := cfg.Values["PKI_STATE_KV_MOUNT"]
 	if err := store.write("openbao/root-token", []byte("fixture-custody-token\n"), false); err != nil {
 		t.Fatal(err)
 	}
@@ -68,10 +96,17 @@ func TestCreateCustodyBootstrapAgainstRealOpenBao(t *testing.T) {
 	if err := store.write(caRelative, []byte(ca), true); err != nil {
 		t.Fatal(err)
 	}
-	p := environmentCreateBootstrapPlan{Environment: cfg.Environment, Stack: cfg.Values["CLOUD_STACK_NAME"]}
+	products, err := environmentCreateProductIdentityIntent(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := environmentCreateBootstrapPlan{Environment: cfg.Environment, Stack: cfg.Values["CLOUD_STACK_NAME"], ProductIdentities: products}
 	binding, err := createEnvironmentCustodyBinding(cfg, p, e.Journal.PlanSHA256, "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if environment == "staging" && (binding == nil || len(binding.Owners) != 14) {
+		t.Fatal("missing staging custody owners")
 	}
 	dir := t.TempDir()
 	tool := filepath.Join(dir, "kubectl")
@@ -102,7 +137,7 @@ exec docker exec -i "$RTK_CUSTODY_DOCKER_ID" env BAO_ADDR=http://127.0.0.1:8200 
 		t.Fatal("completed scope readback:", err)
 	}
 	// The provider itself enforces CAS, including for a root caller.
-	if exec.CommandContext(ctx, "docker", "exec", id, "env", "BAO_ADDR=http://127.0.0.1:8200", "BAO_TOKEN=fixture-custody-token", "bao", "kv", "put", "identities/no-cas", "value=fixture").Run() == nil {
+	if exec.CommandContext(ctx, "docker", "exec", id, "env", "BAO_ADDR=http://127.0.0.1:8200", "BAO_TOKEN=fixture-custody-token", "bao", "kv", "put", mount+"/no-cas", "value=fixture").Run() == nil {
 		t.Fatal("real KV accepted an unconditional identity write")
 	}
 	owner := binding.Owners[0]
@@ -112,14 +147,20 @@ exec docker exec -i "$RTK_CUSTODY_DOCKER_ID" env BAO_ADDR=http://127.0.0.1:8200 
 	if len(owner.Clients) == 0 {
 		t.Fatal("isolated fixture has no declared identity")
 	}
-	const write = "IFS= read -r BAO_TOKEN; export BAO_TOKEN; bao kv put -cas=0 identities/"
+	write := "IFS= read -r BAO_TOKEN; export BAO_TOKEN; bao kv put -cas=0 " + mount + "/"
 	command := write + environmentCustodyRecordKey(prefix, owner.Clients[0].StatePath) + " value=fixture"
 	run(append(bytes.Clone(token), '\n'), "exec", "-i", id, "env", "BAO_ADDR=http://127.0.0.1:8200", "/bin/sh", "-ec", command)
-	for _, key := range []string{environmentCustodyRecordKey(prefix, "/unbound/private.json"), "staging/foreign/identity"} {
+	for _, key := range []string{environmentCustodyRecordKey(prefix, "/unbound/private.json"), other + "/foreign/identity"} {
 		denied := exec.CommandContext(ctx, "docker", "exec", "-i", id, "env", "BAO_ADDR=http://127.0.0.1:8200", "/bin/sh", "-ec", write+key+" value=fixture")
 		denied.Stdin = bytes.NewReader(append(bytes.Clone(token), '\n'))
 		output, err := denied.CombinedOutput()
-		if err == nil || !bytes.Contains(output, []byte("403")) {
+		if ctx.Err() != nil {
+			t.Fatal("isolated OpenBao denial check interrupted", ctx.Err())
+		}
+		if err != nil && !bytes.Contains(output, []byte("403")) {
+			t.Fatal("OpenBao denial check failed without required HTTP 403")
+		}
+		if err == nil {
 			t.Fatal("real scoped policy did not deny an unbound private record")
 		}
 	}
@@ -127,7 +168,7 @@ exec docker exec -i "$RTK_CUSTODY_DOCKER_ID" env BAO_ADDR=http://127.0.0.1:8200 
 	readerToken := bytes.TrimSpace(run(nil, "exec", id, "env", "BAO_ADDR=http://127.0.0.1:8200", "BAO_TOKEN=fixture-custody-token", "bao", "token", "create", "-policy="+reader, "-no-default-policy", "-ttl=1m", "-field=token"))
 	readerInput := append(bytes.Clone(readerToken), '\n')
 	key := environmentCustodyRecordKey(prefix, owner.Clients[0].StatePath)
-	read := "IFS= read -r BAO_TOKEN; export BAO_TOKEN; bao kv get -field=value identities/"
+	read := "IFS= read -r BAO_TOKEN; export BAO_TOKEN; bao kv get -field=value " + mount + "/"
 	if value := run(readerInput, "exec", "-i", id, "env", "BAO_ADDR=http://127.0.0.1:8200", "/bin/sh", "-ec", read+key); strings.TrimSpace(string(value)) != "fixture" {
 		t.Fatal("real inspection policy cannot read its declared credential")
 	}
@@ -137,7 +178,13 @@ exec docker exec -i "$RTK_CUSTODY_DOCKER_ID" env BAO_ADDR=http://127.0.0.1:8200 
 		denied := exec.CommandContext(ctx, "docker", "exec", "-i", id, "env", "BAO_ADDR=http://127.0.0.1:8200", "/bin/sh", "-ec", command)
 		denied.Stdin = bytes.NewReader(readerInput)
 		output, err := denied.CombinedOutput()
-		if err == nil || !bytes.Contains(output, []byte("403")) {
+		if ctx.Err() != nil {
+			t.Fatal("isolated OpenBao denial check interrupted", ctx.Err())
+		}
+		if err != nil && !bytes.Contains(output, []byte("403")) {
+			t.Fatal("OpenBao denial check failed without required HTTP 403")
+		}
+		if err == nil {
 			t.Fatal("real inspection policy allowed mutation or unbound credential access")
 		}
 	}

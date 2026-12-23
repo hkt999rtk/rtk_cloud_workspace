@@ -87,7 +87,7 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 		},
 		PrepareStorage: prepareDeploymentMediaBucket,
 		PrepareCRLs:    prepareDevUpgradeCRLs,
-		CheckPKI:       checkDevPKI,
+		CheckPKI:       checkEnvironmentPKI,
 		Resolve:        resolveDeploymentConfig, Compile: compileEnvironmentDeployment,
 		Guard: recoveryMutationGuard,
 		Checks: func(c *compiledEnvironmentDeployment) map[string]deploymentplan.GateCheck {
@@ -663,11 +663,11 @@ func runUnifiedCompiledEnvironmentDeployment(ctx context.Context, cfg deployment
 			return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))
 		}
 	}
-	if action == "preflight" && o.Operation == "upgrade" && cfg.Environment == "dev" {
+	if action == "preflight" && o.Operation == "upgrade" && supportsPKIMaintenance(cfg.Environment) {
 		stage := "deployment.pki.doctor"
 		err := runEnvironmentProgress(ctx, out, stage, func(progressCtx context.Context) error {
 			if deps.CheckPKI == nil {
-				return errors.New("dev PKI Doctor is unavailable")
+				return errors.New("PKI Doctor is unavailable")
 			}
 			var prepare devCRLPreparation
 			if o.MaintainCRLs {
@@ -683,7 +683,7 @@ func runUnifiedCompiledEnvironmentDeployment(ctx context.Context, cfg deployment
 				stage = "deployment.crl.preflight"
 			}
 			report.Gates = []deploymentplan.GateResult{{ID: stage, Status: "FAIL", Required: true, Cause: err.Error(),
-				Next:    "inspect the listed service, lease, renewal route or issuer; run the standalone dev PKI Doctor after correction",
+				Next:    "inspect the listed service, lease, renewal route or issuer; run the standalone " + cfg.Environment + " PKI Doctor after correction",
 				Impact:  "preflight stopped before plan compilation and complete qualification",
 				Recheck: "confirm the failed condition has changed before repeating full preflight"}}
 			return emitUnifiedDeploymentReport(out, diagnostics, o.Report, *report, exitCode(1))

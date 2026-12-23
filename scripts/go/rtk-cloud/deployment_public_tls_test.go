@@ -301,7 +301,11 @@ func (s *publicTLSACMEServer) serve(w http.ResponseWriter, r *http.Request) {
 
 func publicTLSProtocolFixture(t *testing.T, selected ...deploymentConfig) (deploymentConfig, secretStore, *environmentCreateExecution, []deploymentplan.Definition, *environmentPublicTLSPlan, environmentPublicTLSOps, *publicTLSACMEServer, *normalTailE2EBackend, func(context.Context, deploymentplan.Definition) (string, error)) {
 	t.Helper()
-	cfg, store, operator, a := createStateFixture(t, "dev")
+	environment := "dev"
+	if len(selected) == 1 {
+		environment = selected[0].Environment
+	}
+	cfg, store, operator, a := createStateFixture(t, environment)
 	e, err := startEnvironmentCreateExecution(t.Context(), cfg, a, operator, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
@@ -315,7 +319,7 @@ func publicTLSProtocolFixture(t *testing.T, selected ...deploymentConfig) (deplo
 	if err = store.write("operator/env/LKE_PUBLIC_HTTPS_ACME_SERVER", []byte(server.server.URL+"/directory"), false); err != nil {
 		t.Fatal(err)
 	}
-	defs, err := decodeEnvironmentCreateManifests(lkePublicHTTPSIngressManifest(cfg.Values, "public", []lkePublicHTTPSRoute{{Host: hosts[0], Namespace: "video-cloud-dev-video-cloud", Service: "api", ServicePort: 80}, {Host: hosts[1], Namespace: "video-cloud-dev-frontend", Service: "frontend", ServicePort: 80}}, "", ""))
+	defs, err := decodeEnvironmentCreateManifests(lkePublicHTTPSIngressManifest(cfg.Values, "public", []lkePublicHTTPSRoute{{Host: hosts[0], Namespace: e.Journal.Stack + "-video-cloud", Service: "api", ServicePort: 80}, {Host: hosts[1], Namespace: e.Journal.Stack + "-frontend", Service: "frontend", ServicePort: 80}}, "", ""))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -339,13 +343,13 @@ func publicTLSProtocolFixture(t *testing.T, selected ...deploymentConfig) (deplo
 		}
 	}
 
-	bindings := environmentIdentityBindings{Environment: "dev", Stack: e.Journal.Stack, Owners: map[string]string{}}
+	bindings := environmentIdentityBindings{Environment: environment, Stack: e.Journal.Stack, Owners: map[string]string{}}
 	p, err := prepareEnvironmentPublicTLS(t.Context(), cfg, store, defs, nil, bindings)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ops := environmentPublicTLSOps{HTTP: server.server.Client(), DNS: func(deploymentConfig, map[string]string) (dnsAdapter, dnsAdapterContext, error) {
-		return dns, dnsAdapterContext{RootDomain: p.RootDomain, Values: map[string]string{"CLOUD_ENV_NAME": "dev"}}, nil
+		return dns, dnsAdapterContext{RootDomain: p.RootDomain, Values: map[string]string{"CLOUD_ENV_NAME": environment}}, nil
 	}, WaitTXT: func(ctx context.Context, _ string, value string, _ map[string]string) error {
 		if !slices.Contains(dns.values[hosts[0]], value) && !slices.Contains(dns.values[hosts[1]], value) {
 			return errors.New("TXT absent")
@@ -360,7 +364,7 @@ func publicTLSProtocolFixture(t *testing.T, selected ...deploymentConfig) (deplo
 		input := deploymentplan.Digest(d)
 		if original == nil {
 			originalInput = input
-			original, err = deploymentplan.Compile(deploymentplan.Inputs{Environment: "dev", Stack: e.Journal.Stack, Operation: "scoped", ConfigurationSHA256: deploymentplan.Digest(cfg), ReleaseSHA256: deploymentplan.Digest("formal-release"), BindingsSHA256: environmentCreateStageBindingsSHA("public-tls", []deploymentplan.Definition{d}), CreateParentSHA256: e.Journal.PlanSHA256, CreateHandoffSHA256: deploymentplan.Digest(h.Pins)}, []deploymentplan.Definition{d}, nil)
+			original, err = deploymentplan.Compile(deploymentplan.Inputs{Environment: environment, Stack: e.Journal.Stack, Operation: "scoped", ConfigurationSHA256: deploymentplan.Digest(cfg), ReleaseSHA256: deploymentplan.Digest("formal-release"), BindingsSHA256: environmentCreateStageBindingsSHA("public-tls", []deploymentplan.Definition{d}), CreateParentSHA256: e.Journal.PlanSHA256, CreateHandoffSHA256: deploymentplan.Digest(h.Pins)}, []deploymentplan.Definition{d}, nil)
 			if err != nil {
 				return "", err
 			}

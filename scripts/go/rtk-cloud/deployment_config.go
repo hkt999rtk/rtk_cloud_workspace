@@ -174,7 +174,7 @@ func runDeployment(args []string) error {
 		case "prepare-create-runtime-images":
 			return runCreateWorkloadImageForward(args[1:])
 		case "pki-doctor":
-			return runDevPKIDoctorCLI(args[1:])
+			return runPKIDoctorCLI(args[1:])
 		case "renew-crls":
 			return runCRLMaintenance(args[1:])
 		case "crl-schedule":

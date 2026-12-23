@@ -41,7 +41,7 @@ func loadCreateNormalTailExecution(ctx context.Context, cfg deploymentConfig, st
 	bad := func() (*environmentCreateExecution, error) {
 		return nil, createProviderRecoveryBlock("original completed-bootstrap execution owner is unavailable")
 	}
-	if ctx.Err() != nil || cfg.Environment != store.Environment || cfg.Environment != "dev" || cfg.Values["DEPLOYMENT_PROTECTION_PROFILE"] != "standard" || !environmentPreflightDigest.MatchString(parent) {
+	if ctx.Err() != nil || cfg.Environment != store.Environment || (cfg.Environment != "dev" && cfg.Environment != "staging") || cfg.Values["CLOUD_STACK_NAME"] != "video-cloud-"+cfg.Environment || cfg.Values["DEPLOYMENT_PROTECTION_PROFILE"] != "standard" || !environmentPreflightDigest.MatchString(parent) {
 		return bad()
 	}
 	fence := filepath.Join(store.Root, "deployment/.execution-active")

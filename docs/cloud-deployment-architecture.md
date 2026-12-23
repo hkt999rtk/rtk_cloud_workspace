@@ -1496,7 +1496,7 @@ missing publication blocks that enabled component. Installation reuses existing
 state, with no bootstrap command. The PID file, shared process namespace and
 managed readiness marker remain wired for certificate reload.
 
-The managed dev file backend starts one audit worker in the existing provider
+The managed file backend in dev and OpenBao-backed staging starts one audit worker in the provider
 container. The renderer embeds `scripts/go/rtk-cloud/dev-openbao-audit.sh` in
 the launch command and preserves the provider PID across exec. The worker uses
 the existing audit PVC and UID without API credentials or additional RBAC.
@@ -1509,7 +1509,7 @@ against the source and syncs it before removing the pending file. Failure
 leaves the source for the next tick. One lock protects the watcher and a
 second serializes maintenance. Check provider logs for `openbao-audit` errors.
 The [retention rules](deployment-secrets-governance.md#dev-openbao-audit-retention)
-apply only to dev. The offline test runs with
+apply to both profiles. The offline test runs with
 `sh scripts/go/rtk-cloud/dev-openbao-audit-test.sh` against the pinned image.
 
 The planner preserves the verified immutable StatefulSet selector, headless
@@ -1688,6 +1688,14 @@ consume that validated selected-target observation. A fresh provider GET with an
 unchanged projection retains the record; its observation timestamp is excluded
 from the plan digest. This record supplies rendering input, not storage activation
 or canary-validation evidence.
+
+With `marker-v1`, fresh storage activation journals the selected OTA marker
+key and body digest. After private bucket, limited key and canary checks,
+the create executor initializes a missing marker with a conditional private
+PUT. An existing object must match. Both activation and existing-environment
+qualification verify signed HEAD and bounded GET. Qualification never writes
+the marker.
+
 The OTA-specific candidate guard checks the formal startup policy and original
 Secret source UID/key bindings before writes. It preserves existing credential
 references, adds no manual derived setting and needs no running OTA workload or
@@ -3508,28 +3516,31 @@ actual deployment evidence are recorded separately.
 
 ### Dev upgrade PKI Doctor
 
-The [dev PKI Doctor](deployment-operations.md#dev-upgrade-pki-doctor) checks
-the existing generation before upgrade compilation. It shares the maintenance
+The shared [PKI Doctor](deployment-operations.md#dev-upgrade-pki-doctor) checks
+the existing dev or staging generation before upgrade compilation. It shares the maintenance
 runtime and the formal admission record builder. A scoped in-Pod reader checks
 one batch per owner. Images missing the reader or database configuration use
 the existing temporary admission Job with the original workload scope.
-Diagnostic responses cannot substitute for formal gate results. The dev
+Diagnostic responses cannot substitute for formal gate results. The dev and staging
 NetworkPolicy selects only enabled registration workloads in the same namespace
 for the worker renewal rule on CertIssuer TCP 18445.
 
-The dev CRL runner writes `pki-doctor-day` and replaces `pki-doctor.log` in
-`~/.config/rtk_cloud/dev/deployment/crl/schedule/`. The runner reads the UTC
-day to avoid duplicate diagnostics. Operators read the report and exit code.
+The dev and staging CRL runners write `pki-doctor-day`, `pki-doctor.log` and
+`doctor-result.json` in `~/.config/rtk_cloud/<environment>/deployment/crl/schedule/`.
+The first successful tick each UTC day invokes the diagnostic. The standalone
+Doctor has no repair callback. Operators read the log and both environments'
+watchdogs check the exit code and completion time (26 hours maximum).
+Older installations without a Doctor result contract keep their existing checks.
 A failed diagnostic cannot replay CRL maintenance or change its exit status.
 
 ### Independent dev CRL alerts
 
-On macOS the separate per-user agent `com.rtk-cloud.crl-watch.dev` runs a
+For dev and staging the separate macOS agent `com.rtk-cloud.crl-watch.<environment>` runs a
 permanently installed binary every 15 minutes and at load. It consults
-launchd, the scheduler result and success records, the dev registry (one
+launchd, the scheduler result and success records, the selected registry (one
 read-only query via the canonical Kubernetes identity), and the four offline
 Root journals. It writes `deployment/crl/watch/status.json` and retains the
-last incident at `deployment/crl/watch/last-alert.json` in the dev store,
+last incident at `deployment/crl/watch/last-alert.json` in the selected store,
 using private directories and files. The separate 0600 LaunchAgent plist
 under `~/Library/LaunchAgents/` contains no credentials. The watchdog never
 signs, acquires a deployment lease or invokes the maintenance runner. Local
@@ -3548,6 +3559,15 @@ CI helper image pinned by digest and source revision, and calls the facade hourl
 stack confirmation. Native recovery crosses expired mTLS through the qualified
 Kubernetes channel; it preserves issuer/cluster/predecessor pins and genuine
 consumer installation/ACK semantics instead of reopening bootstrap.
+
+After the read-only registry check, a dev or staging tick requiring work
+matches live OpenBao owners and ServiceAccounts to the selected generation
+before entering maintenance. On a new generation, an offline v1 CRL
+outside its renewal window has no renewal journal yet. Following signature
+validation and consumer convergence with ACKs, maintenance records its issuer
+and digest in `initial_roots` in `status.json`. The scheduler and watchdog
+accept an absent journal only for that same issuer, version and digest in the selected environment.
+A present journal always takes precedence.
 
 The maintenance engine produces and consumes
 `~/.config/rtk_cloud/<environment>/deployment/crl-maintenance/` for status,

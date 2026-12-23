@@ -51,6 +51,9 @@ type crlMaintenanceDependencies struct {
 	Converge func(context.Context, crlMaintenanceInventory, map[string]createRootCRLRecord) error
 }
 type crlMaintenanceStatus struct {
+	// Initial CRLs have no renewal journal. Only a complete convergence can
+	// attest their exact digests until the first renewal.
+	InitialRoots       map[string]string                   `json:"initial_roots,omitempty"`
 	UnconfirmedLease   *deploymentplan.LeaseOwner          `json:"unconfirmed_lease,omitempty"`
 	Environment        string                              `json:"environment"`
 	CheckedAt          time.Time                           `json:"checked_at"`
@@ -175,6 +178,7 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 	}
 	records := map[string]createRootCRLRecord{}
 	journals := map[string]crlMaintenanceJournal{}
+	initial := map[string]string{}
 	for _, item := range inventory.Issuers {
 		if err := ctx.Err(); err != nil {
 			return status, err
@@ -211,6 +215,9 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 		err := maintenanceRead(store, relative, &j)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return status, fmt.Errorf("original CRL renewal journal cannot be read: %w", err)
+		}
+		if supportsPKIMaintenance(o.Environment) && errors.Is(err, os.ErrNotExist) && !due && prior.Number == "1" {
+			initial[issuer.ID] = prior.Digest
 		}
 		resume := err == nil && !j.Completed
 		if o.ResumePublished != "" {
@@ -377,6 +384,9 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 		if status.NextExpiry.IsZero() || r.NextUpdate.Before(status.NextExpiry) {
 			status.NextExpiry = r.NextUpdate
 		}
+	}
+	if len(initial) > 0 && o.ResumePublished == "" {
+		status.InitialRoots = initial
 	}
 	status.Due = false
 	status.Completed = true

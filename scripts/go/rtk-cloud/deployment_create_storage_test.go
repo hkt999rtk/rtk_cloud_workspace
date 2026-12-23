@@ -55,7 +55,7 @@ func TestFreshCreateStorageQualificationUsesOriginalLimitedKeysReadOnly(t *testi
 }
 
 func TestFreshCreateStorageActivationRecordsActualCanariesAndCannotFakeCutover(t *testing.T) {
-	for _, mode := range []string{"valid", "public-acl", "public-policy", "policy-forbidden", "list-forbidden", "read-mismatch", "delete-not-absent", "missing-post-receipt"} {
+	for _, mode := range []string{"valid", "marker", "marker-mismatch", "marker-denied", "marker-race", "public-acl", "public-policy", "policy-forbidden", "list-forbidden", "read-mismatch", "delete-not-absent", "missing-post-receipt"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg, store, operatorSHA, artifact := createStateFixture(t, "dev")
 			execution, err := startEnvironmentCreateExecution(context.Background(), cfg, artifact, operatorSHA, time.Now().UTC())
@@ -72,6 +72,13 @@ func TestFreshCreateStorageActivationRecordsActualCanariesAndCannotFakeCutover(t
 				}
 			}
 			objects := map[string][]byte{}
+			marker := "/" + cfg.Storage.OTAFirmware.Bucket + "/" + otaMarkerKey(cfg.Storage.OTAFirmware.Prefix)
+			if mode != "valid" {
+				cfg.Values["VIDEO_CLOUD_OTA_STORAGE_PROBE"] = "marker-v1"
+			}
+			if mode == "marker-mismatch" {
+				objects[marker] = []byte("not the marker")
+			}
 			puts, deletes := 0, 0
 			s3 := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Query().Has("acl") {
@@ -101,7 +108,29 @@ func TestFreshCreateStorageActivationRecordsActualCanariesAndCannotFakeCutover(t
 					return
 				}
 				switch r.Method {
+				case http.MethodHead:
+					if r.URL.Path != marker {
+						t.Error("unexpected marker target")
+					}
+					if mode == "marker-denied" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					if data, ok := objects[marker]; ok {
+						w.Header().Set("Content-Length", fmt.Sprint(len(data)))
+					} else {
+						w.WriteHeader(http.StatusNotFound)
+					}
 				case http.MethodPut:
+					if r.URL.Path == marker {
+						if r.Header.Get("If-None-Match") != "*" || r.Header.Get("X-Amz-Acl") != "private" || mode == "marker-mismatch" || mode == "marker-denied" {
+							t.Error("unsafe marker write")
+						}
+						if mode == "marker-race" {
+							w.WriteHeader(http.StatusPreconditionFailed)
+							return
+						}
+					}
 					puts++
 					objects[r.URL.Path], _ = io.ReadAll(r.Body)
 				case http.MethodDelete:
@@ -184,7 +213,14 @@ func TestFreshCreateStorageActivationRecordsActualCanariesAndCannotFakeCutover(t
 			checker.linodeAPIRoot = os.Getenv("RTK_CLOUD_LINODE_API_ROOT")
 			checker = checker.withCheckContext(context.Background())
 			err = activateEnvironmentCreateStorageWithChecker(context.Background(), cfg, plan, receipts, store, operator, execution, checker)
-			if mode == "valid" {
+			if mode == "marker" {
+				if err != nil || puts != 3 || deletes != 2 || len(objects) != 1 || string(objects[marker]) != otaMarkerBody {
+					t.Fatalf("marker activation: %v puts=%d deletes=%d", err, puts, deletes)
+				}
+				if err := initializePrivateOTAMarker(checker.client, provisionObjectStore{bucket: cfg.Storage.OTAFirmware.Bucket, region: "us-lax", endpoint: s3.URL, accessKey: "fixture", secretKey: "fixture"}, cfg.Storage.OTAFirmware.Prefix); err != nil || puts != 3 {
+					t.Fatal("existing marker overwritten or unreadable", err)
+				}
+			} else if mode == "valid" {
 				if err != nil {
 					t.Fatal(err)
 				}

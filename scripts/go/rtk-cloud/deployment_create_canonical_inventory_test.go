@@ -25,7 +25,11 @@ func createdNativeInventoryFixture(t *testing.T, environment string, useOpenBao 
 func createdNativeInventoryFixtureWithConfiguration(t *testing.T, environment string, selected *deploymentConfig, useOpenBao ...bool) (deploymentConfig, environmentCreateBootstrapPlan, environmentRelease, environmentCreateBootstrapRuntime, environmentCreateServiceCeremony, []deploymentplan.Definition) {
 	t.Helper()
 	ctx := context.Background()
-	cfg, p, release, runtime, service, roots, intermediates, _ := createApplicationFinalizeFixture(t, environment)
+	var registration *registrationFixtureMaterial
+	if selected != nil && selected.Values["ACCOUNT_MANAGER_SERVICE_REGISTRATION_ENABLED"] == "true" {
+		registration = &registrationFixtureMaterial{}
+	}
+	cfg, p, release, runtime, service, roots, intermediates, _ := createApplicationFinalizeFixture(t, environment, registration)
 	if selected != nil {
 		cfg = *selected
 		cfg.Values, cfg.AdapterValues, cfg.AdapterResolved = appendMap(nil, selected.Values), appendMap(nil, selected.AdapterValues), appendMap(nil, selected.AdapterResolved)
@@ -67,6 +71,17 @@ func createdNativeInventoryFixtureWithConfiguration(t *testing.T, environment st
 	// All producers below belong to this selected parent generation. Earlier
 	// issuer fixtures use separate stores and must not supply runtime inputs.
 	runtime.Backend.Store, runtime.Execution = store, execution
+	if selected != nil && cfg.Values["OTA_SERVICE_REGISTRATION_ENABLED"] == "true" {
+		_, observed := otaStorageFixture(environment)
+		ota := cfg.Storage.OTAFirmware
+		observed.Bucket, observed.Region, observed.Prefix = ota.Bucket, ota.Region, ota.Prefix
+		if err := validateOTAStorageObservation(cfg, observed); err != nil {
+			t.Fatal(err)
+		}
+		if err := retainEnvironmentCreateStorageObservation(store, environmentOTAObservationPath, observed, time.Now().UTC()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if selected != nil && environmentNeedsMediaStorage(cfg) {
 		// Selected configuration uses the same allocated public media metadata
 		// as the fresh flow. The provider is read-only and entirely synthetic.
@@ -170,6 +185,21 @@ func createdNativeInventoryFixtureWithConfiguration(t *testing.T, environment st
 	core, err = configureEnvironmentCreateFinalIssuer(p, roots, intermediates, core)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if registration != nil {
+		core, err = renderEnvironmentCreateAccountRegistration(cfg, p, service, registration.chain, registration.key, registration.crl, core)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The standalone steady-state observer must see the issuer after the
+	// product enrollment phase. Exercise the real transition on synthetic
+	// definitions only, without manufacturing an enrollment receipt.
+	if selected != nil && len(p.ProductIdentities) > 0 {
+		issuer := createRecipeObject(t, core, "Deployment/"+p.Stack+"-video-cloud/certissuer")
+		if err := closeFreshProductIssuerEnrollment(issuer, p, service); err != nil {
+			t.Fatal(err)
+		}
 	}
 	transport, err := renderEnvironmentCreateTransportDefinitions(ctx, cfg, p, runtime, service, roots, intermediates, release)
 	if err != nil {
@@ -292,6 +322,12 @@ func createdNativeDependencyInventoryFixture(t *testing.T, cfg deploymentConfig,
 		t.Fatal(err)
 	}
 	operator := map[string]string{"GHCR_PULL_USERNAME": "isolated-user", "GHCR_PULL_TOKEN": "isolated-fake-gh-only", "SENDMAIL_HTTP_BEARER_TOKEN": "isolated-only-sendmail-token", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_EMAIL": "operator@example.test", "ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_PASSWORD": secrets["platform-admin"]}
+	for setting, purpose := range map[string]string{"OTA_SERVICE_REGISTRATION_ENABLED": "OTA", "VIDEO_STORAGE_SERVICE_REGISTRATION_ENABLED": "MEDIA"} {
+		if cfg.Values[setting] == "true" {
+			operator["LINODE_"+purpose+"_OBJ_ACCESS_KEY_ID"] = "isolated-" + purpose + "-access"
+			operator["LINODE_"+purpose+"_OBJ_SECRET_ACCESS_KEY"] = "isolated-" + purpose + "-secret"
+		}
+	}
 	for key, value := range operator {
 		if err := store.write("operator/env/"+key, []byte(value), false); err != nil {
 			t.Fatal(err)

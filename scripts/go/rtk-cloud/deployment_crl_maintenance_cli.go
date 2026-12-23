@@ -103,7 +103,7 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	fs.SetOutput(diagnostics)
 	environment := fs.String("environment", "", "explicit dev, staging or prod")
 	workspace := fs.String("workspace", "", "workspace checkout")
-	scheduled := fs.Bool("scheduled", false, "dev hourly tick: check registry first and run full maintenance only when needed")
+	scheduled := fs.Bool("scheduled", false, "dev or staging hourly tick: check registry first and run full maintenance only when needed")
 	execute := fs.Bool("execute", false, "renew due original offline Roots and converge actual consumers")
 	recoverExpired := fs.Bool("recover", false, "allow recovery of expired prior CRLs through native Kubernetes transport")
 	resumePublished := fs.String("resume-published", "", "converge incomplete dev journals using the specified published CRL number")
@@ -125,8 +125,8 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	if *timeout <= 0 {
 		return errors.New("--timeout must be positive")
 	}
-	if *scheduled && (*environment != "dev" || !*execute || !*recoverExpired || *resumePublished != "" || *verifyInstalled || !crlScheduleImage.MatchString(*image) || !deploymentUpgradeSHA.MatchString(*helperRevision)) {
-		return errors.New("scheduled maintenance requires pinned dev recovery")
+	if *scheduled && (!supportsPKIMaintenance(*environment) || !*execute || !*recoverExpired || *resumePublished != "" || *verifyInstalled || !crlScheduleImage.MatchString(*image) || !deploymentUpgradeSHA.MatchString(*helperRevision)) {
+		return errors.New("scheduled maintenance requires pinned dev or staging recovery")
 	}
 	if !*execute && *confirm != "" {
 		return errors.New("--confirm requires --execute")
@@ -152,13 +152,18 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 		ctx, stop := context.WithTimeout(parent, *timeout)
 		defer stop()
 		parent = ctx
-		idle, err := r.devCRLScheduleIdle(ctx)
+		idle, err := r.crlScheduleIdle(ctx)
 		if err != nil {
 			return err
 		}
 		if idle {
-			fmt.Fprintln(out, "dev CRL schedule: registry checked, no renewal due or pending")
+			fmt.Fprintln(out, cfg.Environment, "CRL schedule: registry checked, no renewal due or pending")
 			return nil
+		}
+		// Keep idle ticks to one read. Only a matching live generation can
+		// enter scheduled maintenance, including expired-CRL recovery.
+		if err := r.checkScheduledCustody(ctx); err != nil {
+			return err
 		}
 	}
 	r.resumePublished = *resumePublished

@@ -42,16 +42,20 @@ func (r *crlScheduleResult) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+func supportsPKIMaintenance(env string) bool {
+	return env == "dev" || env == "staging"
+}
+
 func runEnvironmentCRLSchedule(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: deployment crl-schedule install|status|remove --environment dev|staging|prod; macOS install-watch|watch --environment dev; install requires --workspace ABSOLUTE_PATH --confirm STACK --image CI_IMAGE@sha256:DIGEST")
+		return errors.New("usage: deployment crl-schedule install|status|remove --environment dev|staging|prod; macOS install-watch|watch --environment dev|staging; install requires --workspace ABSOLUTE_PATH --confirm STACK --image CI_IMAGE@sha256:DIGEST")
 	}
 	action := args[0]
 	if action == "watch" || action == "install-watch" {
-		if runtime.GOOS != "darwin" || len(args) != 3 || args[1] != "--environment" || args[2] != "dev" {
-			return errors.New("CRL watchdog requires macOS and --environment dev")
+		if runtime.GOOS != "darwin" || len(args) != 3 || args[1] != "--environment" || !supportsPKIMaintenance(args[2]) {
+			return errors.New("CRL watchdog requires macOS and --environment dev or staging")
 		}
-		return devCRLWatch(action, exec.CommandContext)
+		return runCRLWatch(action, args[2], exec.CommandContext)
 	}
 	if action != "install" && action != "status" && action != "remove" {
 		return fmt.Errorf("unknown CRL schedule action %q", action)
@@ -63,7 +67,7 @@ func runEnvironmentCRLSchedule(args []string) error {
 	fs.StringVar(&o.confirm, "confirm", "", "exact environment stack confirmation")
 	fs.StringVar(&o.image, "image", "", "canonical CI native helper image pinned by digest")
 	fs.StringVar(&o.helperRevision, "helper-revision", "", "immutable helper source revision; defaults to the checkout video repository HEAD at install")
-	compiled := fs.Bool("use-installed-binary", false, "use this permanent dev binary instead of rebuilding on each tick")
+	compiled := fs.Bool("use-installed-binary", false, "use this permanent dev or staging binary instead of rebuilding on each tick")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -74,8 +78,8 @@ func runEnvironmentCRLSchedule(args []string) error {
 		return errors.New("--environment must explicitly select dev, staging or prod")
 	}
 	if *compiled {
-		if action != "install" || o.environment != "dev" {
-			return errors.New("--use-installed-binary is for dev installation only")
+		if action != "install" || !supportsPKIMaintenance(o.environment) {
+			return errors.New("--use-installed-binary is for dev or staging installation only")
 		}
 		binary, err := os.Executable()
 		if err != nil {
@@ -249,6 +253,9 @@ func runEnvironmentCRLSchedule(args []string) error {
 
 	}
 	record := map[string]string{"environment": o.environment, "workspace": o.workspace, "image": o.image, "helper_revision": o.helperRevision, "stack": o.confirm, "installed_at": time.Now().UTC().Format(time.RFC3339)}
+	if supportsPKIMaintenance(o.environment) {
+		record["doctor_result"] = "doctor-result.json"
+	}
 	if o.binary != "" {
 		record["binary"] = o.binary
 	}
@@ -311,14 +318,17 @@ func renderCRLScheduleRunner(o crlScheduleOptions, store secretStore, path strin
 	// The engine owns the per-environment lock. Both schedulers serialize this
 	// one service, and manual runs enter the same engine lock.
 	renew := "/bin/bash " + shellSingleQuote(filepath.Join(o.workspace, "scripts/renew-environment-crls.sh"))
-	doctor := "/bin/bash " + shellSingleQuote(filepath.Join(o.workspace, "scripts/check-dev-pki.sh"))
+	doctor := "/bin/bash " + shellSingleQuote(filepath.Join(o.workspace, "scripts/deploy-environment.sh")) + " pki-doctor --environment " + shellSingleQuote(o.environment)
+	if supportsPKIMaintenance(o.environment) {
+		renew += " --scheduled --timeout 40m"
+	}
 	if o.binary != "" {
 		base := shellSingleQuote(o.binary) + " deployment "
 		renew = base + "renew-crls --scheduled --timeout 40m --workspace " + shellSingleQuote(o.workspace)
-		doctor = base + "pki-doctor --environment dev --workspace " + shellSingleQuote(o.workspace)
+		doctor = base + "pki-doctor --environment " + shellSingleQuote(o.environment) + " --workspace " + shellSingleQuote(o.workspace)
 	}
 	daily := ""
-	if o.environment == "dev" {
+	if supportsPKIMaintenance(o.environment) {
 		// Keep the CRL scheduler's status and exit code independent. A failed
 		// diagnostic must not replay maintenance or qualify a release.
 		daily = `rc=$?
@@ -328,6 +338,8 @@ if [[ -f "$state/pki-doctor-day" ]]; then read -r last < "$state/pki-doctor-day"
 if [[ "$day" != "$last" && "$rc" -eq 0 ]]; then
   ` + doctor + ` >"$state/pki-doctor.log.tmp.$$" 2>&1
   result=$?
+  printf '{"finished_at":"%s","exit_code":%d}\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$result" >"$state/doctor-result.json.tmp.$$" &&
+    /bin/mv "$state/doctor-result.json.tmp.$$" "$state/doctor-result.json"
   printf 'PKI Doctor exit_code=%s day=%s\n' "$result" "$day" >>"$state/pki-doctor.log.tmp.$$"
   /bin/mv "$state/pki-doctor.log.tmp.$$" "$state/pki-doctor.log" &&
     printf '%s\n' "$day" >"$state/pki-doctor-day"

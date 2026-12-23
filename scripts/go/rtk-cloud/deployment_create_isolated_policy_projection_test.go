@@ -23,13 +23,28 @@ func TestIsolatedFreshConfigurationReachesPermanentControllerRenderer(t *testing
 	}
 	workspace := writeDeploymentFixture(t, "dev", "lke")
 	selected := isolatedFreshDeploymentConfiguration(t, workspace, baseline, map[string][]byte{})
-	before := deploymentplan.Digest(selected)
 	for key, value := range baseline {
 		if environmentControllerPolicySetting(key) && value != "" && selected.Values[key] == "" {
 			t.Errorf("fresh fixture omitted selected maintained controller policy %s", key)
 		}
 	}
-	cfg, _, release, runtime, _, original := createdNativeInventoryFixtureWithConfiguration(t, "dev", &selected, true)
+	checkFreshPermanentControllerRenderer(t, selected)
+}
+
+func TestStagingFreshPermanentControllerRenderer(t *testing.T) {
+	makeIsolatedTestSecretStore(t, "staging")
+	selected, err := resolveDeploymentConfig(mustWorkspaceRoot(t), "staging", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected.RuntimeRoot = t.TempDir()
+	checkFreshPermanentControllerRenderer(t, selected)
+}
+
+func checkFreshPermanentControllerRenderer(t *testing.T, selected deploymentConfig) {
+	t.Helper()
+	before := deploymentplan.Digest(selected)
+	cfg, _, release, runtime, _, original := createdNativeInventoryFixtureWithConfiguration(t, selected.Environment, &selected, true)
 	if deploymentplan.Digest(selected) != before || deploymentplan.Digest(cfg) != before {
 		t.Fatal("native inventory fixture changed selected fresh configuration")
 	}
@@ -71,6 +86,18 @@ func TestIsolatedFreshConfigurationReachesPermanentControllerRenderer(t *testing
 	})
 	if err != nil {
 		t.Fatal("actual fresh configuration cannot render post-bootstrap normal target", err)
+	}
+	if cfg.Environment == "staging" {
+		if runtime.Custody == nil || len(runtime.Custody.Owners) != 14 {
+			t.Fatal("missing staging owners")
+		}
+		for _, owner := range runtime.Custody.Owners {
+			id := "Deployment/" + owner.Namespace + "/" + owner.ID
+			o := createRecipeObject(t, target, id)
+			if deploymentplan.Map(o["spec"])["replicas"] != float64(1) || environmentPKIPod(o)["serviceAccountName"] != owner.ServiceAccount {
+				t.Errorf("%s must have one writer using its own service account", id)
+			}
+		}
 	}
 	controller := createRecipeObject(t, target, "Deployment/"+release.Stack+"-video-cloud/pki-controller")
 	policyContainer := managedNamedField(environmentPKIPod(controller)["containers"], "pki-controller")
