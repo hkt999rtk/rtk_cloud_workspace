@@ -105,7 +105,16 @@ func activateEnvironmentCreateStorageWithChecker(ctx context.Context, cfg deploy
 	if err := qualifyEnvironmentCreateStorage(ctx, cfg, operator); err != nil {
 		return err
 	}
-	intent, _ := json.Marshal(deploymentplan.Object{"root_plan_sha256": execution.Journal.PlanSHA256, "storage": cfg.Storage, "policy": "private-acl-no-public-grants", "canary": "signed-list-put-get-delete"})
+	activation := deploymentplan.Object{"root_plan_sha256": execution.Journal.PlanSHA256, "storage": cfg.Storage, "policy": "private-acl-no-public-grants", "canary": "signed-list-put-get-delete"}
+	mode := cfg.Values["VIDEO_CLOUD_OTA_STORAGE_PROBE"]
+	if !validOTAProbeMode(mode) {
+		return createProviderBlocker("invalid VIDEO_CLOUD_OTA_STORAGE_PROBE")
+	}
+	if mode == "marker-v1" {
+		activation["ota_marker"] = otaMarkerKey(cfg.Storage.OTAFirmware.Prefix)
+		activation["ota_marker_sha256"] = environmentPreflightBytesSHA256([]byte(otaMarkerBody))
+	}
+	intent, _ := json.Marshal(activation)
 	if err := execution.BeginEntry("activate-storage", "storage", intent, time.Now().UTC()); err != nil {
 		return err
 	}
@@ -178,6 +187,14 @@ func activateEnvironmentCreateStorageWithChecker(ctx context.Context, cfg deploy
 		limited, err := checker.resolveAuthorizedStorageKey(operator["LINODE_TOKEN"], s3.accessKey, target)
 		if err != nil {
 			return createProviderBlocker("selected storage key ownership changed during actual fresh activation")
+		}
+		if target.Purpose == "ota-firmware" && mode == "marker-v1" {
+			if err := execution.Check(ctx); err != nil {
+				return err
+			}
+			if err := initializePrivateOTAMarker(checker.client, s3, target.Prefix); err != nil {
+				return err
+			}
 		}
 		item := environmentCreateStorageBucketAllocation{Key: "bucket-" + target.Purpose, NativeID: bucket.nativeID, Bucket: target.Bucket, Region: target.Region, Prefix: target.Prefix, Endpoint: s3.endpoint, EndpointType: bucket.endpointType, LimitedKeyID: limited.ID, AccessSuffix: redactAccessKey(s3.accessKey), ValidatedAt: time.Now().UTC()}
 		allocation.Buckets = append(allocation.Buckets, item)
@@ -426,4 +443,22 @@ func environmentCreateStorageAllocationAbsent(cfg deploymentConfig) error {
 		return createProviderBlocker("original fresh storage allocation evidence exists or cannot be inspected; a new creation cannot overwrite it")
 	}
 	return nil
+}
+
+// Only the journaled create executor may initialize the marker, after verifying
+// both private buckets, the exact limited key and the temporary canary.
+func initializePrivateOTAMarker(client *http.Client, s3 provisionObjectStore, prefix string) error {
+	key := otaMarkerKey(prefix)
+	_, _, err := provisionSignedObjectRequestHeaders(client, s3, http.MethodHead, key, nil, nil, nil)
+	if err != nil {
+		var absent *provisionObjectStorageHTTPError
+		if !errors.As(err, &absent) || absent.StatusCode != http.StatusNotFound {
+			return createProviderBlocker("OTA marker absence could not be verified")
+		}
+		headers := http.Header{"If-None-Match": {"*"}, "X-Amz-Acl": {"private"}}
+		if _, _, err := provisionSignedObjectRequestHeaders(client, s3, http.MethodPut, key, nil, []byte(otaMarkerBody), headers); err != nil {
+			return createProviderBlocker("conditional private OTA marker creation failed")
+		}
+	}
+	return verifyOTAMarker(client, s3, key)
 }

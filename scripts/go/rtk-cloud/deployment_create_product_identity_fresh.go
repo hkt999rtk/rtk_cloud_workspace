@@ -197,27 +197,35 @@ func freshProductEnrollmentClosedDefinitions(store secretStore, e *environmentCr
 		}
 		o := deploymentplan.Clone(r.Desired)
 		deploymentplan.Map(o["metadata"])["uid"] = uid
-		var issuer deploymentplan.Object
-		for _, raw := range certIssuerObjectList(environmentPKIPod(o)["containers"]) {
-			c := deploymentplan.Map(raw)
-			if c["name"] == "certissuer" {
-				if issuer != nil {
-					return nil, environmentCreateBootstrapBlocker("fresh issuer provisioning has ambiguous native owners")
-				}
-				issuer = c
-			}
+		if err := closeFreshProductIssuerEnrollment(o, p, s); err != nil {
+			return nil, err
 		}
-		subjects := environmentCreateServiceEnrollmentSubjects(findEnvironmentCreateDomainPolicy(p, "service"))
-		if issuer == nil || mqttFoundationEnv(issuer, "CERT_ISSUER_REGISTRY_ONLY_ENABLED") != "true" || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_CALLER") != "service:deployment-bootstrap" || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SESSION_ID") != s.BootstrapSessionID || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SUBJECTS") != strings.Join(subjects, ",") || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_ROOT_SHA256") != s.Root.RootFingerprint {
-			return nil, environmentCreateBootstrapBlocker("fresh issuer provisioning differs from its exact qualified fourteen-subject session")
-		}
-		issuer["env"] = environmentCreateServiceWithoutEnv(issuer["env"], "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_CALLER", "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SESSION_ID", "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SUBJECTS")
 		out = append(out, deploymentplan.Definition{Object: o, Phase: r.Phase})
 	}
 	if len(out) != 1 {
 		return nil, environmentCreateBootstrapBlocker("fresh issuer provisioning has no unique original native issuer")
 	}
 	return out, nil
+}
+
+// Verify the original temporary authority before projecting the permanent issuer.
+func closeFreshProductIssuerEnrollment(o deploymentplan.Object, p environmentCreateBootstrapPlan, s environmentCreateServiceCeremony) error {
+	var issuer deploymentplan.Object
+	for _, raw := range certIssuerObjectList(environmentPKIPod(o)["containers"]) {
+		c := deploymentplan.Map(raw)
+		if c["name"] == "certissuer" {
+			if issuer != nil {
+				return environmentCreateBootstrapBlocker("fresh issuer provisioning has ambiguous native owners")
+			}
+			issuer = c
+		}
+	}
+	subjects := environmentCreateServiceEnrollmentSubjects(findEnvironmentCreateDomainPolicy(p, "service"))
+	if issuer == nil || mqttFoundationEnv(issuer, "CERT_ISSUER_REGISTRY_ONLY_ENABLED") != "true" || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_CALLER") != "service:deployment-bootstrap" || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SESSION_ID") != s.BootstrapSessionID || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SUBJECTS") != strings.Join(subjects, ",") || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_ROOT_SHA256") != s.Root.RootFingerprint {
+		return environmentCreateBootstrapBlocker("fresh issuer provisioning differs from its exact qualified fourteen-subject session")
+	}
+	issuer["env"] = environmentCreateServiceWithoutEnv(issuer["env"], "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_CALLER", "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SESSION_ID", "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SUBJECTS")
+	return nil
 }
 
 // A completed fresh bootstrap is reused through its original receipt and live

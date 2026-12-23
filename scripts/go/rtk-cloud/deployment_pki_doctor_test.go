@@ -28,7 +28,9 @@ func TestPKIDoctorBeforeCompile(t *testing.T) {
 		{"dev", []string{"--maintain-crls"}, 1, true},
 		{"dev", []string{"--read-only"}, 1, false},
 		{"dev", nil, 1, false},
-		{"staging", nil, 0, false},
+		{"staging", nil, 1, false},
+		{"staging", []string{"--read-only"}, 1, false},
+		{"prod", nil, 0, false},
 	} {
 		_, deps, _ := unifiedCLIProfile(t, tc.env)
 		invoked, compiled, invalidated := 0, 0, false
@@ -287,8 +289,8 @@ func TestPKIDoctorOneOwnerCycle(t *testing.T) {
 }
 
 func TestPKIDoctorRejectsOtherTargets(t *testing.T) {
-	for _, args := range [][]string{nil, {"--environment", "staging"}, {"--environment", "prod"}, {"--environment", "dev", "--execute"}, {"--environment", "dev", "--timeout", "0s"}} {
-		if runDevPKIDoctorCLI(args) == nil {
+	for _, args := range [][]string{nil, {"--environment", "staging", "--execute"}, {"--environment", "prod"}, {"--environment", "dev", "--execute"}, {"--environment", "dev", "--timeout", "0s"}} {
+		if runPKIDoctorCLI(args) == nil {
 			t.Fatal(args)
 		}
 	}
@@ -297,7 +299,7 @@ func TestPKIDoctorRejectsOtherTargets(t *testing.T) {
 		if env == "dev" {
 			cfg.Values["CLOUD_STACK_NAME"] = "wrong"
 		}
-		if checkDevPKI(t.Context(), cfg, io.Discard, nil) == nil {
+		if checkEnvironmentPKI(t.Context(), cfg, io.Discard, nil) == nil {
 			t.Fatal("accepted mismatched target")
 		}
 	}
@@ -358,15 +360,21 @@ echo "$1"`)
 }
 
 func TestPKIDoctorPublishedServerAndSharedPod(t *testing.T) {
+	for _, environment := range []string{"dev", "staging"} {
+		t.Run(environment, func(t *testing.T) { checkPublishedServerAndSharedPod(t, environment) })
+	}
+}
+
+func checkPublishedServerAndSharedPod(t *testing.T, environment string) {
 	type M = deploymentplan.Object
-	ns := "video-cloud-dev-video-cloud"
+	ns := "video-cloud-" + environment + "-video-cloud"
 	now := time.Now().UTC()
 	digest := strings.Repeat("a", 64)
-	r := &maintenanceRuntime{cfg: deploymentConfig{Values: map[string]string{"PKI_STATE_LEASE_DURATION": "30s"}}}
+	r := &maintenanceRuntime{cfg: deploymentConfig{Environment: environment, Values: map[string]string{"PKI_STATE_LEASE_DURATION": "30s"}}}
 	binding := &environmentCustodyBinding{Generation: digest, ServiceRootSHA256: digest}
 	for _, id := range []string{"video-cloud-api-app-pki", "video-cloud-api-pki", "mqtt-pki"} {
 		t.Run(id, func(t *testing.T) {
-			prefix := "dev/" + digest + "/" + id
+			prefix := environment + "/" + digest + "/" + id
 			sub := id + "." + ns + ".svc"
 			domain := "service"
 			if id == "mqtt-pki" {

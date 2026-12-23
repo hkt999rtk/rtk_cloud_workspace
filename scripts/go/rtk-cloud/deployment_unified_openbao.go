@@ -191,7 +191,7 @@ func renderEnvironmentOpenBao(env map[string]string, binding environmentPodBindi
 		}
 	}
 	if profile.RuntimeDir != "" {
-		if env["CLOUD_ENV_NAME"] == "dev" && profile.PIDFile == "/run/openbao-pki/private/openbao.pid" {
+		if supportsPKIMaintenance(env["CLOUD_ENV_NAME"]) && env["PKI_STATE_BACKEND"] == "openbao" && profile.PIDFile == "/run/openbao-pki/private/openbao.pid" {
 			// Preserve the provider PID and start one worker on every container boot.
 			// Escape the script before Kubernetes expands the container command.
 			worker := shellQuote(strings.ReplaceAll(devOpenBaoAudit, "$", "$$"))

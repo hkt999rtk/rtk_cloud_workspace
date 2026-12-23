@@ -230,10 +230,15 @@ func TestSharedOpenBaoPreservesRotatingLocalReviewerOnlyInPrimaryContainer(t *te
 	}
 }
 
-func TestDevAuditWorkerOnlyForManagedDev(t *testing.T) {
-	for _, name := range []string{"dev", "staging"} {
+func TestAuditWorkerForManagedDevAndOpenBaoStaging(t *testing.T) {
+	for _, profile := range []struct {
+		name, backend string
+		rotate        bool
+	}{{"dev", "openbao", true}, {"staging", "pvc", false}, {"staging", "openbao", true}} {
+		name := profile.name
 		for _, managed := range []bool{false, true} {
 			env, release, live := existingFileOpenBaoFixture(name, managed)
+			env["PKI_STATE_BACKEND"] = profile.backend
 			bindings, err := observeEnvironmentBindings(name, release, live)
 			if err != nil {
 				t.Fatal(err)
@@ -246,7 +251,7 @@ func TestDevAuditWorkerOnlyForManagedDev(t *testing.T) {
 			command := certIssuerObjectList(primary["command"])[2].(string)
 			expanded := strings.ReplaceAll(command, "$$", "$")
 			has := strings.Contains(expanded, "dev-openbao-audit watch")
-			if has != (name == "dev" && managed) {
+			if has != (profile.rotate && managed) {
 				t.Fatalf("wrong worker for %s managed=%v", name, managed)
 			}
 			if has && (!strings.Contains(expanded, shellQuote(devOpenBaoAudit)) || !strings.Contains(command, `"$$$$" > /run/openbao-pki/private/openbao.pid`) || !strings.HasSuffix(command, "exec bao server -config=/openbao/config/extraconfig-from-values.hcl")) {

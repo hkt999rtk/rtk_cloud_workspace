@@ -105,6 +105,7 @@ not invent another workspace, worktree, external-disk or OS-specific location.
 | Completed expired fresh-session CRL compatibility | `deployment/create/material/<parent>/expired-bootstrap-revocation/<session>.json` is produced before the executor enables the original issuer's `allow_expired_cert_revocation` field. It binds original parent/session/issuer/leaf/expiry and full before/after public CRL configuration; the original parent journal records native readback. The same executor consumes both on retry, preserving all unrelated fields and reconciling a lost response without repeating a known write. It contains no private key/token and cannot authorize issuance, expiry extension or replacement identity. Directories 0700; files 0600; selected canonical environment only. |
 | Fresh issued-product session successor | `deployment/create/<parent>/bootstrap/product-identities/session-successor/<current-review>.json` is produced once by the ordinary completed same-key session-batch continuation after native admission, unchanged original five outputs and original program/installed-receipt hashes are authenticated. An interrupted publication resumes through the same producer. Historical program and producer/preparation retirement readers retain the literal original scope and birth IDs; target ACK bindings, runtime inspection, finalization and current cleanup consume the separately authenticated effective session. The record binds original/current reviews and sessions, parent/owner/generation, same Root/ICA/key/CSR and unchanged public output proofs. It does not rewrite the original program or receipt, contain private-key bytes, authorize a replacement permanent identity, or fabricate normal-tail authority. Selected canonical environment store only; directories0700/files0600. |
 | Product steady cleanup and preparation retirement | Original execution `normal-tail-stages/product-identities-<scope12>-{steady,producer-retire}.json` for continuation, or `stage-inputs/fresh-product-{steady,producer-retire}.json` for fresh create; existing stage executors produce immutable inputs and ordinary `deployment/rollback/<child-plan>/` journals. Recovery and final-target consumers authenticate original workload/preparation UIDs and actual deletion outcomes. Private identity PVCs and permanent Secrets remain; no replacement identity, receipt, authority or clock is generated. All directories 0700 and files 0600. |
+| Private OTA readiness object | Fresh activation writes `<ota-prefix>/ota/readiness/v1.txt` in the selected private OTA bucket only on confirmed absence with `If-None-Match: *`. The body is the fixed non-secret readiness string. OTA and qualification use the scoped OTA credential for reads. Existing data is never replaced. |
 | OTA allocated-bucket rendering observation | `deployment/storage/ota-render-observation.json` (formal compiler produces public selected-environment/provider/bucket/region/endpoint/type metadata plus maintained prefix, stable SHA-256 and observation time after a genuine read-only existing-bucket GET; private snapshot and OTA-only renderer consume validated metadata/hash, with observation time excluded from the plan digest; 0700 directories/0600 file, no keys, canary result or activation receipt) |
 | Selected-media rendering observation | `deployment/storage/media-render-observation.json` (formal compiler records public selected-environment/provider/bucket/region/endpoint/type metadata plus maintained prefix, stable SHA-256 and observation time after a genuine read-only existing-bucket GET; fresh creation records the same shape after authenticating its original allocation. Shared Core API/clip consumers and the independent VideoStorage renderer consume validated same-target metadata/hash when selected; ordinary qualification requires a matching fresh GET. Known preallocation bucket/region/prefix come from structured environment intent, with no guessed endpoint or future-allocation receipt. Directories 0700/files 0600, timestamp excluded from plan digest; no credentials, object-write result or lifecycle completion receipt) |
 | Provider operational state | `deployment/adapters/<adapter>/` (LKE uses `state.env` and `account.env`) |
@@ -1784,10 +1785,12 @@ Registry access. Private keys stay inside the scoped reader. The diagnostic
 reports service, subject, step, safe code and public issuer digest when known.
 Renewal logs omit raw transport errors, requests and credential material.
 
-The dev CRL runner produces the UTC marker `pki-doctor-day` for its next run
-and the latest operator report `pki-doctor.log` under
-`~/.config/rtk_cloud/dev/deployment/crl/schedule/` (directory `0700`, files
-`0600`). Neither file grants deployment authority. Standalone diagnosis does
+Dev and staging CRL runners produce the UTC marker `pki-doctor-day` for the
+next run, operator report `pki-doctor.log` and `doctor-result.json` under
+`~/.config/rtk_cloud/<environment>/deployment/crl/schedule/` (directory `0700`,
+files `0600`). Each independent watchdog reads only the diagnostic
+completion time and exit code from the result. These files grant no deployment
+authority. Standalone diagnosis does
 not create, invalidate or replace a GO proof.
 
 ### Environment CRL maintenance and host scheduling
@@ -1823,8 +1826,9 @@ All relative paths below are under
 | `deployment/crl-maintenance/helpers/<image-sha256>/publication.json`, `deployment/crl-maintenance/helpers/sources/<commit>.json` | Initial helper qualification retains verified CI publication/source/image evidence; later pinned executions revalidate it without depending on GitHub artifact retention or the current checkout revision. |
 | `deployment/crl-maintenance/helpers/<image-sha256>/pkitrust`, `pkitrust.json` | Maintenance extracts the static native installer from the qualified immutable image and retains its image/digest binding. Consumers receive verified bytes in a private temporary directory beside their original CRL state; the native installer runs as the existing container user and removes the temporary directory. This supports older images without changing workloads or exposing custody. |
 | `deployment/crl-maintenance/online/<issuer>/<prior-digest>.json` | Online maintenance records original authority/predecessor and native signed publication result; retries reconcile against the original provider and registry before installing consumers. |
-| `deployment/crl/watch/status.json`, `last-alert.json` | The independent macOS dev CRL watchdog writes its last check and latest incident, reads the previous status for reminder suppression and recovery notification, and retains the incident after recovery. Only timestamps, counts and fixed problem codes are persisted. The LaunchAgent `~/Library/LaunchAgents/com.rtk-cloud.crl-watch.dev.plist` contains only public program paths and scheduling options. |
-| `deployment/crl/schedule/installation.json`, `run.sh` | Explicit environment scheduler installation records the absolute stable checkout, environment, stack, CI image digest and source revision; the host scheduler consumes the runner and operators inspect the binding. No secret values are embedded. |
+| `deployment/crl-maintenance/status.json` field `initial_roots` | Dev and staging maintenance record only verified initial offline issuer IDs and public CRL digests after consumer ACK. The tick and independent watchdog check these against the registry when no renewal journal exists. Keep with the original generation. |
+| `deployment/crl/watch/status.json`, `last-alert.json` | The independent macOS dev or staging CRL watchdog writes its last check and latest incident, reads the previous status for reminder suppression and recovery notification, and retains the incident after recovery. Only timestamps, counts and fixed problem codes are persisted. The LaunchAgent `~/Library/LaunchAgents/com.rtk-cloud.crl-watch.<environment>.plist` contains only public program paths and scheduling options. |
+| `deployment/crl/schedule/installation.json`, `run.sh` | Explicit environment scheduler installation records the absolute stable checkout, environment, stack, CI image digest and source revision; the host scheduler consumes the runner and operators inspect the binding. The doctor_result field identifies runners required to publish a diagnostic heartbeat. No secret values are embedded. |
 | `deployment/crl/schedule/last-started.txt`, `last-result.json`, `last-success.json` | Scheduled runner records attempt start/completion/exit status and advances success only after exit 0; status inspection consumes these to expose missed and failed runs. |
 | `deployment/crl/schedule/stdout.log`, `stderr.log` | Scheduled facade and native scheduler append diagnostics; operator/status troubleshooting consumes them. Retain privately and rotate as needed. |
 
@@ -2052,8 +2056,8 @@ evidence and investigate before any further action.
 
 ## Dev OpenBao audit retention
 
-The dev file audit device keeps `log_raw=false`. Access to the audit PVC is
-restricted to the existing provider. The [dev audit worker](cloud-deployment-architecture.md#existing-openbao-configuration-baseline)
+In dev and OpenBao-backed staging the file audit device keeps `log_raw=false`. Access to the audit PVC is
+restricted to the existing provider. The [audit worker](cloud-deployment-architecture.md#existing-openbao-configuration-baseline)
 writes private gzip files under `/openbao/audit/rotated/<mtime>-<inode>.gz`.
 It removes oldest completed rotations above 24 files or at 70% volume use,
 retaining at least the newest archive. It never prunes the active file,
@@ -2061,7 +2065,7 @@ pending source, other workloads or off-volume history. If unrelated data
 keeps the volume full, investigate separately. Do not disable auditing.
 
 For incident recovery, the operator can retain an independent copy under
-`~/.config/rtk_cloud/dev/deployment/archives/openbao-audit-<incident>/`.
+`~/.config/rtk_cloud/<environment>/deployment/archives/openbao-audit-<incident>/`.
 Use the resolved environment store, directory mode 0700 and file mode 0600.
 The operator writes ordered gzip parts and `verified.json` with the Pod UID,
 inode, size, part count and SHA-256 of the original stream. Recovery readers

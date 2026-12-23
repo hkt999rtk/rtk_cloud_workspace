@@ -135,7 +135,7 @@ Registry credentials remain in the selected private environment store.
 
 An environment does not specify an LKE region, Linode type, or provider account quota. The adapter selects provider resources from the logical location and node-class resource minima. Resolved results are written only to ignored runtime evidence.
 
-`overrides/adapter.env` is reserved for reviewed provider escape hatches; it is not standard environment configuration. Keep it empty for normal dev, staging, and prod environments. The operator-confirmed provider quota lives in the private environment store:
+`overrides/adapter.env` is reserved for reviewed provider escape hatches; it is not standard environment configuration. The dev and [fresh staging](../docs/deployment-operations.md#fresh-staging-generation-and-independent-crl-alerts) profiles explicitly enable the Account Manager handoff worker and Cloud Logger Billing inbox here. Keep other overrides empty unless a profile requires them. The operator-confirmed provider quota lives in the private environment store:
 
 ```env
 # ~/.config/rtk_cloud/qa/deployment/adapters/lke/account.env

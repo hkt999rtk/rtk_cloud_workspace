@@ -621,6 +621,36 @@ func TestWorkerCertIssuerRenewalPolicy(t *testing.T) {
 	}
 }
 
+func TestCheckedInWorkerRenewalIngress(t *testing.T) {
+	workspace, err := workspaceRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, environment := range []string{"dev", "staging"} {
+		t.Run(environment, func(t *testing.T) {
+			cfg, err := resolveDeploymentConfig(workspace, environment, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ns := "video-cloud-" + environment + "-video-cloud"
+			workers := []string{"video-cloud-mqttfoundation", "video-cloud-shadowworker", "video-cloud-otaservice", "video-cloud-videostorage", "video-cloud-webrtcservice"}
+			want := environmentNativeIngressPolicy(ns, "allow-worker-certissuer-renewal", "certissuer", 18445, []deploymentplan.Object{environmentNativeNetworkPeer(ns, workers)})
+			matches := 0
+			for _, d := range environmentNativeConnectivityDefinitions(cfg.Values) {
+				if deploymentplan.ID(d.Object) == deploymentplan.ID(want.Object) {
+					matches++
+					if deploymentplan.Digest(d) != deploymentplan.Digest(want) {
+						t.Fatal("renewal ingress must be limited to the five registered workers in this namespace")
+					}
+				}
+			}
+			if matches != 1 {
+				t.Fatalf("expected one worker renewal policy, got %d", matches)
+			}
+		})
+	}
+}
+
 func TestDevRegistrationRenewalAccess(t *testing.T) {
 	env := map[string]string{"CLOUD_STACK_NAME": "example", "WORKER_CERTISSUER_RENEWAL_INGRESS_ENABLED": "true"}
 	settings := []string{"MQTT_FOUNDATION", "SHADOW_WORKER", "OTA_SERVICE", "VIDEO_STORAGE_SERVICE", "WEBRTC_SERVICE"}

@@ -19,16 +19,16 @@ import (
 )
 
 // The standalone check never enters the qualification/proof lifecycle.
-func runDevPKIDoctorCLI(args []string) error {
+func runPKIDoctorCLI(args []string) error {
 	fs := flag.NewFlagSet("deployment pki-doctor", flag.ContinueOnError)
-	env := fs.String("environment", "", "dev")
+	env := fs.String("environment", "", "dev or staging")
 	workspace := fs.String("workspace", "", "workspace checkout")
 	timeout := fs.Duration("timeout", defaultCompleteDeploymentTimeout, "overall inspection timeout")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || *env != "dev" || *timeout <= 0 {
-		return errors.New("pki-doctor requires --environment dev and a positive timeout")
+	if fs.NArg() != 0 || !supportsPKIMaintenance(*env) || *timeout <= 0 {
+		return errors.New("pki-doctor requires --environment dev or staging and a positive timeout")
 	}
 	cfg, err := resolveDeploymentConfig(*workspace, *env, "")
 	if err != nil {
@@ -41,16 +41,16 @@ func runDevPKIDoctorCLI(args []string) error {
 	if err = checkEnvironmentExecutionAvailable(ctx, cfg, "upgrade"); err != nil {
 		return err
 	}
-	return checkDevPKI(ctx, cfg, os.Stdout, nil)
+	return checkEnvironmentPKI(ctx, cfg, os.Stdout, nil)
 }
 
 type devCRLPreparation func(context.Context, deploymentConfig, io.Writer) error
 
 // No static workload inventory, new identities, or release compilation here.
 // An absent maintenance callback means observation only.
-func checkDevPKI(ctx context.Context, cfg deploymentConfig, out io.Writer, prepare devCRLPreparation) error {
-	if cfg.Environment != "dev" || cfg.Values["CLOUD_STACK_NAME"] != "video-cloud-dev" || cfg.Values["PKI_STATE_BACKEND"] != "openbao" {
-		return errors.New("PKI Doctor requires the selected dev OpenBao generation")
+func checkEnvironmentPKI(ctx context.Context, cfg deploymentConfig, out io.Writer, prepare devCRLPreparation) error {
+	if !supportsPKIMaintenance(cfg.Environment) || cfg.Environment == "staging" && prepare != nil || cfg.Values["CLOUD_STACK_NAME"] != "video-cloud-"+cfg.Environment || cfg.Values["PKI_STATE_BACKEND"] != "openbao" {
+		return errors.New("PKI Doctor requires the selected OpenBao generation and observation-only staging checks")
 	}
 	seconds, err := environmentPKIValidityWindow(cfg.Values)
 	if err != nil {
@@ -292,7 +292,7 @@ func (r *maintenanceRuntime) doctorOwner(ctx context.Context, inv doctorInventor
 	if err != nil || len(records) == 0 {
 		return problem("binding", "CREDENTIAL_PURPOSE_INVALID")
 	}
-	prefix := "dev/" + inv.generation + "/" + o.ID
+	prefix := r.cfg.Environment + "/" + inv.generation + "/" + o.ID
 	var pod, c deploymentplan.Object
 	for _, p := range inv.pods {
 		m := deploymentplan.Map(p["metadata"])
@@ -354,7 +354,7 @@ func (r *maintenanceRuntime) doctorOwner(ctx context.Context, inv doctorInventor
 		switch {
 		case lease == nil:
 			issues = append(issues, problem("lease/"+rec.Subject, "LEASE_MISSING"))
-		case doctorExportedAPIServer(o, rec, pod, c):
+		case doctorExportedAPIServer(r.cfg.Environment, o, rec, pod, c):
 			// The export writer releases this Lease. A running API serves
 			// the published Secret and must prove the admitted leaf below.
 			if exported >= 0 || holder != "" || invalid {
@@ -427,8 +427,8 @@ func (r *maintenanceRuntime) doctorOwner(ctx context.Context, inv doctorInventor
 	return errors.Join(issues...)
 }
 
-func doctorExportedAPIServer(o environmentCustodyOwnerBinding, rec environmentCustodyAdmissionRecord, pod, c deploymentplan.Object) bool {
-	if (o.ID != "video-cloud-api-pki" && o.ID != "video-cloud-api-app-pki") || o.Namespace != "video-cloud-dev-video-cloud" ||
+func doctorExportedAPIServer(environment string, o environmentCustodyOwnerBinding, rec environmentCustodyAdmissionRecord, pod, c deploymentplan.Object) bool {
+	if (o.ID != "video-cloud-api-pki" && o.ID != "video-cloud-api-app-pki") || o.Namespace != "video-cloud-"+environment+"-video-cloud" ||
 		rec.Domain != "service" || rec.Subject != o.ID+"."+o.Namespace+".svc" ||
 		mqttFoundationEnv(c, "VIDEO_CLOUD_API_TLS_CERT_PATH") != "/run/pki-server/tls.crt" || mqttFoundationEnv(c, "VIDEO_CLOUD_API_TLS_KEY_PATH") != "/run/pki-server/tls.key" {
 		return false

@@ -20,18 +20,18 @@ type preflightCRLExpiry struct {
 func (r *maintenanceRuntime) crlsNeedingMaintenance(ctx context.Context, cutoff time.Time) ([]preflightCRLExpiry, error) {
 	// Read the latest registered CRL per issuer in one PostgreSQL query. Full
 	// preflight still validates signatures, ownership and consumer evidence.
-	raw, err := r.query(ctx, "SELECT COALESCE(json_agg(json_build_object('issuer_id',i.id,'next_update',c.next_update,'digest',c.digest) ORDER BY i.id),'[]'::json) FROM pki_issuers i LEFT JOIN LATERAL (SELECT next_update,digest FROM pki_crls WHERE issuer_id=i.id ORDER BY number DESC LIMIT 1) c ON true WHERE i.environment='dev' AND i.status IN ('active','retiring')")
+	raw, err := r.queryPKIRegistry(ctx, "SELECT COALESCE(json_agg(json_build_object('issuer_id',i.id,'next_update',c.next_update,'digest',c.digest) ORDER BY i.id),'[]'::json) FROM pki_issuers i LEFT JOIN LATERAL (SELECT next_update,digest FROM pki_crls WHERE issuer_id=i.id ORDER BY number DESC LIMIT 1) c ON true WHERE i.environment='%s' AND i.status IN ('active','retiring')")
 	if err != nil {
 		return nil, err
 	}
 	var records []preflightCRLExpiry
 	if json.Unmarshal(raw, &records) != nil || len(records) == 0 {
-		return nil, errors.New("dev registry returned no valid active CRL inventory")
+		return nil, errors.New("selected registry returned no valid active CRL inventory")
 	}
 	var due []preflightCRLExpiry
 	for _, record := range records {
 		if !environmentBootstrapOwnerUUID.MatchString(record.Issuer) {
-			return nil, errors.New("dev CRL inventory contains an invalid issuer ID")
+			return nil, errors.New("selected CRL inventory contains an invalid issuer ID")
 		}
 		if record.NextUpdate.IsZero() {
 			return nil, fmt.Errorf("issuer %s has no registered CRL", record.Issuer)

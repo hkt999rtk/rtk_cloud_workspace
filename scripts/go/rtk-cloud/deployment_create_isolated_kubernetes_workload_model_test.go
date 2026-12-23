@@ -50,7 +50,7 @@ type isolatedKubernetesWorkloadModel struct {
 func newIsolatedKubernetesWorkloadModel(t *testing.T, cfg deploymentConfig, release environmentRelease, objects string, claims *isolatedClaimController) *isolatedKubernetesWorkloadModel {
 	t.Helper()
 	stack := cfg.Values["CLOUD_STACK_NAME"]
-	if cfg.Environment != "dev" || release.Environment != cfg.Environment || release.Stack != stack || !isolatedMigrationControllerRootValid(objects) || claims == nil || claims.objects != objects || claims.stack != stack {
+	if (cfg.Environment != "dev" && cfg.Environment != "staging") || stack != "video-cloud-"+cfg.Environment || release.Environment != cfg.Environment || release.Stack != stack || !isolatedMigrationControllerRootValid(objects) || claims == nil || claims.objects != objects || claims.stack != stack {
 		t.Fatal("exact isolated workload model inputs required")
 	}
 	m := &isolatedKubernetesWorkloadModel{objects: objects, stack: stack, claims: claims, targets: map[string]isolatedWorkloadModelTarget{}, selected: map[string]bool{}, native: map[string]bool{}, owners: map[string]isolatedWorkloadModelOwner{}}

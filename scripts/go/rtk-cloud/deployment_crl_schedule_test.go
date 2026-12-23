@@ -43,6 +43,9 @@ func TestCRLScheduleRunnerPreservesEnvironmentArgumentsAndFailure(t *testing.T) 
 			}
 			got, _ := os.ReadFile(capture)
 			want := "--environment\n" + environment + "\n--execute\n--recover\n--confirm\nstack-" + environment + "\n--image\n" + o.image + "\n--helper-revision\n" + o.helperRevision + "\n"
+			if environment == "staging" || environment == "dev" {
+				want = "--scheduled\n--timeout\n40m\n" + want
+			}
 			if string(got) != want {
 				t.Fatalf("arguments %q, want %q", got, want)
 			}
@@ -268,7 +271,7 @@ func TestPKIDoctorScheduledOnceDailyWithoutReplayingCRLs(t *testing.T) {
 		}
 	}
 	write(filepath.Join(root, "scripts/renew-environment-crls.sh"), "echo crl >> \"$RTK_CLOUD_CONFIG_ROOT/calls\"")
-	write(filepath.Join(root, "scripts/check-dev-pki.sh"), "echo doctor >> \"$RTK_CLOUD_CONFIG_ROOT/calls\"; exit 1")
+	write(filepath.Join(root, "scripts/deploy-environment.sh"), "echo doctor >> \"$RTK_CLOUD_CONFIG_ROOT/calls\"; exit 1")
 	runner := filepath.Join(dir, "run.sh")
 	write(runner, renderCRLScheduleRunner(crlScheduleOptions{workspace: root, environment: "dev"}, store, os.Getenv("PATH")))
 	for range 2 {
