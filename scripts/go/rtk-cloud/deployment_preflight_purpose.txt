@@ -25,10 +25,11 @@ Validation and results
 Provider access
   - Checks the configured media bucket; may create it if missing and
     no storage cutover is required.
-  - Dev upgrade runs PKI Doctor before compilation. It checks custody, leases
-    and CertIssuer routes, maintains the audit log and resumes published CRLs.
-    Renewal is limited to CRLs that cannot cover the upgrade window.
-  - Use --read-only to skip PKI maintenance, or scripts/check-dev-pki.sh for diagnostics only.
+  - Dev and staging upgrades run PKI Doctor before compilation. It checks
+    custody, leases, CertIssuer routes and audit health. Dev also rotates audit logs.
+  - Both resume unfinished CRL publications and renew only when coverage
+    falls short of the upgrade window or expires at its boundary.
+  - Use --read-only to skip audit rotation and CRL maintenance.
   - No data migration or credential replacement.
 
 Required inputs

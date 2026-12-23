@@ -54,29 +54,25 @@ func (r *maintenanceRuntime) crlsNeedingMaintenance(ctx context.Context, cutoff 
 	return due, nil
 }
 
-func prepareDevUpgradeCRLs(ctx context.Context, cfg deploymentConfig, out io.Writer) error {
-	if cfg.Environment != "dev" || cfg.Values["CLOUD_STACK_NAME"] != "video-cloud-dev" {
-		return errors.New("preflight CRL maintenance requires the selected dev stack")
+// Use the Doctor's frozen Kubernetes target. A private runtime copy keeps
+// maintenance helpers, the lease and its timeout local to this operation.
+func prepareUpgradeCRLs(ctx context.Context, runtime maintenanceRuntime, window time.Duration, out io.Writer) error {
+	if !managedPKITarget(runtime.cfg) || runtime.store.Environment != runtime.cfg.Environment || runtime.backend.Store != runtime.store {
+		return errors.New("preflight CRL maintenance requires the selected dev or staging OpenBao stack")
 	}
-	seconds, err := environmentPKIValidityWindow(cfg.Values)
-	if err != nil {
-		return err
+	if window <= 0 {
+		return validityWindowBlocker()
 	}
-	window := time.Duration(seconds) * time.Second
-	timeout := defaultCompleteDeploymentTimeout
+	runtime.backend.RolloutTimeout = defaultCompleteDeploymentTimeout
 	if deadline, ok := ctx.Deadline(); ok {
-		timeout = time.Until(deadline)
+		runtime.backend.RolloutTimeout = time.Until(deadline)
 	}
-	runtime, err := openCRLMaintenanceRuntime(cfg, timeout)
-	if err != nil {
-		return err
-	}
-	return ensureDevPreflightCRLCoverage(ctx, window, runtime.crlsNeedingMaintenance, func(ctx context.Context, window time.Duration) error {
-		return runConfiguredCRLMaintenance(ctx, runtime, true, true, "", "", window, out, out)
+	return ensurePreflightCRLCoverage(ctx, window, runtime.crlsNeedingMaintenance, func(ctx context.Context, window time.Duration) error {
+		return runConfiguredCRLMaintenance(ctx, &runtime, true, true, "", "", window, out, out)
 	}, out)
 }
 
-func ensureDevPreflightCRLCoverage(ctx context.Context, window time.Duration, observe func(context.Context, time.Time) ([]preflightCRLExpiry, error), renew func(context.Context, time.Duration) error, out io.Writer) error {
+func ensurePreflightCRLCoverage(ctx context.Context, window time.Duration, observe func(context.Context, time.Time) ([]preflightCRLExpiry, error), renew func(context.Context, time.Duration) error, out io.Writer) error {
 	due, err := observe(ctx, time.Now().UTC().Add(window))
 	if err != nil {
 		return fmt.Errorf("CRL window inspection failed: %w", err)

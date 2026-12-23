@@ -162,7 +162,7 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 		}
 		// Keep idle ticks to one read. Only a matching live generation can
 		// enter scheduled maintenance, including expired-CRL recovery.
-		if err := r.checkScheduledCustody(ctx); err != nil {
+		if err := r.checkMaintenanceCustody(ctx); err != nil {
 			return err
 		}
 	}
@@ -302,6 +302,10 @@ func runConfiguredCRLMaintenance(parent context.Context, r *maintenanceRuntime, 
 			}
 			if len(due) == 0 {
 				return nil
+			}
+			// Require the original managed generation before signing or resuming.
+			if err := r.checkMaintenanceCustody(ctx); err != nil {
+				return err
 			}
 		}
 	}

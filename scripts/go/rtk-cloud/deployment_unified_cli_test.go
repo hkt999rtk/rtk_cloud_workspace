@@ -119,9 +119,9 @@ func unifiedCLIProfile(t *testing.T, environment string) (*compiledEnvironmentDe
 	c := &compiledEnvironmentDeployment{Plan: plan, Configuration: deploymentConfig{Environment: environment, Values: map[string]string{"CLOUD_STACK_NAME": stack, "DEPLOYMENT_PREFLIGHT_VALIDITY_SECONDS": "1800", "DEPLOYMENT_UPGRADE_WINDOW_SECONDS": "1800", "DEPLOYMENT_PROTECTION_PROFILE": map[bool]string{true: "production", false: "standard"}[environment == "prod"]}}}
 	writes := 0
 	deps := unifiedDeploymentDependencies{
-		CheckPKI: func(ctx context.Context, cfg deploymentConfig, out io.Writer, prepare devCRLPreparation) error {
+		CheckPKI: func(ctx context.Context, cfg deploymentConfig, out io.Writer, prepare upgradeCRLPreparation) error {
 			if prepare != nil {
-				if err := prepare(ctx, cfg, out); err != nil {
+				if err := prepare(ctx, maintenanceRuntime{cfg: cfg}, 30*time.Minute, out); err != nil {
 					return errors.New("deployment.crl.preflight: " + err.Error())
 				}
 			}

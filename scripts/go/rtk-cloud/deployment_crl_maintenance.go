@@ -233,7 +233,7 @@ func executeCRLMaintenance(ctx context.Context, store secretStore, o crlMaintena
 		}
 		prepared := false
 		// An unpublished journal can still belong to scheduled maintenance.
-		// A dev upgrade should resume a published successor even when fresh.
+		// An upgrade should resume a published successor even when fresh.
 		if !due && (!resume || (!o.RenewBefore.IsZero() && prior.Digest == j.Original.Snapshot.Prior.Digest)) {
 			continue
 		}

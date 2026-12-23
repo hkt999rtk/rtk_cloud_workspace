@@ -3514,11 +3514,16 @@ expiry. The test retains the ordinary target, five product ACKs, cleanup fault
 recovery, final compiler and original closure. Synthetic native boundaries and
 actual deployment evidence are recorded separately.
 
-### Dev upgrade PKI Doctor
+### Dev and staging upgrade PKI Doctor
 
-The shared [PKI Doctor](deployment-operations.md#dev-upgrade-pki-doctor) checks
-the existing dev or staging generation before upgrade compilation. It shares the maintenance
-runtime and the formal admission record builder. A scoped in-Pod reader checks
+The shared [PKI Doctor](deployment-operations.md#dev-and-staging-upgrade-pki-doctor) checks
+the existing dev or staging generation before upgrade compilation. It shares
+the maintenance runtime and the formal admission record builder. Both complete
+upgrade wrappers use the same CRL preparation callback unless `--read-only`
+is set. Maintenance reuses the Doctor's frozen Kubernetes target and selected
+store. When coverage is short or publication is pending, the worker rechecks
+under the execution lease and validates the original generation and
+service accounts before signing or resuming publication. A scoped in-Pod reader checks
 one batch per owner. Images missing the reader or database configuration use
 the existing temporary admission Job with the original workload scope.
 Diagnostic responses cannot substitute for formal gate results. The dev and staging
