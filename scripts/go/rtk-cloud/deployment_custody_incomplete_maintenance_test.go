@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -108,6 +109,33 @@ func TestCustodyMaintenanceReadsInitializedUnfinishedCreate(t *testing.T) {
 				held, _, err := loadCreateRecoveryExecutionOwner(cfg, store, generation)
 				if err != nil {
 					t.Fatal(err)
+				}
+				// A preflight resuming an original publication already holds the execution owner.
+				r := maintenanceRuntime{cfg: cfg, store: store, createExecution: held}
+				type M = deploymentplan.Object
+				var deployments []M
+				for _, owner := range binding.Owners {
+					prefix := cfg.Environment + "/" + generation + "/" + owner.ID
+					env := environmentCreateEnv(map[string]string{
+						"PKI_STATE_BACKEND": "openbao", "PKI_ENVIRONMENT": cfg.Environment,
+						"PKI_STATE_KV_MOUNT": cfg.Values["PKI_STATE_KV_MOUNT"], "PKI_STATE_RECORD_PREFIX": prefix,
+						"PKI_STATE_OPENBAO_ROLE": environmentCustodyRoleName(prefix),
+					})
+					pod := M{"serviceAccountName": owner.ServiceAccount, "containers": []any{M{"name": owner.ID, "env": env}}}
+					deployments = append(deployments, M{"metadata": M{"namespace": owner.Namespace, "name": owner.ID}, "spec": M{"template": M{"spec": pod}}})
+				}
+				r.commandOverride = func(_ context.Context, _ []byte, args ...string) ([]byte, error) {
+					if args[0] != "get" || args[1] != "deployments" {
+						t.Fatalf("unexpected custody query %v", args)
+					}
+					return json.Marshal(M{"items": deployments})
+				}
+				if err := r.checkMaintenanceCustody(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				environmentPKIPod(deployments[0])["serviceAccountName"] = "foreign"
+				if err := r.checkMaintenanceCustody(t.Context()); err == nil {
+					t.Fatal("accepted service account drift")
 				}
 				_, err = readEnvironmentCustodyBootstrapBinding(cfg, store, generation, held)
 				if err != nil || held.Check(t.Context()) != nil {

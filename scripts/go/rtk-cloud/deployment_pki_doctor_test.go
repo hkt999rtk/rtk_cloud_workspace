@@ -29,14 +29,18 @@ func TestPKIDoctorBeforeCompile(t *testing.T) {
 		{"dev", []string{"--read-only"}, 1, false},
 		{"dev", nil, 1, false},
 		{"staging", nil, 1, false},
+		{"staging", []string{"--maintain-crls"}, 1, true},
 		{"staging", []string{"--read-only"}, 1, false},
 		{"prod", nil, 0, false},
 	} {
 		_, deps, _ := unifiedCLIProfile(t, tc.env)
 		invoked, compiled, invalidated := 0, 0, false
 		deps.InvalidateProof = func(deploymentConfig) (string, error) { invalidated = true; return "generation", nil }
-		deps.PrepareCRLs = func(context.Context, deploymentConfig, io.Writer) error { t.Fatal("unexpected signing"); return nil }
-		deps.CheckPKI = func(ctx context.Context, cfg deploymentConfig, out io.Writer, prepare devCRLPreparation) error {
+		deps.PrepareCRLs = func(context.Context, maintenanceRuntime, time.Duration, io.Writer) error {
+			t.Fatal("unexpected signing")
+			return nil
+		}
+		deps.CheckPKI = func(ctx context.Context, cfg deploymentConfig, out io.Writer, prepare upgradeCRLPreparation) error {
 			invoked++
 			if !invalidated || (prepare != nil) != tc.maintain {
 				t.Fatal("stale proof or incorrect maintenance mode")
@@ -466,14 +470,20 @@ func TestPKIDoctorStopsAtSharedFailureAndPreservesReadOnlyMode(t *testing.T) {
 		{"registry", "status check registry", "CRL_INVENTORY_FAILED"},
 		{"short", "status check registry deployments", "CRL_WINDOW_SHORT"},
 		{"maintenance", "status once check prepare", "deployment.crl.preflight: maintenance stopped"},
+		{"staging-maintenance", "status check prepare", "deployment.crl.preflight: maintenance stopped"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
-			r := &maintenanceRuntime{cfg: deploymentConfig{Environment: "dev", Values: map[string]string{"CLOUD_STACK_NAME": "video-cloud-dev"}}, store: makeIsolatedTestSecretStore(t, "dev")}
+			env := "dev"
+			if tc.mode == "staging-maintenance" {
+				env = "staging"
+			}
+			stack := "video-cloud-" + env
+			r := &maintenanceRuntime{cfg: deploymentConfig{Environment: env, Values: map[string]string{"CLOUD_STACK_NAME": stack}}, store: makeIsolatedTestSecretStore(t, env)}
 			r.readOverride = func(_ context.Context, id string) (M, error) {
 				switch id {
-				case "StatefulSet/video-cloud-dev-secrets/openbao":
+				case "StatefulSet/" + stack + "-secrets/openbao":
 					return M{"metadata": M{"name": "openbao", "uid": "s"}}, nil
-				case "Pod/video-cloud-dev-secrets/openbao-0":
+				case "Pod/" + stack + "-secrets/openbao-0":
 					return M{"metadata": M{"uid": "p", "resourceVersion": "1", "ownerReferences": []any{M{"name": "openbao", "uid": "s", "controller": true, "kind": "StatefulSet"}}}}, nil
 				}
 				t.Fatalf("unexpected read %s", id)
@@ -502,9 +512,9 @@ func TestPKIDoctorStopsAtSharedFailureAndPreservesReadOnlyMode(t *testing.T) {
 				}
 				return nil, errors.New("private-marker")
 			}
-			var prepare devCRLPreparation
-			if tc.mode == "maintenance" {
-				prepare = func(context.Context, deploymentConfig, io.Writer) error {
+			var prepare upgradeCRLPreparation
+			if tc.mode == "maintenance" || tc.mode == "staging-maintenance" {
+				prepare = func(context.Context, maintenanceRuntime, time.Duration, io.Writer) error {
 					calls = append(calls, "prepare")
 					return errors.New("maintenance stopped")
 				}

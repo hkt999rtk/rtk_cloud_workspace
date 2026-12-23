@@ -675,6 +675,31 @@ func writePrivateDeploymentReportJSON(path string, data []byte) error {
 	return nil
 }
 
+func (o deploymentCheckOptions) preflightArgs() []string {
+	forward := []string{"--environment", o.environment, "--timeout", o.timeout.String()}
+	if o.readOnlyRequested {
+		forward = append(forward, "--read-only")
+	}
+	if supportsPKIMaintenance(o.environment) && o.operation == "full-deployment" && !o.readOnlyRequested {
+		forward = append(forward, "--maintain-crls")
+	}
+	if o.operation == "create" {
+		forward = append(forward, "--operation", o.operation)
+	}
+	if o.parentPlanSHA256 != "" {
+		forward = append(forward, "--parent-plan-sha256", o.parentPlanSHA256)
+	}
+	if o.emailKeyRepairProof != "" {
+		forward = append(forward, "--email-key-repair-proof", o.emailKeyRepairProof)
+	}
+	for _, pair := range [][2]string{{"--workspace", o.workspace}, {"--environment-root", o.environmentRoot}, {"--report", o.report}} {
+		if pair[1] != "" {
+			forward = append(forward, pair[0], pair[1])
+		}
+	}
+	return forward
+}
+
 func runDeploymentCheck(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -684,28 +709,7 @@ func runDeploymentCheck(args []string) error {
 			fmt.Fprintln(os.Stderr, "error: complete preflight derives every required check and image from the CI image manifests; use credentials-check for scoped provider checks")
 			return exitCode(2)
 		}
-		forward := []string{"--environment", o.environment, "--timeout", o.timeout.String()}
-		if o.readOnlyRequested {
-			forward = append(forward, "--read-only")
-		}
-		if o.environment == "dev" && o.operation == "full-deployment" && !o.readOnlyRequested {
-			forward = append(forward, "--maintain-crls")
-		}
-		if o.operation == "create" {
-			forward = append(forward, "--operation", o.operation)
-		}
-		if o.parentPlanSHA256 != "" {
-			forward = append(forward, "--parent-plan-sha256", o.parentPlanSHA256)
-		}
-		if o.emailKeyRepairProof != "" {
-			forward = append(forward, "--email-key-repair-proof", o.emailKeyRepairProof)
-		}
-		for _, pair := range [][2]string{{"--workspace", o.workspace}, {"--environment-root", o.environmentRoot}, {"--report", o.report}} {
-			if pair[1] != "" {
-				forward = append(forward, pair[0], pair[1])
-			}
-		}
-		return runUnifiedEnvironmentDeploymentWithDependencies(ctx, "preflight", forward, os.Stdout, os.Stderr, defaultUnifiedDeploymentDependencies())
+		return runUnifiedEnvironmentDeploymentWithDependencies(ctx, "preflight", o.preflightArgs(), os.Stdout, os.Stderr, defaultUnifiedDeploymentDependencies())
 	}
 	return runDeploymentCheckWithDependencies(ctx, args, os.Stdout, os.Stderr, defaultDeploymentCheckDependencies())
 }

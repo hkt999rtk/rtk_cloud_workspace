@@ -385,7 +385,7 @@ OpenBao or generate permanent identities.
 
 | Entry | Dispatch and responsibility |
 | --- | --- |
-| [`check-deployment-preflight.sh`](../scripts/check-deployment-preflight.sh) | Calls [`check-deployment-credentials.sh`](../scripts/check-deployment-credentials.sh) with fixed `pre-deploy` settings. The default dev complete upgrade prepares CRLs when necessary. `deployment check` dispatches the complete update to the shared v2 `preflight` CLI. Qualifies one exact plan and publishes immutable proof plus an atomic GO/NO-GO pointer. |
+| [`check-deployment-preflight.sh`](../scripts/check-deployment-preflight.sh) | Calls [`check-deployment-credentials.sh`](../scripts/check-deployment-credentials.sh) with fixed `pre-deploy` settings. Complete dev and staging upgrades prepare CRLs when necessary. `deployment check` dispatches the complete update to the shared v2 `preflight` CLI. Qualifies one exact plan and publishes immutable proof plus an atomic GO/NO-GO pointer. |
 | [`deploy-environment.sh upgrade`](../scripts/deploy-environment.sh) | Builds and runs the native `deployment upgrade` CLI. Loads the approved proof and frozen plan, verifies evidence validity before execution starts and current execution conditions, executes its resources within `--timeout`, and runs mandatory final verification and health acceptance before reporting completion. |
 | [`check-deployment-health.sh`](../scripts/check-deployment-health.sh) | Uses the common check wrapper with fixed `post-deploy`/read-only settings. Checks the current environment independently; it does not approve a future plan or finish an earlier deployment. |
 
@@ -707,7 +707,7 @@ substitute for this receipt.
 | --- | --- | --- |
 | Check tracked configuration | `deployment plan --operation upgrade` | No |
 | Check an existing-workload image upgrade | `scripts/check-deployment-preflight.sh --environment NAME --operation image-upgrade --manifest PLAN.json --image GHCR_DIGEST` | No cloud writes; validates exact candidate, CI, schema, startup and retained identity/configuration |
-| Check whether the desired deployment can proceed | `scripts/check-deployment-preflight.sh --environment NAME` | Dev complete upgrades prepare CRLs that cannot cover the upgrade window. The configured media bucket may be prepared as documented. Use `--read-only` to skip audit rotation and CRL maintenance. |
+| Check whether the desired deployment can proceed | `scripts/check-deployment-preflight.sh --environment NAME` | Complete dev and staging upgrades resume pending CRL publications and renew CRLs that cannot cover the upgrade window. The configured media bucket may be prepared as documented. Use `--read-only` to skip audit rotation and CRL maintenance. |
 | Check the health of an existing deployment | `scripts/check-deployment-health.sh --environment NAME` | No; read-only live environment checks |
 | Create a new environment | `deployment plan --operation create` -> complete preflight -> `deployment create --plan-sha256 SHA256` | Provision does |
 | Upgrade persistent staging | Reviewed plan and CI image provenance -> `deployment upgrade` (or a scoped existing-workload rollout) | Updates selected resources; never implies reset |
@@ -4396,19 +4396,20 @@ history; its presence does not select the target's active cleanup binding. The
 normal reader verifies the original namespace, Controller, immutable record,
 recorded UIDs and mount before rendering, without reopening the old ceremony.
 
-## Dev upgrade PKI Doctor
+## Dev and staging upgrade PKI Doctor
 
 Run `scripts/check-dev-pki.sh` to diagnose the existing dev generation independently.
 For staging use `scripts/deploy-environment.sh pki-doctor --environment staging`.
 Both commands leave GO evidence untouched. Dev and staging upgrades run the same checks
 after invalidating prior GO evidence and checking the execution fence, before
-compiling the plan. Staging keeps this diagnostic read-only. Automatic
-preflight maintenance remains restricted to dev. The six formal gates and
-proof readback still apply.
+compiling the plan. The complete upgrade wrapper enables CRL maintenance
+for both environments unless `--read-only` is set. Both standalone diagnostics
+remain read-only. The six formal gates and proof readback still apply.
 
 1. Check the original OpenBao Pod owner, initialization, seal and audit writer.
-   Automatic maintenance runs the normal bounded audit rotation policy once
-   and verifies the result. A shared dependency failure stops the check.
+   Automatic dev preflight also runs the bounded audit rotation policy once.
+   Staging preflight checks audit health without rotating logs. A shared
+   dependency failure stops the check.
 2. Check CRL coverage and unfinished journals as described below. Standalone
    and `--read-only` checks report issues without audit rotation or CRL maintenance.
 3. Use the generation binding to check the running owners, Pod-scoped leases,
@@ -4442,26 +4443,34 @@ proof readback still apply.
    original binding. The Doctor never bootstraps or reissues a service identity.
 
 A failed Doctor returns NO-GO before compilation. Correct the reported cause
-and run the standalone check before repeating full qualification. Reinstall the
-dev CRL schedule to enable a diagnostic after the first successful scheduled
+and run the standalone check before repeating full qualification. The installed
+CRL runner invokes this diagnostic after the first successful scheduled
 maintenance run each UTC day. Review its latest result in
-`~/.config/rtk_cloud/dev/deployment/crl/schedule/pki-doctor.log`.
+`~/.config/rtk_cloud/<environment>/deployment/crl/schedule/pki-doctor.log`.
 
 ## Environment CRL maintenance
 
-A complete dev upgrade uses one entry point:
+For a complete upgrade of an existing dev or staging OpenBao generation,
+use the shared wrapper with the selected environment. This example selects staging.
 
 ```sh
-scripts/check-deployment-preflight.sh --environment dev
+scripts/check-deployment-preflight.sh --environment staging
 ```
+
+The wrapper passes `--maintain-crls` to the underlying upgrade preflight.
+A direct invocation of the underlying CLI needs this explicit flag for
+automatic maintenance. Production, creation and image upgrades do not
+use this mode.
 
 After verifying that no deployment holds the execution lease, it reads the
 latest CRL expiry and digest for each active or retiring issuer in one read-only
 PostgreSQL query and checks the issuer's local maintenance journal. A CRL whose
 `nextUpdate` is at or before the end of `DEPLOYMENT_UPGRADE_WINDOW_SECONDS` or a
 published CRL with an unfinished journal triggers one maintenance attempt.
-Maintenance rechecks both conditions under its execution lease and reuses an
-already published CRL that covers the upgrade window. The journal completes
+Maintenance rechecks both conditions under its execution lease. When work
+remains, it verifies the original OpenBao generation and service accounts
+against the selected environment's binding before signing or resuming.
+It reuses an already published CRL that covers the upgrade window. The journal completes
 after the original consumers load and acknowledge that CRL. After convergence
 and lease release, preflight rechecks expiry and journal completion before
 running the six gates. A failed check stops before compilation and records
@@ -4470,8 +4479,8 @@ safe error code. The call's timeout covers both phases. Standalone inspection
 and scheduled maintenance retain their existing renewal leads.
 
 Use `--read-only` for qualification without automatic audit or CRL maintenance. The
-integrated mode applies to complete dev upgrades. Existing creation and
-image-upgrade entry points use their established qualification paths.
+selected environment owns its registry, signing material, journal and ACKs.
+A mismatch stops the operation without using another environment's state.
 
 `scripts/renew-environment-crls.sh --environment dev|staging|prod` is the
 maintained inspection entry for existing environments. Execution adds

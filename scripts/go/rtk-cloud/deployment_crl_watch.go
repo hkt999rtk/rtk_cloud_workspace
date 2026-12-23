@@ -37,10 +37,14 @@ func (r *maintenanceRuntime) queryPKIRegistry(ctx context.Context, queryFormat s
 	return r.query(ctx, fmt.Sprintf(queryFormat, env))
 }
 
-// The scheduler must not adopt an older PVC-based installation.
-func (r *maintenanceRuntime) checkScheduledCustody(ctx context.Context) error {
-	if !supportsPKIMaintenance(r.cfg.Environment) || r.store.Environment != r.cfg.Environment || r.cfg.Values["CLOUD_STACK_NAME"] != "video-cloud-"+r.cfg.Environment || r.cfg.Values["PKI_STATE_BACKEND"] != "openbao" {
-		return errors.New("CRL schedule requires managed OpenBao custody")
+func managedPKITarget(cfg deploymentConfig) bool {
+	return supportsPKIMaintenance(cfg.Environment) && cfg.Values["CLOUD_STACK_NAME"] == "video-cloud-"+cfg.Environment && cfg.Values["PKI_STATE_BACKEND"] == "openbao"
+}
+
+// Automatic maintenance must not adopt an older PVC-based installation.
+func (r *maintenanceRuntime) checkMaintenanceCustody(ctx context.Context) error {
+	if !managedPKITarget(r.cfg) || r.store.Environment != r.cfg.Environment {
+		return errors.New("CRL maintenance requires managed OpenBao custody")
 	}
 	deployments, err := r.doctorInventory(ctx, "deployments")
 	if err != nil {
@@ -50,13 +54,13 @@ func (r *maintenanceRuntime) checkScheduledCustody(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	binding, err := readEnvironmentCustodyBootstrapBinding(r.cfg, r.store, generation)
+	binding, err := readEnvironmentCustodyBootstrapBinding(r.cfg, r.store, generation, r.createExecution)
 	if err != nil || binding == nil || len(binding.Owners) == 0 {
-		return errors.New("CRL schedule requires the original live OpenBao generation and bootstrap binding")
+		return errors.New("CRL maintenance requires the original live OpenBao generation and bootstrap binding")
 	}
 	for _, o := range binding.Owners {
 		if source := sources[o.Namespace+"/"+o.ID]; source == nil || source["serviceAccountName"] != o.ServiceAccount {
-			return fmt.Errorf("CRL schedule: missing or mismatched original OpenBao owner %s", o.ID)
+			return fmt.Errorf("CRL maintenance: missing or mismatched original OpenBao owner %s", o.ID)
 		}
 	}
 	return nil

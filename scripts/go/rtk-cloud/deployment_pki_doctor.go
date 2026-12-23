@@ -44,13 +44,13 @@ func runPKIDoctorCLI(args []string) error {
 	return checkEnvironmentPKI(ctx, cfg, os.Stdout, nil)
 }
 
-type devCRLPreparation func(context.Context, deploymentConfig, io.Writer) error
+type upgradeCRLPreparation func(context.Context, maintenanceRuntime, time.Duration, io.Writer) error
 
 // No static workload inventory, new identities, or release compilation here.
 // An absent maintenance callback means observation only.
-func checkEnvironmentPKI(ctx context.Context, cfg deploymentConfig, out io.Writer, prepare devCRLPreparation) error {
-	if !supportsPKIMaintenance(cfg.Environment) || cfg.Environment == "staging" && prepare != nil || cfg.Values["CLOUD_STACK_NAME"] != "video-cloud-"+cfg.Environment || cfg.Values["PKI_STATE_BACKEND"] != "openbao" {
-		return errors.New("PKI Doctor requires the selected OpenBao generation and observation-only staging checks")
+func checkEnvironmentPKI(ctx context.Context, cfg deploymentConfig, out io.Writer, prepare upgradeCRLPreparation) error {
+	if !managedPKITarget(cfg) {
+		return errors.New("PKI Doctor requires the selected OpenBao generation for dev or staging")
 	}
 	seconds, err := environmentPKIValidityWindow(cfg.Values)
 	if err != nil {
@@ -67,14 +67,15 @@ func checkEnvironmentPKI(ctx context.Context, cfg deploymentConfig, out io.Write
 	return r.runPKIDoctor(ctx, time.Duration(seconds)*time.Second, out, prepare)
 }
 
-func (r *maintenanceRuntime) runPKIDoctor(ctx context.Context, window time.Duration, out io.Writer, prepare devCRLPreparation) error {
+func (r *maintenanceRuntime) runPKIDoctor(ctx context.Context, window time.Duration, out io.Writer, prepare upgradeCRLPreparation) error {
 	fmt.Fprintln(out, "PKI Doctor: checking OpenBao and audit storage")
-	if err := r.doctorOpenBao(ctx, prepare != nil); err != nil {
+	// CRL maintenance does not grant permission to rotate staging audit logs.
+	if err := r.doctorOpenBao(ctx, prepare != nil && r.cfg.Environment == "dev"); err != nil {
 		return err
 	}
 	var issues []error
 	if prepare != nil {
-		if err := prepare(ctx, r.cfg, out); err != nil {
+		if err := prepare(ctx, *r, window, out); err != nil {
 			return fmt.Errorf("deployment.crl.preflight: %w", err)
 		}
 	} else {

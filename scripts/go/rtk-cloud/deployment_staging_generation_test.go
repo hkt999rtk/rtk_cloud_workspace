@@ -115,7 +115,7 @@ func TestStagingScheduleAndIndependentWatch(t *testing.T) {
 	if due, err := r.crlsNeedingMaintenance(t.Context(), time.Now().Add(time.Hour)); err != nil || len(due) != 0 {
 		t.Fatal(due, err)
 	}
-	if err := r.checkScheduledCustody(t.Context()); err == nil {
+	if err := r.checkMaintenanceCustody(t.Context()); err == nil {
 		t.Fatal("accepted generation with no managed owners")
 	}
 	r.cfg.Environment = "dev"

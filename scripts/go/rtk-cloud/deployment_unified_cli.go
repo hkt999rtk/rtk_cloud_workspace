@@ -42,8 +42,8 @@ type unifiedDeploymentDependencies struct {
 	RequireBindings         func(*compiledEnvironmentDeployment) error
 	CheckExecutionAvailable func(context.Context, deploymentConfig, string) error
 	PrepareStorage          func(context.Context, deploymentConfig, io.Writer) error
-	PrepareCRLs             devCRLPreparation
-	CheckPKI                func(context.Context, deploymentConfig, io.Writer, devCRLPreparation) error
+	PrepareCRLs             upgradeCRLPreparation
+	CheckPKI                func(context.Context, deploymentConfig, io.Writer, upgradeCRLPreparation) error
 	Resolve                 func(string, string, string) (deploymentConfig, error)
 	Compile                 func(context.Context, deploymentConfig, string) (*compiledEnvironmentDeployment, error)
 	Checks                  func(*compiledEnvironmentDeployment) map[string]deploymentplan.GateCheck
@@ -86,7 +86,7 @@ func defaultUnifiedDeploymentDependencies() unifiedDeploymentDependencies {
 			return verifyEnvironmentPreflightBindings(c)
 		},
 		PrepareStorage: prepareDeploymentMediaBucket,
-		PrepareCRLs:    prepareDevUpgradeCRLs,
+		PrepareCRLs:    prepareUpgradeCRLs,
 		CheckPKI:       checkEnvironmentPKI,
 		Resolve:        resolveDeploymentConfig, Compile: compileEnvironmentDeployment,
 		Guard: recoveryMutationGuard,
@@ -429,7 +429,7 @@ func parseUnifiedDeploymentOptions(action string, args []string, out io.Writer) 
 	fs.StringVar(&o.Report, "report", "", "sanitized JSON report (0600)")
 	fs.DurationVar(&o.Timeout, "timeout", o.Timeout, "complete operation timeout; execution is independent of preflight evidence expiry after admission")
 	fs.DurationVar(&o.TotalTimeout, "total-timeout", 0, "explicit admitted-program total window anchored to its original admission")
-	fs.BoolVar(&o.MaintainCRLs, "maintain-crls", false, "dev upgrade preflight only: renew CRLs that cannot cover the upgrade window")
+	fs.BoolVar(&o.MaintainCRLs, "maintain-crls", false, "dev or staging upgrade preflight only: resume pending CRL publication or renew short coverage")
 	var readOnly bool
 	fs.BoolVar(&readOnly, "read-only", false, "other preflight probes are read-only; a missing configured media bucket may be created")
 	if err := fs.Parse(args); err != nil {
@@ -456,8 +456,8 @@ func parseUnifiedDeploymentOptions(action string, args []string, out io.Writer) 
 	if o.Operation != "create" && o.Operation != "upgrade" {
 		return o, errors.New("--operation must be create or upgrade")
 	}
-	if o.MaintainCRLs && (action != "preflight" || o.Operation != "upgrade" || o.Environment != "dev" || readOnly) {
-		return o, errors.New("--maintain-crls applies only to dev upgrade preflight and conflicts with --read-only")
+	if o.MaintainCRLs && (action != "preflight" || o.Operation != "upgrade" || !supportsPKIMaintenance(o.Environment) || readOnly) {
+		return o, errors.New("--maintain-crls applies only to dev or staging upgrade preflight and conflicts with --read-only")
 	}
 	if o.ParentPlanSHA256 != "" || o.EmailKeyRepairProof != "" {
 		if action != "preflight" || o.Operation != "create" || o.ParentPlanSHA256 != "" && !environmentPreflightDigest.MatchString(o.ParentPlanSHA256) {
@@ -503,7 +503,7 @@ func runUnifiedEnvironmentDeploymentWithDependencies(parent context.Context, act
 		return exitCode(2)
 	}
 	cfg, err := deps.Resolve(o.Workspace, o.Environment, o.EnvironmentRoot)
-	if err != nil {
+	if err != nil || o.MaintainCRLs && cfg.Environment != o.Environment {
 		fmt.Fprintln(diagnostics, "error: maintained deployment configuration is unavailable")
 		return exitCode(2)
 	}
@@ -669,10 +669,10 @@ func runUnifiedCompiledEnvironmentDeployment(ctx context.Context, cfg deployment
 			if deps.CheckPKI == nil {
 				return errors.New("PKI Doctor is unavailable")
 			}
-			var prepare devCRLPreparation
+			var prepare upgradeCRLPreparation
 			if o.MaintainCRLs {
 				if deps.PrepareCRLs == nil {
-					return errors.New("dev CRL maintenance adapter is unavailable")
+					return errors.New("CRL maintenance adapter is unavailable")
 				}
 				prepare = deps.PrepareCRLs
 			}

@@ -499,11 +499,13 @@ business workflows require their own acceptance checks.
 
 ### Results, artifacts and implementation boundaries
 
-- Full dev upgrade preflight checks the existing registry's CRL expirations
+- Full dev and staging upgrade preflight checks the existing registry's CRL expirations
   against the configured upgrade window before compilation. Insufficient
-  coverage triggers one qualified maintenance attempt. A failure or insufficient
+  coverage or an unfinished published journal triggers one maintenance
+  attempt under the execution lease with the original generation and owners.
+  Resume reuses a published CRL that still covers the window. A failure or insufficient
   post-maintenance coverage stops before the six formal gates as
-  `deployment.crl.preflight`. The dev PKI Doctor also checks OpenBao audit
+  `deployment.crl.preflight`. The shared PKI Doctor also checks OpenBao audit
   health, original owner leases, renewal routes and credential admission.
   Failures stop compilation under `deployment.pki.doctor`. With `--read-only`,
   the Doctor checks coverage without automatic audit or CRL maintenance.
