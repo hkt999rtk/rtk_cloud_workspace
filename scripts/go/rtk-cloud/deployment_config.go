@@ -916,6 +916,10 @@ func persistentVolumeIDsForStack(body []byte, stack string) ([]string, error) {
 }
 
 func purgeDeploymentK8s(cfg deploymentConfig) error {
+	return purgeOwnedDeploymentK8s(cfg, nil)
+}
+
+func purgeOwnedDeploymentK8s(cfg deploymentConfig, owners map[string]string) error {
 	proof, known, err := readDeploymentRemovalVolumes(cfg)
 	if err != nil {
 		return err
@@ -945,18 +949,7 @@ func purgeDeploymentK8s(cfg deploymentConfig) error {
 		return err
 	}
 	defer cleanup()
-	for _, namespace := range k8sStagingNamespaces(cfg.Values["CLOUD_STACK_NAME"]) {
-		if err := resetK8SNamespaceResources(kubeconfig, namespace); err != nil {
-			return err
-		}
-		if err := runK8SKubectl(kubeconfig, "-n", namespace, "delete", "pvc", "--all", "--ignore-not-found=true"); err != nil {
-			return err
-		}
-		if err := runK8SKubectl(kubeconfig, "delete", "namespace", namespace, "--ignore-not-found=true"); err != nil {
-			return err
-		}
-	}
-	return nil
+	return cleanupRemovalNamespaces(kubeconfig, cfg.Values["CLOUD_STACK_NAME"], cfg.Values["SUPPORT_TICKETS_ENABLED"], owners, true)
 }
 
 func validateDeploymentRemovalGeneration(cfg deploymentConfig, proof deploymentRemovalVolumes, kubeSHA256 string) error {

@@ -135,7 +135,7 @@ func archiveRemovedDeploymentGeneration(ctx context.Context, cfg deploymentConfi
 			!slices.Equal(intent.VolumeIDs, proof.VolumeIDs) || !environmentPreflightDigest.MatchString(intent.DNSOwnershipSHA) {
 			return errors.New("completed exact original generation removal is required before archive")
 		}
-		targets, ledgerSHA, kubeSHA, err := loadGenerationRemovalTargets(cfg, store, clusterID)
+		targets, ledgerSHA, kubeSHA, _, err := loadGenerationRemovalTargets(cfg, store, clusterID)
 		if err != nil {
 			return err
 		}

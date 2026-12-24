@@ -94,9 +94,9 @@ func runRemoveOriginalGeneration(args []string) error {
 	return removeOriginalGeneration(ctx, cfg, store, *clusterID, *plan)
 }
 
-func loadGenerationRemovalTargets(cfg deploymentConfig, store secretStore, clusterID string) ([]generationProviderTarget, string, string, error) {
-	fail := func(reason string) ([]generationProviderTarget, string, string, error) {
-		return nil, "", "", fmt.Errorf("original provider generation cannot be verified: %s", reason)
+func loadGenerationRemovalTargets(cfg deploymentConfig, store secretStore, clusterID string) ([]generationProviderTarget, string, string, map[string]string, error) {
+	fail := func(reason string) ([]generationProviderTarget, string, string, map[string]string, error) {
+		return nil, "", "", nil, fmt.Errorf("original provider generation cannot be verified: %s", reason)
 	}
 	var active managedTransportVolumeLedgerActive
 	if readEnvironmentPreflightJSONWithCanonical(filepath.Join(store.Root, "deployment/resources/active.json"), &active, false) != nil ||
@@ -170,7 +170,7 @@ func loadGenerationRemovalTargets(cfg deploymentConfig, store secretStore, clust
 				return fail("bucket receipt differs from the maintained storage binding for " + key)
 			}
 			if err := validateDestroyRuntimeBucket(values, receipt.Name, receipt.Region); err != nil {
-				return nil, "", "", err
+				return nil, "", "", nil, err
 			}
 			path = "/object-storage/buckets/" + url.PathEscape(receipt.Region) + "/" + url.PathEscape(receipt.Name)
 		default:
@@ -202,7 +202,7 @@ func loadGenerationRemovalTargets(cfg deploymentConfig, store secretStore, clust
 		}
 		return strings.Compare(a.path, b.path)
 	})
-	return targets, active.LedgerSHA, access.KubeSHA, nil
+	return targets, active.LedgerSHA, access.KubeSHA, ledger.Kubernetes, nil
 }
 
 func generationProviderAbsent(err error) bool {
@@ -320,7 +320,7 @@ func removeOriginalGeneration(ctx context.Context, cfg deploymentConfig, store s
 	if err := checkGenerationArchiveIdle(store); err != nil {
 		return err
 	}
-	targets, ledgerSHA, kubeSHA, err := loadGenerationRemovalTargets(cfg, store, clusterID)
+	targets, ledgerSHA, kubeSHA, owners, err := loadGenerationRemovalTargets(cfg, store, clusterID)
 	if err != nil {
 		return err
 	}
@@ -384,6 +384,34 @@ func removeOriginalGeneration(ctx context.Context, cfg deploymentConfig, store s
 	if err := validateDeploymentDNSReconciliation(ctx, cfg, readRemovalRecoveryNative, adapter); err != nil {
 		return err
 	}
+	checkScope := func(backend environmentKubernetesBackend) ([]string, error) {
+		stack := cfg.Values["CLOUD_STACK_NAME"]
+		lease, err := backend.Read(ctx, "Lease/"+stack+"-video-cloud/rtk-deployment-execution")
+		if err != nil || lease != nil {
+			return nil, errors.New("original removal requires a verified unoccupied Kubernetes execution lease")
+		}
+		if owners == nil {
+			return nil, errors.New("original namespace ownership is missing")
+		}
+		raw, err := backend.command(ctx, nil, "get", "namespaces", "-o", "json")
+		if err != nil {
+			return nil, fmt.Errorf("read original removal namespaces: %w", err)
+		}
+		expected := removalNamespaces(stack, cfg.Values["SUPPORT_TICKETS_ENABLED"])
+		observed, err := liveRemovalNamespaces(raw, stack, expected, owners)
+		if err != nil {
+			return nil, err
+		}
+		names := make([]string, len(observed))
+		for i, ns := range observed {
+			names[i] = ns.Name
+		}
+		// Only a previously admitted removal may have already removed namespaces.
+		if starting && !slices.Equal(names, expected) {
+			return nil, errors.New("original namespace inventory is incomplete before removal")
+		}
+		return names, nil
+	}
 	if plan {
 		proof, known, err := readDeploymentRemovalVolumes(cfg)
 		if err != nil || !known || proof.ClusterID != clusterID || proof.KubeSHA256 != kubeSHA {
@@ -394,9 +422,9 @@ func removeOriginalGeneration(ctx context.Context, cfg deploymentConfig, store s
 			if err != nil || hash != kubeSHA {
 				return errors.New("read-only removal plan could not verify the original Kubernetes identity")
 			}
-			lease, err := backend.Read(ctx, "Lease/"+cfg.Values["CLOUD_STACK_NAME"]+"-video-cloud/rtk-deployment-execution")
-			if err != nil || lease != nil {
-				return errors.New("read-only removal plan requires a verified unoccupied Kubernetes execution lease")
+			names, err := checkScope(backend)
+			if err != nil {
+				return err
 			}
 			raw, err := backend.command(ctx, nil, "get", "persistentvolume", "-o", "json")
 			if err != nil {
@@ -411,6 +439,7 @@ func removeOriginalGeneration(ctx context.Context, cfg deploymentConfig, store s
 					return errors.New("live persistent volume is missing from original removal ownership")
 				}
 			}
+			fmt.Printf("[VERIFIED] namespace drain order before storage cleanup: %s\n", strings.Join(names, ", "))
 		}
 		for _, target := range targets {
 			fmt.Printf("[VERIFIED] original %s %s %s\n", target.Kind, target.NativeID, target.Name)
@@ -422,9 +451,13 @@ func removeOriginalGeneration(ctx context.Context, cfg deploymentConfig, store s
 		if !clusterPresent {
 			return errors.New("original cluster disappeared before verified Kubernetes purge")
 		}
-		_, hash, err := deploymentRemovalKubeconfig(cfg)
+		backend, hash, err := deploymentRemovalKubeconfig(cfg)
 		if err != nil || hash != kubeSHA {
 			return errors.New("canonical kubeconfig differs from original create access receipt")
+		}
+		// Check ownership before creating any evidence that could admit a retry.
+		if _, err := checkScope(backend); err != nil {
+			return err
 		}
 		ids, err := deploymentPersistentVolumeIDs(cfg)
 		if err != nil {
@@ -462,19 +495,15 @@ func removeOriginalGeneration(ctx context.Context, cfg deploymentConfig, store s
 		if err != nil || hash != intent.KubeSHA256 {
 			return errors.New("original Kubernetes identity changed before removal")
 		}
-		lease, err := backend.Read(ctx, "Lease/"+cfg.Values["CLOUD_STACK_NAME"]+"-video-cloud/rtk-deployment-execution")
-		if err != nil {
+		if _, err := checkScope(backend); err != nil {
 			return err
-		}
-		if lease != nil {
-			return errors.New("original Kubernetes execution lease is occupied")
 		}
 		values := appendMap(cfg.Values, cfg.DNSValues)
 		values["CLOUD_ENV_NAME"] = cfg.Environment
 		if err := removeOwnedDNSRecords(newProvisionPaths(cfg.Workspace, cfg.RuntimeRoot, provisionOptions{}), values); err != nil {
 			return err
 		}
-		if err := purgeDeploymentK8s(cfg); err != nil {
+		if err := purgeOwnedDeploymentK8s(cfg, owners); err != nil {
 			return err
 		}
 		intent.KubernetesPurged = true

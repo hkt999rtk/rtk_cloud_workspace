@@ -39,7 +39,7 @@ func TestRemoveOriginalGenerationRejectsUnboundTargetsAndResumes(t *testing.T) {
 	foreign := true
 	edgeFailure := true
 	var calls []string
-	targets, _, _, err := loadGenerationRemovalTargets(cfg, store, clusterID)
+	targets, _, _, _, err := loadGenerationRemovalTargets(cfg, store, clusterID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,12 +109,32 @@ func TestRemoveOriginalGenerationRejectsUnboundTargetsAndResumes(t *testing.T) {
 		t.Fatal("unbound inventory reached Kubernetes", err)
 	}
 	foreign = false
+	t.Setenv("RTK_TEST_REMOVAL_LEASE", `{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"namespace":"video-cloud-dev-video-cloud","name":"rtk-deployment-execution","uid":"busy"},"spec":{"holderIdentity":"occupied"}}`)
+	blockedBeforeAdmission := func(reason string) {
+		t.Helper()
+		for _, plan := range []bool{true, false} {
+			if err := run(plan); err == nil || !strings.Contains(err.Error(), reason) || *api != 0 {
+				t.Fatalf("plan=%t expected %q before mutation: %v", plan, reason, err)
+			}
+			if _, err := os.Stat(store.Root + "/" + generationRemovalIntent); !os.IsNotExist(err) {
+				t.Fatal("blocked scope admitted removal retry", err)
+			}
+		}
+	}
+	blockedBeforeAdmission("unoccupied")
+	t.Setenv("RTK_TEST_REMOVAL_LEASE", "")
+	originalNS := os.Getenv("RTK_TEST_REMOVAL_NS")
+	t.Setenv("RTK_TEST_REMOVAL_NS", strings.Replace(originalNS, "test-"+stack+"-billing", "different-uid", 1))
+	blockedBeforeAdmission(stack + "-billing")
+	t.Setenv("RTK_TEST_REMOVAL_NS", `{"items":[]}`)
+	blockedBeforeAdmission("incomplete")
+	t.Setenv("RTK_TEST_REMOVAL_NS", originalNS)
 	if err := run(true); err != nil || *api != 0 {
 		t.Fatalf("read-only plan reached mutation or failed: %v", err)
 	}
 	planned, err := os.ReadFile(kubeLog)
-	if err != nil || !strings.Contains(string(planned), "get Lease") || !strings.Contains(string(planned), "get persistentvolume") ||
-		strings.Contains(string(planned), "delete") {
+	if err != nil || !strings.Contains(string(planned), "get Lease") || !strings.Contains(string(planned), "get persistentvolume") || !strings.Contains(string(planned), "get namespaces") ||
+		strings.Contains(string(planned), "delete") || strings.Contains(string(planned), "patch") || strings.Contains(string(planned), "apply") {
 		t.Fatal("plan did not read original Lease and volume ownership without mutation", err)
 	}
 	if err := run(false); err == nil || !strings.Contains(err.Error(), "503") {
@@ -181,6 +201,9 @@ func writeOriginalGenerationTestLedger(t *testing.T, cfg deploymentConfig, store
 	ledger := environmentCreateResourceLedger{
 		Schema: "rtk-cloud.resource-ledger/v1", Environment: "dev", Stack: stack, PlanSHA256: plan,
 		Provider: provider, Kubernetes: map[string]string{}, Volumes: []environmentCreateVolumeOwner{}, UpdatedAt: now,
+	}
+	for _, ns := range lkeNamespaces(cfg.Values) {
+		ledger.Kubernetes["Namespace//"+ns.Name] = "test-" + ns.Name
 	}
 	write("deployment/resources/"+plan+"/resources.json", ledger)
 	write("deployment/resources/active.json", managedTransportVolumeLedgerActive{

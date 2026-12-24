@@ -92,7 +92,7 @@ func TestRunRemoveK8sPreservesStorageByDefault(t *testing.T) {
 	if strings.Contains(log, "delete pvc") {
 		t.Fatalf("default reset must not delete PVCs, got:\n%s", log)
 	}
-	if !strings.Contains(log, "delete deployment,statefulset,daemonset,job,cronjob --all --ignore-not-found=true") {
+	if !strings.Contains(log, "delete deployment,statefulset,daemonset,job --all --ignore-not-found=true --cascade=foreground --wait=true") {
 		t.Fatalf("default reset should delete workload resources, got:\n%s", log)
 	}
 }
@@ -114,6 +114,7 @@ func TestRunRemoveK8sPlanPrintsCleanupScopeWithoutConfirmation(t *testing.T) {
 		"mode: destructive namespace cleanup",
 		"purge_storage: true",
 		"delete workloads, PVCs, then namespace video-cloud-staging-platform",
+		"delete workloads, PVCs, then namespace video-cloud-staging-billing",
 		"delete workloads, PVCs, then namespace video-cloud-staging-video-cloud",
 		"delete workloads, PVCs, then namespace video-cloud-staging-ingress",
 		"delete workloads, PVCs, then namespace video-cloud-staging-secrets",
@@ -139,7 +140,7 @@ func TestRunRemoveK8sPurgeStorageDeletesPVCAndNamespaces(t *testing.T) {
 	if !strings.Contains(log, "delete pvc --all --ignore-not-found=true") {
 		t.Fatalf("purge reset should delete PVCs, got:\n%s", log)
 	}
-	workloadDelete := strings.Index(log, "delete deployment,statefulset,daemonset,job,cronjob --all --ignore-not-found=true")
+	workloadDelete := strings.Index(log, "delete deployment,statefulset,daemonset,job --all --ignore-not-found=true --cascade=foreground --wait=true")
 	pvcDelete := strings.Index(log, "delete pvc --all --ignore-not-found=true")
 	if workloadDelete < 0 || pvcDelete < 0 || workloadDelete > pvcDelete {
 		t.Fatalf("purge reset should delete workloads before PVCs, got:\n%s", log)
@@ -317,6 +318,11 @@ set -euo pipefail
   done
   printf '\n'
 } >> "` + logPath + `"
+if [[ "$*" == *"get namespaces"* ]]; then
+ printf '%s' ` + shellSingleQuote(removalNamespaceFixture(t, "video-cloud-staging", false)) + `
+elif [[ "$*" == *"get pods"* ]]; then
+ printf '{"items":[]}'
+fi
 exit 0
 `
 	if err := os.WriteFile(kubectl, []byte(script), 0o755); err != nil {
