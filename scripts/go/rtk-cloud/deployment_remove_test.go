@@ -38,11 +38,34 @@ func deploymentRemovalFixture(t *testing.T, environment string, kube bool) (depl
 			t.Fatal(err)
 		}
 	}
+	t.Setenv("RTK_TEST_REMOVAL_NS", removalNamespaceFixture(t, cfg.Values["CLOUD_STACK_NAME"], cfg.Values["SUPPORT_TICKETS_ENABLED"] == "true"))
 	return cfg, store
+}
+
+func removalNamespaceFixture(t *testing.T, stack string, support bool) string {
+	t.Helper()
+	keys := []string{"platform", "billing", "account-manager", "admin", "frontend", "observability", "video-cloud", "ingress", "secrets", "logger"}
+	if support {
+		keys = append(keys, "support")
+	}
+	var items []any
+	for _, key := range keys {
+		name := stack + "-" + key
+		items = append(items, map[string]any{"metadata": map[string]string{"name": name, "uid": "test-" + name}})
+	}
+	raw, err := json.Marshal(map[string]any{"items": items})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
 }
 
 func fakeDeploymentRemovalKubectl(t *testing.T, pvJSON, failure string) string {
 	t.Helper()
+	t.Setenv("RTK_TEST_REMOVAL_PODS", `{"items":[]}`)
+	t.Setenv("RTK_TEST_REMOVAL_LEASE", "")
+	t.Setenv("RTK_TEST_REMOVAL_STOP", "")
+	t.Setenv("RTK_TEST_REMOVAL_DRIFT", "")
 	dir := t.TempDir()
 	log := filepath.Join(dir, "kubectl.log")
 	pv := filepath.Join(dir, "pv.json")
@@ -60,14 +83,30 @@ if [[ -n "${RTK_REMOVE_REPLACEMENT_SOURCE:-}" && "$*" == *"${RTK_REMOVE_REPLACEM
   cp "$RTK_REMOVE_REPLACEMENT_SOURCE" "$RTK_REMOVE_REPLACEMENT_TARGET"
 fi
 cp "$kube" ` + shellSingleQuote(log+".kube") + `
-if [[ "$*" == *"get persistentvolume"* ]]; then
+log=` + shellSingleQuote(log) + `
+if [[ "$*" == *"get namespaces"* ]]; then
+  if [[ "${RTK_TEST_REMOVAL_DRIFT}" == uid ]] && grep -q -- '-billing get pods' "$log"; then
+    printf '%s' "${RTK_TEST_REMOVAL_NS//test-video-cloud-staging-billing/replaced}"
+    exit 0
+  fi
+  printf '%s' "${RTK_TEST_REMOVAL_NS:?}"
+elif [[ "$*" == *"get persistentvolume"* ]]; then
   if [[ ` + shellSingleQuote(failure) + ` == capture ]]; then
     printf 'private-authentication-canary\n' >&2
     exit 1
   fi
   cat ` + shellSingleQuote(pv) + `
 elif [[ "$*" == *"get Lease"* ]]; then
-  exit 0
+  printf '%s' "${RTK_TEST_REMOVAL_LEASE:-}"
+elif [[ "$*" == *"-billing get pods"* ]]; then
+  if [[ "${RTK_TEST_REMOVAL_DRIFT}" == worker ]] && grep -q -- '-platform delete deployment' "$log"; then
+    printf '{"items":[{"metadata":{"name":"billing-payment-worker"}}]}'
+    exit 0
+  fi
+  if [[ "${RTK_TEST_REMOVAL_PODS:-}" == denied ]]; then exit 1; fi
+  printf '%s' "${RTK_TEST_REMOVAL_PODS:-}"
+elif [[ "$*" == *"-billing delete deployment"* && "${RTK_TEST_REMOVAL_STOP:-}" == fail ]]; then
+  exit 1
 elif [[ "$*" == *delete* && ` + shellSingleQuote(failure) + ` == purge ]]; then
   exit 1
 else
@@ -146,6 +185,32 @@ func TestDeploymentRemovalUsesCanonicalEnvironmentKubeconfig(t *testing.T) {
 				t.Fatalf("empty original volume inventory was not recorded: %v %v %v", proof.VolumeIDs, known, err)
 			}
 		})
+	}
+}
+
+func TestStagingRemovalDrainsBillingBeforeStorage(t *testing.T) {
+	cfg, _ := deploymentRemovalFixture(t, "staging", true)
+	log := fakeDeploymentRemovalKubectl(t, `{"items":[]}`, "")
+	emptyRemovalProvider(t)
+	if err := cleanupDeploymentEnvironment(cfg); err != nil {
+		t.Fatal(err)
+	}
+	calls := readTestFile(t, log)
+	billing := strings.Index(calls, "-n video-cloud-staging-billing delete deployment")
+	drained := strings.Index(calls, "-n video-cloud-staging-billing get pods")
+	platform := strings.Index(calls, "-n video-cloud-staging-platform delete deployment")
+	pvc := strings.Index(calls, " delete pvc ")
+	if billing < 0 || drained <= billing || platform <= drained || pvc <= platform {
+		t.Fatalf("unexpected stop order billing=%d drained=%d platform=%d pvc=%d", billing, drained, platform, pvc)
+	}
+	for _, ns := range lkeNamespaces(environmentCreateProviderValues(cfg)) {
+		drain := strings.Index(calls, "-n "+ns.Name+" get pods --field-selector=status.phase!=Succeeded,status.phase!=Failed")
+		if drain < 0 || drain >= pvc || strings.Count(calls, "-n "+ns.Name+" delete pvc ") != 1 {
+			t.Fatalf("incomplete drain or storage cleanup: %s", ns.Name)
+		}
+		if strings.Count(calls, "delete namespace "+ns.Name+" ") != 1 {
+			t.Fatalf("missing or repeated namespace %s", ns.Name)
+		}
 	}
 }
 
@@ -362,5 +427,95 @@ func TestDeploymentRemovalFreezesIdentityWhenCanonicalChangesDuringQuery(t *test
 			}
 			assertRemovalProviderNotCalled(t, providerLog)
 		})
+	}
+}
+
+func TestStagingRemovalBlocksOnBillingFailure(t *testing.T) {
+	for _, tc := range []struct{ name, key, value, reason string }{
+		{"foreground deletion", "RTK_TEST_REMOVAL_STOP", "fail", "stop writers"},
+		{"denied", "RTK_TEST_REMOVAL_PODS", "denied", "verify stopped writers"},
+		{"invalid", "RTK_TEST_REMOVAL_PODS", "{}", "invalid Pod inventory"},
+		{"incomplete", "RTK_TEST_REMOVAL_PODS", `{"items":[],"metadata":{"continue":"next"}}`, "invalid Pod inventory"},
+		{"running", "RTK_TEST_REMOVAL_PODS", `{"items":[{"metadata":{"name":"billing-payment-worker"},"status":{"phase":"Running"}}]}`, "not drained"},
+		{"terminating", "RTK_TEST_REMOVAL_PODS", `{"items":[{"metadata":{"deletionTimestamp":"2025-01-01T00:00:00Z","name":"payment-simulator"}}]}`, "not drained"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, _ := deploymentRemovalFixture(t, "staging", true)
+			log := fakeDeploymentRemovalKubectl(t, `{"items":[]}`, "")
+			provider := emptyRemovalProvider(t)
+			t.Setenv(tc.key, tc.value)
+			err := cleanupDeploymentEnvironment(cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.reason) || !strings.Contains(err.Error(), "video-cloud-staging-billing") {
+				t.Fatalf("unexpected failure: %v", err)
+			}
+			calls := readTestFile(t, log)
+			for _, blocked := range []string{"-platform delete", "delete namespace", "delete pvc", "delete service,", "delete configmap,"} {
+				if strings.Contains(calls, blocked) {
+					t.Fatalf("reached %s after failure", blocked)
+				}
+			}
+			assertRemovalProviderNotCalled(t, provider)
+		})
+	}
+}
+
+func TestStagingRemovalRechecksAfterDrain(t *testing.T) {
+	for _, change := range []string{"uid", "worker"} {
+		t.Run(change, func(t *testing.T) {
+			cfg, _ := deploymentRemovalFixture(t, "staging", true)
+			log := fakeDeploymentRemovalKubectl(t, `{"items":[]}`, "")
+			provider := emptyRemovalProvider(t)
+			t.Setenv("RTK_TEST_REMOVAL_DRIFT", change)
+			err := cleanupDeploymentEnvironment(cfg)
+			calls := readTestFile(t, log)
+			if err == nil || strings.Contains(calls, "delete pvc") || strings.Contains(calls, "delete namespace") || strings.Contains(calls, "delete service,") {
+				t.Fatalf("unsafe cleanup on %s drift: %v", change, err)
+			}
+			if change == "uid" && (!strings.Contains(err.Error(), "namespace identity changed") || strings.Contains(calls, "-platform delete")) {
+				t.Fatalf("namespace drift reached platform: %v", err)
+			}
+			if change == "worker" && (!strings.Contains(err.Error(), "not drained") || !strings.Contains(calls, "-platform delete deployment")) {
+				t.Fatalf("missing final worker check: %v", err)
+			}
+			assertRemovalProviderNotCalled(t, provider)
+		})
+	}
+}
+
+func TestRemovalNamespaceScope(t *testing.T) {
+	const stack = "video-cloud-staging"
+	t.Setenv("LKE_NAMESPACE_BILLING", "video-cloud-dev-billing")
+	t.Setenv("LKE_NAMESPACE_INGRESS", "kube-system")
+	for _, withSupport := range []bool{false, true} {
+		names := removalNamespaces(stack, fmt.Sprint(withSupport))
+		raw := []byte(removalNamespaceFixture(t, stack, withSupport))
+		owners := map[string]string{}
+		for _, n := range names {
+			owners["Namespace//"+n] = "test-" + n
+		}
+		observed, err := liveRemovalNamespaces(raw, stack, names, owners)
+		var got []string
+		for _, n := range observed {
+			got = append(got, n.Name)
+		}
+		want := 10
+		if withSupport {
+			want++
+		}
+		if err != nil || len(got) != want || !reflect.DeepEqual(got, names) || got[0] != stack+"-billing" || got[len(got)-1] != stack+"-platform" {
+			t.Fatalf("scope with support=%t: %v %v", withSupport, got, err)
+		}
+	}
+	names := removalNamespaces(stack, "false")
+	raw := []byte(`{"items":[{"metadata":{"name":"video-cloud-staging-billing","uid":"original"}},{"metadata":{"name":"video-cloud-dev-billing","uid":"foreign"}}]}`)
+	owners := map[string]string{"Namespace//video-cloud-staging-billing": "original"}
+	got, err := liveRemovalNamespaces(raw, stack, names, owners)
+	if err != nil || !reflect.DeepEqual(got, []removalNamespace{{stack + "-billing", "original"}}) {
+		t.Fatalf("unexpected retry scope: %v %v", got, err)
+	}
+	for _, bad := range []string{"{}", "null", `{"items":[{}]}`, `{"items":[],"metadata":{"continue":"next"}}`, strings.Replace(string(raw), "original", "replacement", 1), removalNamespaceFixture(t, stack, true)} {
+		if _, err := liveRemovalNamespaces([]byte(bad), stack, names, owners); err == nil {
+			t.Fatal("unverified namespace inventory was accepted")
+		}
 	}
 }

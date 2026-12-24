@@ -50,7 +50,7 @@ func TestArchiveRemovedGenerationPreservesAndResumesExactBytes(t *testing.T) {
 		t.Fatal("volume proof alone authorized archiving without completed exact-generation removal")
 	}
 	writeOriginalGenerationTestLedger(t, cfg, store, "123", kubeSHA)
-	targets, ledgerSHA, _, err := loadGenerationRemovalTargets(cfg, store, "123")
+	targets, ledgerSHA, _, _, err := loadGenerationRemovalTargets(cfg, store, "123")
 	if err != nil {
 		t.Fatal(err)
 	}

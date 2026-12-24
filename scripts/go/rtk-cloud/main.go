@@ -3898,6 +3898,7 @@ func runRemoveK8s(args []string) error {
 	}
 	stack := firstNonEmpty(envFileValue(filepath.Join(envRoot, "env", "stack.env"), "CLOUD_STACK_NAME"), "video-cloud-staging")
 	destructive := os.Getenv("CLOUD_STAGING_E2E_K8S_DESTRUCTIVE_RESET") == "1"
+	support := envFileValue(filepath.Join(envRoot, "env", "stack.env"), "SUPPORT_TICKETS_ENABLED")
 	if *plan {
 		mode := "non-destructive reset no-op"
 		if destructive {
@@ -3910,7 +3911,7 @@ func runRemoveK8s(args []string) error {
 		fmt.Fprintf(os.Stdout, "mode: %s\n", mode)
 		fmt.Fprintf(os.Stdout, "purge_storage: %t\n", *purgeStorage)
 		fmt.Fprintf(os.Stdout, "namespaces:\n")
-		for _, ns := range k8sStagingNamespaces(stack) {
+		for _, ns := range removalNamespaces(stack, support) {
 			if *purgeStorage && destructive {
 				fmt.Fprintf(os.Stdout, "  - delete workloads, PVCs, then namespace %s\n", ns)
 				continue
@@ -3940,24 +3941,7 @@ func runRemoveK8s(args []string) error {
 	if err := cachePublicHTTPSSecretBeforeK8SRemoval(envRoot, kubeconfig); err != nil {
 		fmt.Fprintf(os.Stderr, "[cloud-remove-k8s] warning: public TLS certificate cache skipped: %v\n", err)
 	}
-	for _, ns := range k8sStagingNamespaces(stack) {
-		if *purgeStorage {
-			if err := resetK8SNamespaceResources(kubeconfig, ns); err != nil {
-				return err
-			}
-			if err := runK8SKubectl(kubeconfig, "-n", ns, "delete", "pvc", "--all", "--ignore-not-found=true"); err != nil {
-				return err
-			}
-			if err := runK8SKubectl(kubeconfig, "delete", "namespace", ns, "--ignore-not-found=true"); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := resetK8SNamespaceResources(kubeconfig, ns); err != nil {
-			return err
-		}
-	}
-	return nil
+	return cleanupRemovalNamespaces(kubeconfig, stack, support, nil, *purgeStorage)
 }
 
 func cachePublicHTTPSSecretBeforeK8SRemoval(envRoot, kubeconfig string) error {
@@ -3991,24 +3975,6 @@ func cachePublicHTTPSSecretBeforeK8SRemoval(envRoot, kubeconfig string) error {
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "[cloud-remove-k8s] cached public TLS certificate: %s\n", lkePublicHTTPSCertificateCacheDir(provisionPaths{EnvRoot: envRoot}, env))
-	return nil
-}
-
-func resetK8SNamespaceResources(kubeconfig, ns string) error {
-	if err := runK8SKubectl(kubeconfig, "get", "namespace", ns); err != nil {
-		return nil
-	}
-	resourceGroups := []string{
-		"deployment,statefulset,daemonset,job,cronjob",
-		"service,ingress,networkpolicy",
-		"configmap,secret,serviceaccount,role,rolebinding",
-		"horizontalpodautoscaler,poddisruptionbudget",
-	}
-	for _, group := range resourceGroups {
-		if err := runK8SKubectl(kubeconfig, "-n", ns, "delete", group, "--all", "--ignore-not-found=true"); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
