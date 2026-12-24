@@ -373,13 +373,14 @@ func environmentCreateGenerationMatchesAdmitted(admitted, current environmentCre
 }
 
 type environmentCreateJournalEntry struct {
-	Key          string          `json:"key"`
-	Phase        string          `json:"phase"`
-	State        string          `json:"state"`
-	IntentSHA256 string          `json:"intent_sha256"`
-	Receipt      json.RawMessage `json:"receipt,omitempty"`
-	StartedAt    time.Time       `json:"started_at"`
-	CompletedAt  time.Time       `json:"completed_at,omitempty"`
+	ProviderHTTPStatus int             `json:"provider_http_status,omitempty"`
+	Key                string          `json:"key"`
+	Phase              string          `json:"phase"`
+	State              string          `json:"state"`
+	IntentSHA256       string          `json:"intent_sha256"`
+	Receipt            json.RawMessage `json:"receipt,omitempty"`
+	StartedAt          time.Time       `json:"started_at"`
+	CompletedAt        time.Time       `json:"completed_at,omitempty"`
 }
 
 type environmentCreateJournal struct {

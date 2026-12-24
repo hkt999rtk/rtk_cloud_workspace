@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sort"
@@ -651,7 +652,12 @@ func runEnvironmentProgressInterval(ctx context.Context, out io.Writer, stage st
 			}
 			if progress.log != nil {
 				elapsed := time.Since(started)
-				fmt.Fprintf(progress.log, "%s %s elapsed=%ds%s duration_ms=%d queries=%d\n", deploymentStatusLabelColor(status, false), stage, int64(elapsed/time.Second), environmentProgressRoundField(environmentProgressRound(ctx)), elapsed.Milliseconds(), progress.queries)
+				httpField := ""
+				var native *environmentCreateProviderHTTPError
+				if errors.As(result, &native) {
+					httpField = fmt.Sprintf(" http_status=%d", native.Status)
+				}
+				fmt.Fprintf(progress.log, "%s %s elapsed=%ds%s duration_ms=%d queries=%d%s\n", deploymentStatusLabelColor(status, false), stage, int64(elapsed/time.Second), environmentProgressRoundField(environmentProgressRound(ctx)), elapsed.Milliseconds(), progress.queries, httpField)
 			}
 		}
 	}()

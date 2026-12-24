@@ -21,6 +21,7 @@ type GateEvidence struct {
 }
 type GateCheck func(context.Context, *Plan) (GateEvidence, error)
 type GateResult struct {
+	HTTPStatus           int      `json:"http_status,omitempty"`
 	CheckID              string   `json:"check_id,omitempty"`
 	EvidenceSource       string   `json:"evidence_source,omitempty"`
 	ID                   string   `json:"id"`

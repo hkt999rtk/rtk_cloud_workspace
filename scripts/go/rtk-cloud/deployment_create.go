@@ -186,14 +186,7 @@ func qualifyEnvironmentCreatePlanForCheckpoint(ctx context.Context, cfg deployme
 			} else if err := qualifyEnvironmentCreateBootstrap(ctx, cfg, plan.Bootstrap, store, operator); err != nil {
 				return err
 			}
-			if plan.PublicTLS == nil {
-				return nil // Omitted historical plans keep their original wire/recipe.
-			}
-			current, err := prepareEnvironmentCreatePublicTLS(ctx, cfg, store)
-			if err != nil || deploymentplan.Digest(current) != deploymentplan.Digest(plan.PublicTLS) {
-				return environmentCreateBlocker("deployment.create.public-tls", "public certificate intent changed before qualification")
-			}
-			return checkEnvironmentPublicTLSPrerequisites(ctx, cfg, store, plan.PublicTLS)
+			return verifyCreatePublicTLSIntent(ctx, cfg, store, plan)
 		}},
 		{"deployment.create.network", func(ctx context.Context) error { return qualifyEnvironmentCreateDNS(ctx, cfg, plan.DNS, operator) }},
 		{"deployment.create.inputs", func(ctx context.Context) error {
@@ -369,6 +362,16 @@ func emitEnvironmentCreateFailure(out, diagnostics io.Writer, o unifiedDeploymen
 		row.ID, row.Cause, row.Next = blocker.ID, blocker.Cause, blocker.Next
 		row.Resource = safeDeploymentDiagnosticResource(blocker.Resource)
 	}
+	var native *environmentCreateProviderHTTPError
+	if errors.As(err, &native) {
+		row.HTTPStatus = native.Status
+		row.Cause = native.Error()
+		var stage *providerStageFailure
+		if errors.As(err, &stage) {
+			row.ID = "deployment.create.provider." + stage.key
+			row.Resource = safeDeploymentDiagnosticResource(stage.key)
+		}
+	}
 	if blocker == nil && errors.Is(err, context.DeadlineExceeded) {
 		row.Cause = "deployment execution timeout exceeded; original stage evidence and ownership are retained"
 	}
@@ -408,17 +411,33 @@ func executeEnvironmentCreatePlan(ctx context.Context, cfg deploymentConfig, pla
 		return err
 	}
 	receipts := map[string]environmentCreateProviderReceipt{}
-	for _, resource := range plan.Provider.Resources {
+	if err := allocateEnvironmentCreateProviders(ctx, cfg, plan.Provider.Resources, receipts, store, operator, execution, out); err != nil {
+		return err
+	}
+	if err := installEnvironmentCreateKubeconfig(ctx, cfg, store, receipts["lke"], operator, execution); err != nil {
+		return err
+	}
+	return executeEnvironmentCreateAfterProvider(ctx, cfg, plan, receipts, store, operator, execution, out)
+}
+
+func environmentCreateProviderIntent(resource environmentCreateProviderResource, material map[string]string) (json.RawMessage, error) {
+	return json.Marshal(struct {
+		Resource       environmentCreateProviderResource `json:"resource"`
+		MaterialSHA256 string                            `json:"material_sha256"`
+	}{resource, deploymentplan.Digest(material)})
+}
+
+// Every element here requires a new allocation. Recovery supplies only the
+// separately verified missing bucket suffix, never the retained prefix.
+func allocateEnvironmentCreateProviders(ctx context.Context, cfg deploymentConfig, resources []environmentCreateProviderResource, receipts map[string]environmentCreateProviderReceipt, store secretStore, operator map[string]string, execution *environmentCreateExecution, out io.Writer) error {
+	for _, resource := range resources {
 		resource := resource
 		if err := runEnvironmentProgress(ctx, out, "deployment.create.provider."+resource.Key, func(ctx context.Context) error {
-			material, err := prepareEnvironmentCreateProviderMaterial(ctx, cfg, execution.Journal.PlanSHA256, resource, store)
+			material, err := prepareEnvironmentCreateProviderMaterial(ctx, cfg, environmentCreateHostMaterialPlan(execution), resource, store)
 			if err != nil {
 				return err
 			}
-			intent, err := json.Marshal(struct {
-				Resource       environmentCreateProviderResource `json:"resource"`
-				MaterialSHA256 string                            `json:"material_sha256"`
-			}{resource, deploymentplan.Digest(material)})
+			intent, err := environmentCreateProviderIntent(resource, material)
 			if err != nil {
 				return err
 			}
@@ -439,12 +458,12 @@ func executeEnvironmentCreatePlan(ctx context.Context, cfg deploymentConfig, pla
 				}
 			}
 			if allocateErr != nil {
-				return allocateErr
+				return recordProviderFailure(execution, resource.Key, allocateErr)
 			}
 			for {
 				updated, ready, err := verifyEnvironmentCreateProviderResource(ctx, cfg, resource, receipt, operator)
 				if err != nil {
-					return err
+					return recordProviderFailure(execution, resource.Key, err)
 				}
 				receipt = updated
 				if ready {
@@ -467,10 +486,7 @@ func executeEnvironmentCreatePlan(ctx context.Context, cfg deploymentConfig, pla
 			return err
 		}
 	}
-	if err := installEnvironmentCreateKubeconfig(ctx, cfg, store, receipts["lke"], operator, execution); err != nil {
-		return err
-	}
-	return executeEnvironmentCreateAfterProvider(ctx, cfg, plan, receipts, store, operator, execution, out)
+	return nil
 }
 
 // Allocated-provider recovery enters here only after independently qualifying
@@ -622,4 +638,15 @@ func environmentCreateDefinitions(plan *deploymentplan.Plan) []deploymentplan.De
 		definitions = append(definitions, deploymentplan.Definition{Object: object, Phase: resource.Phase, Dependencies: resource.Dependencies, Retain: resource.Action == "retain", Retire: resource.Action == "retire"})
 	}
 	return definitions
+}
+
+func verifyCreatePublicTLSIntent(ctx context.Context, cfg deploymentConfig, store secretStore, plan *environmentCreatePlan) error {
+	if plan.PublicTLS == nil {
+		return nil // Omitted historical plans keep their original wire/recipe.
+	}
+	current, err := prepareEnvironmentCreatePublicTLS(ctx, cfg, store)
+	if err != nil || deploymentplan.Digest(current) != deploymentplan.Digest(plan.PublicTLS) {
+		return environmentCreateBlocker("deployment.create.public-tls", "public certificate intent changed before qualification")
+	}
+	return checkEnvironmentPublicTLSPrerequisites(ctx, cfg, store, plan.PublicTLS)
 }

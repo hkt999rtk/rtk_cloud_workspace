@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,7 +23,7 @@ var environmentCreateProviderRecoveryRequiredGates = []string{"deployment.recove
 // This intentionally narrow recovery is valid only before any Kubernetes
 // bootstrap/runtime mutation. It preserves the failed journal and all allocated
 // identities, separately qualifies live state, then starts a new journal.
-// It cannot resume an uncertain provider request or a partial PKI ceremony.
+// A receipt-free first bucket requires independent proof of absence.
 type environmentCreateProviderRecoveryPlan struct {
 	Schema                string                                      `json:"schema"`
 	RecoveryProfile       string                                      `json:"recovery_profile,omitempty"`
@@ -49,8 +50,11 @@ func createProviderRecoveryBlock(cause string) error {
 }
 
 func validateProviderOnlyCreateJournal(j environmentCreateJournal, p environmentCreatePlan) (map[string]environmentCreateProviderReceipt, string, error) {
-	if j.Schema != environmentCreateJournalSchema || j.Environment != "dev" || j.Environment != p.Environment || j.Stack != p.Stack || !j.CompletedAt.IsZero() || len(j.KubernetesLeases) != 0 || j.OriginalJournal != "" || len(j.Entries) != len(p.Provider.Resources)+2 {
-		return nil, "", createProviderRecoveryBlock("only an unfinished original dev provider-only execution with no Kubernetes leases can use this recovery")
+	if err := validateProviderRecoveryOwner(j, p); err != nil {
+		return nil, "", err
+	}
+	if len(j.Entries) != len(p.Provider.Resources)+2 {
+		return nil, "", createProviderRecoveryBlock("complete provider, access and pending storage stages required")
 	}
 	wanted := map[string]environmentCreateProviderResource{}
 	for _, r := range p.Provider.Resources {
@@ -115,8 +119,8 @@ func validateProviderOnlyCreateJournal(j environmentCreateJournal, p environment
 
 func loadStoppedProviderCreate(cfg deploymentConfig, store secretStore, originalSHA string, afterCanary bool) (*environmentCreateExecution, environmentCreatePlan, error) {
 	var plan environmentCreatePlan
-	if cfg.Environment != "dev" || cfg.Values["DEPLOYMENT_PROTECTION_PROFILE"] != "standard" || !environmentPreflightDigest.MatchString(originalSHA) {
-		return nil, plan, createProviderRecoveryBlock("this profile qualifies only the explicitly selected original dev create plan")
+	if !providerRecoveryEnvironment(cfg.Environment) || store.Environment != cfg.Environment || cfg.Values["CLOUD_STACK_NAME"] != "video-cloud-"+cfg.Environment || cfg.Values["DEPLOYMENT_PROTECTION_PROFILE"] != "standard" || !environmentPreflightDigest.MatchString(originalSHA) {
+		return nil, plan, createProviderRecoveryBlock("this profile qualifies only the explicitly selected original create plan")
 	}
 	fence := filepath.Join(store.Root, "deployment", ".execution-active")
 	if err := validateEnvironmentPreflightDirectories(store, fence); err != nil {
@@ -212,7 +216,10 @@ func loadStoppedProviderCreate(cfg deploymentConfig, store secretStore, original
 	if err != nil || sha != originalSHA || artifact.Qualification.Decision != "GO" || len(artifact.Qualification.Gates) != 6 {
 		return nil, plan, createProviderRecoveryBlock("original request lacks complete authentic qualification provenance")
 	}
-	if _, _, err := validateProviderOnlyCreateJournal(e.Journal, plan); err != nil {
+	if artifact.Schema != environmentCreateArtifactSchema || artifact.Environment != cfg.Environment || artifact.Stack != e.owner.Stack || artifact.Qualification.PlanSHA256 != originalSHA || !environmentCreateQualificationGatesValid(artifact.Qualification, environmentCreateRequiredGates) {
+		return nil, plan, createProviderRecoveryBlock("original create gates or identity changed")
+	}
+	if _, _, err := providerRecoveryStart(e.Journal, plan); err != nil {
 		return nil, plan, err
 	}
 	if err := e.Check(context.Background()); err != nil {
@@ -223,10 +230,17 @@ func loadStoppedProviderCreate(cfg deploymentConfig, store secretStore, original
 }
 
 func verifyProviderRecoveryBaseline(ctx context.Context, cfg deploymentConfig, store secretStore, p environmentCreateProviderRecoveryPlan, operator map[string]string) error {
+	if p.RecoveryProfile == pendingBucketProfile {
+		_, err := verifyPendingBucketBaseline(ctx, cfg, store, p, operator)
+		return err
+	}
 	for _, r := range p.Plan.Provider.Resources {
 		previous := p.Receipts[r.Key]
 		actual, ready, err := verifyEnvironmentCreateProviderResource(ctx, cfg, r, previous, operator)
-		if err != nil || !ready || previous.PublicIP != "" && previous.PublicIP != actual.PublicIP || previous.PrivateIP != "" && previous.PrivateIP != actual.PrivateIP {
+		if err != nil {
+			return fmt.Errorf("%s readback: %w", r.Key, err)
+		}
+		if !ready || previous.PublicIP != "" && previous.PublicIP != actual.PublicIP || previous.PrivateIP != "" && previous.PrivateIP != actual.PrivateIP {
 			return createProviderRecoveryBlock("an original allocation is unavailable, changed, or no longer ready")
 		}
 	}
@@ -238,6 +252,13 @@ func verifyProviderRecoveryBaseline(ctx context.Context, cfg deploymentConfig, s
 	if err != nil || environmentPreflightBytesSHA256(raw) != p.KubeconfigSHA256 {
 		return createProviderRecoveryBlock("the original canonical Kubernetes identity changed")
 	}
+	if err := verifyRecoveryNamespaces(ctx, cfg, p.Plan.Stack, raw); err != nil {
+		return err
+	}
+	return verifyRecoveryInventory(ctx, cfg, p, operator)
+}
+
+func verifyRecoveryNamespaces(ctx context.Context, cfg deploymentConfig, stack string, raw []byte) error {
 	backend, err := newEnvironmentKubernetesBackend(string(raw), cfg.Environment)
 	if err != nil {
 		return err
@@ -263,35 +284,55 @@ func verifyProviderRecoveryBaseline(ctx context.Context, cfg deploymentConfig, s
 		if ns.Kind != "Namespace" || ns.Metadata.Name == "" {
 			return createProviderRecoveryBlock("namespace inventory contains a non-namespace object")
 		}
-		if ns.Metadata.Name == p.Plan.Stack || strings.HasPrefix(ns.Metadata.Name, p.Plan.Stack+"-") {
+		if ns.Metadata.Name == stack || strings.HasPrefix(ns.Metadata.Name, stack+"-") {
 			return createProviderRecoveryBlock("Kubernetes bootstrap has started; provider-only recovery cannot replay it")
 		}
 	}
+	return nil
+}
+
+func verifyRecoveryInventory(ctx context.Context, cfg deploymentConfig, p environmentCreateProviderRecoveryPlan, operator map[string]string) error {
 	// Complete inventory fences unexpected stack owners and proves remaining
 	// workload allocations fit the confirmed account limit. No provider replay.
-	wanted := map[string]bool{}
+	wanted := map[string]environmentCreateProviderResource{}
 	for _, r := range p.Plan.Provider.Resources {
-		wanted[r.Name] = true
+		wanted[r.Name] = r
 	}
 	current := 0
 	for _, path := range []string{"/lke/clusters", "/linode/instances", "/networking/firewalls", "/vpcs", "/object-storage/buckets", "/volumes", "/nodebalancers"} {
 		items, err := environmentCreateProviderList(ctx, operator["LINODE_TOKEN"], path)
 		if err != nil {
-			return createProviderRecoveryBlock("complete recovery provider inventory is unavailable")
+			return fmt.Errorf("recovery inventory %s: %w", path, err)
 		}
 		if path == "/linode/instances" || path == "/volumes" || path == "/nodebalancers" {
 			current += len(items)
 		}
 		for _, raw := range items {
 			var item struct {
-				Label string   `json:"label"`
-				Tags  []string `json:"tags"`
+				ID    json.RawMessage `json:"id"`
+				Label string          `json:"label"`
+				Tags  []string        `json:"tags"`
 			}
 			if json.Unmarshal(raw, &item) != nil {
 				return createProviderRecoveryBlock("recovery inventory contains an invalid owner")
 			}
-			if (strings.HasPrefix(item.Label, p.Plan.Stack+"-") || createProviderContains(item.Tags, p.Plan.Stack)) && !wanted[item.Label] {
+			if resource, planned := wanted[item.Label]; planned {
+				if p.RecoveryProfile == pendingBucketProfile {
+					receipt, retained := p.Receipts[resource.Key]
+					if !retained || resource.Path != path || string(item.ID) != receipt.NativeID {
+						return createProviderRecoveryBlock("unrecorded or conflicting allocation in provider inventory: " + resource.Key)
+					}
+					delete(wanted, item.Label)
+				}
+			} else if strings.HasPrefix(item.Label, p.Plan.Stack+"-") || createProviderContains(item.Tags, p.Plan.Stack) {
 				return createProviderRecoveryBlock("an unrecorded stack allocation exists; do not adopt it")
+			}
+		}
+	}
+	if p.RecoveryProfile == pendingBucketProfile {
+		for _, r := range p.Receipts {
+			if _, missing := wanted[r.Name]; missing {
+				return createProviderRecoveryBlock("retained allocation missing from complete inventory: " + r.Key)
 			}
 		}
 	}
@@ -333,6 +374,13 @@ func qualifyProviderRecoveryStorage(ctx context.Context, cfg deploymentConfig, o
 }
 
 func qualifyProviderRecoveryBootstrap(ctx context.Context, cfg deploymentConfig, plan environmentCreateBootstrapPlan, store secretStore, operator map[string]string) error {
+	if err := requireEmptyProviderRecoveryRuntime(cfg, store); err != nil {
+		return err
+	}
+	return qualifyEnvironmentCreateBootstrapForRecovery(ctx, cfg, plan, store, operator)
+}
+
+func requireEmptyProviderRecoveryRuntime(cfg deploymentConfig, store secretStore) error {
 	for _, relative := range []string{"inventory.json", "runtime/platform-admin"} {
 		path, err := privateDeploymentStatePath(cfg.Environment, relative)
 		if err != nil {
@@ -350,7 +398,20 @@ func qualifyProviderRecoveryBootstrap(ctx context.Context, cfg deploymentConfig,
 	if err != nil && !errors.Is(err, os.ErrNotExist) || len(entries) > 0 {
 		return createProviderRecoveryBlock("original runtime state has already been initialized")
 	}
-	return qualifyEnvironmentCreateBootstrapForRecovery(ctx, cfg, plan, store, operator)
+	return nil
+}
+
+func verifyRecoveryBootstrap(ctx context.Context, cfg deploymentConfig, store secretStore, p environmentCreateProviderRecoveryPlan, operator map[string]string) error {
+	if p.RecoveryProfile != pendingBucketProfile {
+		return qualifyProviderRecoveryBootstrap(ctx, cfg, p.Plan.Bootstrap, store, operator)
+	}
+	if err := requireEmptyProviderRecoveryRuntime(cfg, store); err != nil {
+		return err
+	}
+	if err := qualifyEnvironmentCreateBootstrap(ctx, cfg, p.Plan.Bootstrap, store, operator); err != nil {
+		return err
+	}
+	return verifyCreatePublicTLSIntent(ctx, cfg, store, &p.Plan)
 }
 
 func runEnvironmentCreateProviderRecovery(args []string) error {
@@ -367,8 +428,8 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if fs.NArg() != 0 || *env != "dev" || !environmentPreflightDigest.MatchString(*original) || *timeout <= 0 {
-		return createProviderRecoveryBlock("selected dev and original plan digest are required")
+	if fs.NArg() != 0 || !providerRecoveryEnvironment(*env) || !environmentPreflightDigest.MatchString(*original) || *timeout <= 0 {
+		return createProviderRecoveryBlock("selected dev or staging and original plan digest are required")
 	}
 	workspace, err := workspaceRoot()
 	if err != nil {
@@ -403,12 +464,12 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 		validationJournal.Entries = append([]environmentCreateJournalEntry(nil), old.Journal.Entries[:7]...)
 		validationJournal.AdmittedAt = old.Journal.Entries[0].StartedAt
 	}
-	receipts, kubeSHA, err := validateProviderOnlyCreateJournal(validationJournal, plan)
+	receipts, kubeSHA, err := providerRecoveryStart(validationJournal, plan)
 	if err != nil {
 		return err
 	}
 	if *establishKeys {
-		if *execute || *afterCanary || *confirm != cfg.Values["CLOUD_STACK_NAME"] || *review != "" {
+		if kubeSHA == "" || *execute || *afterCanary || *confirm != cfg.Values["CLOUD_STACK_NAME"] || *review != "" {
 			return createProviderRecoveryBlock("new storage keys require exact stack confirmation as a separate preparation operation")
 		}
 		return establishProviderRecoveryStorageKeys(ctx, cfg, store, operator, old, plan, *original)
@@ -417,8 +478,21 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 	if err != nil {
 		return err
 	}
-	plan.ConfigurationSHA256, plan.OperatorSHA256 = deploymentplan.Digest(cfg), deploymentplan.Digest(operator)
+	if kubeSHA == "" {
+		if err := validateEnvironmentCreatePlan(cfg, &plan, operator); err != nil {
+			return err
+		}
+		receipts, err = verifiedProviderPrefix(old, plan, receipts)
+		if err != nil {
+			return err
+		}
+	} else {
+		plan.ConfigurationSHA256, plan.OperatorSHA256 = deploymentplan.Digest(cfg), deploymentplan.Digest(operator)
+	}
 	p := environmentCreateProviderRecoveryPlan{Schema: "rtk-cloud.provider-create-recovery/v1", OriginalPlanSHA256: *original, OriginalJournal: old.owner.Journal, OriginalJournalSHA256: deploymentplan.Digest(old.Journal), OriginalOwnerSHA256: deploymentplan.Digest(old.owner), CheckerSHA256: checkerSHA, KubeconfigSHA256: kubeSHA, Plan: plan, Receipts: receipts}
+	if kubeSHA == "" {
+		p.RecoveryProfile = pendingBucketProfile
+	}
 	if *afterCanary {
 		p.RecoveryProfile = "completed-storage-canary"
 	}
@@ -430,6 +504,13 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 	artifactPath := filepath.Join(directory, "qualification.json")
 	if !*execute {
 		q := deploymentplan.Qualification{PlanSHA256: sha, Decision: "NO-GO"}
+		// Invalidate a prior review before new live checks. Interrupted and failed
+		// requalification must not leave a usable GO for this pending request.
+		if p.RecoveryProfile == pendingBucketProfile {
+			if err := store.write(strings.TrimPrefix(artifactPath, store.Root+string(os.PathSeparator)), mustProviderRecoveryJSON(environmentCreateProviderRecoveryArtifact{Schema: "rtk-cloud.provider-create-recovery-artifact/v1", Plan: p, Qualification: q}), true); err != nil {
+				return err
+			}
+		}
 		checks := []struct {
 			id  string
 			run func() error
@@ -442,7 +523,7 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 				return qualifyEnvironmentCreateFrozenDataPlaneArtifact(ctx, cfg, &plan, store)
 			}},
 			{"deployment.recovery.storage", func() error {
-				if err := qualifyProviderRecoveryStorage(ctx, cfg, operator); err != nil {
+				if err := qualifyRecoveryStorage(ctx, cfg, operator, p); err != nil {
 					return err
 				}
 				if *afterCanary {
@@ -450,25 +531,17 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 				}
 				return nil
 			}},
-			{"deployment.recovery.bootstrap", func() error { return qualifyProviderRecoveryBootstrap(ctx, cfg, plan.Bootstrap, store, operator) }},
+			{"deployment.recovery.bootstrap", func() error { return verifyRecoveryBootstrap(ctx, cfg, store, p, operator) }},
 			{"deployment.recovery.network", func() error { return qualifyEnvironmentCreateDNS(ctx, cfg, plan.DNS, operator) }},
 			{"deployment.recovery.inputs", func() error {
-				fresh, err := resolveDeploymentConfig(workspace, *env, "")
-				if err != nil {
+				if err := verifyRecoveryInputs(cfg, plan); err != nil {
 					return err
-				}
-				_, current, err := readEnvironmentCreateOperator(fresh)
-				if err != nil {
-					return err
-				}
-				if deploymentplan.Digest(fresh) != plan.ConfigurationSHA256 || deploymentplan.Digest(current) != plan.OperatorSHA256 {
-					return createProviderRecoveryBlock("recovery inputs changed")
 				}
 				currentChecker, err := environmentPreflightCheckerSHA256()
 				if err != nil || currentChecker != checkerSHA {
 					return createProviderRecoveryBlock("recovery checker changed during qualification")
 				}
-				if err := verifyEnvironmentImageSources(ctx, fresh, plan.Release, environmentCIImageCommand(fresh)); err != nil {
+				if err := verifyEnvironmentImageSources(ctx, cfg, plan.Release, environmentCIImageCommand(cfg)); err != nil {
 					return err
 				}
 				return old.Check(ctx)
@@ -480,6 +553,10 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 			if err != nil {
 				gate.Status = "BLOCKED"
 				gate.Cause = err.Error()
+				var native *environmentCreateProviderHTTPError
+				if errors.As(err, &native) {
+					gate.HTTPStatus = native.Status
+				}
 			}
 			q.Gates = append(q.Gates, gate)
 		}
@@ -508,7 +585,7 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 				return err
 			}
 		}
-		fmt.Fprintf(os.Stdout, "%s environment=dev scope=provider-only-create-recovery review-sha256=%s\n", q.Decision, sha)
+		fmt.Fprintf(os.Stdout, "%s environment=%s scope=provider-only-create-recovery review-sha256=%s\n", q.Decision, cfg.Environment, sha)
 		if !pass {
 			return exitCode(1)
 		}
@@ -517,23 +594,16 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 	if *confirm != cfg.Values["CLOUD_STACK_NAME"] || *review != sha {
 		return createProviderRecoveryBlock("execution requires exact stack and freshly reviewed recovery digest")
 	}
-	var artifact environmentCreateProviderRecoveryArtifact
-	if err := readEnvironmentPreflightJSON(artifactPath, &artifact); err != nil {
+	artifact, err := readProviderRecoveryAdmission(artifactPath, sha, time.Now().UTC())
+	if err != nil {
 		return err
 	}
-	if artifact.Schema != "rtk-cloud.provider-create-recovery-artifact/v1" || deploymentplan.Digest(artifact.Plan) != sha || artifact.Qualification.PlanSHA256 != sha || artifact.Qualification.Decision != "GO" || len(artifact.Qualification.Gates) != 6 || !artifact.ValidUntil.Equal(artifact.QualifiedAt.Add(time.Hour)) || artifact.QualifiedAt.After(time.Now().UTC()) || !time.Now().Before(artifact.ValidUntil) {
-		return createProviderRecoveryBlock("fresh complete recovery qualification is required")
-	}
-	required := environmentCreateProviderRecoveryRequiredGates
-	for index, g := range artifact.Qualification.Gates {
-		if !g.Required || g.Status != "PASS" || g.ID != required[index] || g.EvidenceSHA256 != sha {
-			return createProviderRecoveryBlock("recovery gate is not qualified")
+	if p.RecoveryProfile != pendingBucketProfile {
+		if err := verifyProviderRecoveryBaseline(ctx, cfg, store, p, operator); err != nil {
+			return err
 		}
 	}
-	if err := verifyProviderRecoveryBaseline(ctx, cfg, store, p, operator); err != nil {
-		return err
-	}
-	if err := qualifyProviderRecoveryStorage(ctx, cfg, operator); err != nil {
+	if err := qualifyRecoveryStorage(ctx, cfg, operator, p); err != nil {
 		return err
 	}
 	if *afterCanary {
@@ -541,7 +611,7 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 			return err
 		}
 	}
-	if err := qualifyProviderRecoveryBootstrap(ctx, cfg, plan.Bootstrap, store, operator); err != nil {
+	if err := verifyRecoveryBootstrap(ctx, cfg, store, p, operator); err != nil {
 		return err
 	}
 	if err := verifyEnvironmentImageSources(ctx, cfg, plan.Release, environmentCIImageCommand(cfg)); err != nil {
@@ -551,34 +621,77 @@ func runEnvironmentCreateProviderRecovery(args []string) error {
 	if err != nil || currentChecker != checkerSHA {
 		return createProviderRecoveryBlock("recovery checker changed before execution")
 	}
+	if p.RecoveryProfile == pendingBucketProfile {
+		if err := qualifyEnvironmentCreateDNS(ctx, cfg, plan.DNS, operator); err != nil {
+			return err
+		}
+	}
+	return finishProviderRecovery(ctx, cfg, operator, old, artifact, *reportPath)
+}
+
+// Revalidate the pending request at the handoff boundary, after the potentially
+// long release, bootstrap and DNS checks. Keep the same process lock throughout.
+func finishProviderRecovery(ctx context.Context, cfg deploymentConfig, operator map[string]string, old *environmentCreateExecution, artifact environmentCreateProviderRecoveryArtifact, reportPath string) error {
+	p := artifact.Plan
+	plan, store, sha := p.Plan, old.Store, deploymentplan.Digest(p)
+	artifactPath := filepath.Join(store.Root, "deployment/create/recovery", sha, "qualification.json")
+	var access []byte
+	if p.RecoveryProfile == pendingBucketProfile {
+		var err error
+		access, err = verifyPendingBucketBaseline(ctx, cfg, store, p, operator)
+		if err != nil {
+			return err
+		}
+		if err := verifyRecoveryInputs(cfg, plan); err != nil {
+			return err
+		}
+		latest, err := readProviderRecoveryAdmission(artifactPath, sha, time.Now().UTC())
+		if err != nil || deploymentplan.Digest(latest) != deploymentplan.Digest(artifact) {
+			return createProviderRecoveryBlock("recovery qualification changed or expired before handoff")
+		}
+	}
+	if err := old.Check(ctx); err != nil {
+		return err
+	}
 	e, err := forkProviderCreateRecovery(old, p, sha, deploymentplan.Digest(artifact))
 	if err != nil {
 		return err
 	}
 	defer e.Close()
-	for _, r := range p.Receipts {
-		if err := recordEnvironmentCreateProviderOwner(ctx, e, r); err != nil {
-			return err
+	receipts := p.Receipts
+	if p.RecoveryProfile == pendingBucketProfile {
+		receipts, err = resumePendingBuckets(ctx, cfg, p, operator, e, access, os.Stdout)
+	} else {
+		for _, r := range receipts {
+			if err = recordEnvironmentCreateProviderOwner(ctx, e, r); err != nil {
+				break
+			}
 		}
 	}
-	err = executeEnvironmentCreateAfterProvider(ctx, cfg, &plan, p.Receipts, store, operator, e, os.Stdout)
 	if err == nil {
-		err = e.CompleteAndRelease(time.Now().UTC())
+		err = executeEnvironmentCreateAfterProvider(ctx, cfg, &plan, receipts, store, operator, e, os.Stdout)
+	}
+	if err == nil {
+		err = e.CompleteAndReleaseContext(ctx, time.Now().UTC())
 	}
 	decision := "NO-GO"
 	if err == nil {
 		decision = "GO"
 	}
-	if *reportPath != "" {
-		result := map[string]any{"schema": "rtk-cloud.provider-create-recovery-result/v1", "environment": "dev", "decision": decision, "review_sha256": sha, "original_plan_sha256": *original, "journal": e.JournalPath, "deployment_performed": true, "completed": err == nil}
+	if reportPath != "" {
+		result := map[string]any{"schema": "rtk-cloud.provider-create-recovery-result/v1", "environment": cfg.Environment, "decision": decision, "review_sha256": sha, "original_plan_sha256": p.OriginalPlanSHA256, "journal": e.JournalPath, "deployment_performed": true, "completed": err == nil}
 		if err != nil {
 			result["cause"] = err.Error()
+			var native *environmentCreateProviderHTTPError
+			if errors.As(err, &native) {
+				result["http_status"] = native.Status
+			}
 		}
-		if writeErr := store.write(strings.TrimPrefix(*reportPath, store.Root+string(os.PathSeparator)), mustProviderRecoveryJSON(result), true); writeErr != nil {
+		if writeErr := e.Store.write(strings.TrimPrefix(reportPath, e.Store.Root+string(os.PathSeparator)), mustProviderRecoveryJSON(result), true); writeErr != nil {
 			return writeErr
 		}
 	}
-	fmt.Fprintf(os.Stdout, "%s environment=dev scope=provider-only-create-recovery completed=%t\n", decision, err == nil)
+	fmt.Fprintf(os.Stdout, "%s environment=%s scope=provider-only-create-recovery completed=%t\n", decision, cfg.Environment, err == nil)
 	return err
 }
 
@@ -590,6 +703,16 @@ func forkProviderCreateRecovery(old *environmentCreateExecution, p environmentCr
 	}
 	if deploymentplan.Digest(old.Journal) != p.OriginalJournalSHA256 || deploymentplan.Digest(old.owner) != p.OriginalOwnerSHA256 {
 		return nil, createProviderRecoveryBlock("original evidence changed after recovery review")
+	}
+	if p.RecoveryProfile == pendingBucketProfile {
+		prefix, kube, err := providerRecoveryStart(old.Journal, p.Plan)
+		if err != nil || kube != "" || p.OriginalPlanSHA256 != old.Journal.PlanSHA256 || p.OriginalJournal != old.owner.Journal || deploymentplan.Digest(p) != sha {
+			return nil, createProviderRecoveryBlock("original pending bucket journal changed")
+		}
+		owners, err := verifiedProviderPrefix(old, p.Plan, prefix)
+		if err != nil || !maps.Equal(owners, p.Receipts) {
+			return nil, createProviderRecoveryBlock("provider identity changed before handoff")
+		}
 	}
 	parent, err := prepareEnvironmentCreateDirectories(old.Store, filepath.Join("deployment", "create", "executions", sha))
 	if err != nil {
@@ -617,8 +740,8 @@ func forkProviderCreateRecovery(old *environmentCreateExecution, p environmentCr
 	token := fmt.Sprintf("%x", nonce[:])
 	e := &environmentCreateExecution{versionState: &createOperatorVersionState{}, Store: old.Store, Directory: directory, JournalPath: filepath.Join(directory, "journal.json")}
 	relative, _ := filepath.Rel(e.Store.Root, e.JournalPath)
-	e.owner = environmentCreateOwner{Schema: environmentCreateOwnerSchema, Environment: "dev", Stack: old.owner.Stack, PlanSHA256: sha, OwnerToken: token, Journal: filepath.ToSlash(relative), StartedAt: now}
-	e.Journal = environmentCreateJournal{Schema: environmentCreateJournalSchema, Environment: "dev", Stack: old.owner.Stack, PlanSHA256: sha, ArtifactSHA256: artifactSHA, OwnerToken: token, AdmittedAt: now, Entries: entries, OriginalJournal: p.OriginalJournal, OriginalJournalSHA256: p.OriginalJournalSHA256, ProviderMaterialPlanSHA256: environmentCreateHostMaterialPlan(old)}
+	e.owner = environmentCreateOwner{Schema: environmentCreateOwnerSchema, Environment: old.owner.Environment, Stack: old.owner.Stack, PlanSHA256: sha, OwnerToken: token, Journal: filepath.ToSlash(relative), StartedAt: now}
+	e.Journal = environmentCreateJournal{Schema: environmentCreateJournalSchema, Environment: old.owner.Environment, Stack: old.owner.Stack, PlanSHA256: sha, ArtifactSHA256: artifactSHA, OwnerToken: token, AdmittedAt: now, Entries: entries, OriginalJournal: p.OriginalJournal, OriginalJournalSHA256: p.OriginalJournalSHA256, ProviderMaterialPlanSHA256: environmentCreateHostMaterialPlan(old)}
 	if err := e.save(); err != nil {
 		return nil, err
 	}
@@ -661,4 +784,53 @@ func forkProviderCreateRecovery(old *environmentCreateExecution, p environmentCr
 		}
 	}
 	return e, nil
+}
+
+func verifyRecoveryInputs(cfg deploymentConfig, plan environmentCreatePlan) error {
+	fresh, err := resolveDeploymentConfig(cfg.Workspace, cfg.Environment, "")
+	if err != nil {
+		return err
+	}
+	_, current, err := readEnvironmentCreateOperator(fresh)
+	if err != nil {
+		return err
+	}
+	if deploymentplan.Digest(fresh) != plan.ConfigurationSHA256 || deploymentplan.Digest(current) != plan.OperatorSHA256 {
+		return createProviderRecoveryBlock("recovery inputs changed")
+	}
+	return nil
+}
+
+func validateProviderRecoveryOwner(j environmentCreateJournal, p environmentCreatePlan) error {
+	if j.Schema != environmentCreateJournalSchema || !providerRecoveryEnvironment(j.Environment) || j.Stack != "video-cloud-"+j.Environment || j.Environment != p.Environment || j.Stack != p.Stack || !j.CompletedAt.IsZero() || len(j.KubernetesLeases) != 0 || j.OriginalJournal != "" || j.OriginalJournalSHA256 != "" || j.ProviderMaterialPlanSHA256 != "" {
+		return createProviderRecoveryBlock("only an unfinished original provider-only execution with no Kubernetes leases can use this recovery")
+	}
+	return nil
+}
+
+func providerRecoveryStart(j environmentCreateJournal, p environmentCreatePlan) (map[string]environmentCreateProviderReceipt, string, error) {
+	if len(j.Entries) == len(p.Provider.Resources)+2 {
+		return validateProviderOnlyCreateJournal(j, p)
+	}
+	if err := validateProviderRecoveryOwner(j, p); err != nil {
+		return nil, "", err
+	}
+	return validatePendingBucketJournal(j, p)
+}
+
+func readProviderRecoveryAdmission(artifactPath, sha string, now time.Time) (environmentCreateProviderRecoveryArtifact, error) {
+	var artifact environmentCreateProviderRecoveryArtifact
+	if err := readEnvironmentPreflightJSON(artifactPath, &artifact); err != nil {
+		return artifact, err
+	}
+	if artifact.Schema != "rtk-cloud.provider-create-recovery-artifact/v1" || deploymentplan.Digest(artifact.Plan) != sha || artifact.Qualification.PlanSHA256 != sha || artifact.Qualification.Decision != "GO" || len(artifact.Qualification.Gates) != 6 || !artifact.ValidUntil.Equal(artifact.QualifiedAt.Add(time.Hour)) || artifact.QualifiedAt.After(now) || !now.Before(artifact.ValidUntil) {
+		return artifact, createProviderRecoveryBlock("fresh complete recovery qualification is required")
+	}
+	required := environmentCreateProviderRecoveryRequiredGates
+	for index, g := range artifact.Qualification.Gates {
+		if !g.Required || g.Status != "PASS" || g.ID != required[index] || g.EvidenceSHA256 != sha {
+			return artifact, createProviderRecoveryBlock("recovery gate is not qualified")
+		}
+	}
+	return artifact, nil
 }
