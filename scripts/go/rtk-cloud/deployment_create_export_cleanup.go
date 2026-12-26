@@ -16,10 +16,13 @@ import (
 type exportCleanupKey struct{}
 
 func checkExportRetirementStage(e *environmentCreateExecution, stage string, p *deploymentplan.Plan) error {
+	return checkExportRetirementJournal(e.Journal, stage, p)
+}
+
+func checkExportRetirementJournal(j environmentCreateJournal, stage string, p *deploymentplan.Plan) error {
 	bad := func() error {
 		return createProviderRecoveryBlock("cleanup requires the exact two original retirement intents and recorded child Lease")
 	}
-	j := e.Journal
 	n := len(j.Entries)
 	if n < 3 || !environmentPreflightDigest.MatchString(j.PlanSHA256) || p == nil || len(p.Resources) != 1 || p.Environment != j.Environment || p.Stack != j.Stack || !j.CompletedAt.IsZero() {
 		return bad()
@@ -51,10 +54,13 @@ func checkExportRetirementStage(e *environmentCreateExecution, stage string, p *
 // The checkpoint is defined by the export and two linked intents, not by a
 // hard-coded journal length. Never manufacture or replay a completed prefix.
 func exportCleanupStage(e *environmentCreateExecution) (string, error) {
+	return exportRetirementStage(e.Journal, false)
+}
+
+func exportRetirementStage(j environmentCreateJournal, retired bool) (string, error) {
 	bad := func() (string, error) {
 		return "", createProviderRecoveryBlock("expected completed export history followed only by pending reader retirement")
 	}
-	j := e.Journal
 	n := len(j.Entries)
 	if n < 5 || !environmentPreflightDigest.MatchString(j.PlanSHA256) || !providerRecoveryEnvironment(j.Environment) || j.Stack != "video-cloud-"+j.Environment || j.Schema != environmentCreateJournalSchema || !j.CompletedAt.IsZero() {
 		return bad()
@@ -65,7 +71,7 @@ func exportCleanupStage(e *environmentCreateExecution) (string, error) {
 			return bad()
 		}
 		seen[x.Key] = true
-		if i < n-2 {
+		if retired || i < n-2 {
 			if x.State != "completed" || len(x.Receipt) == 0 || x.CompletedAt.Before(x.StartedAt) {
 				return bad()
 			}
@@ -97,7 +103,11 @@ func verifyCleanupExport(cfg deploymentConfig, e *environmentCreateExecution, bi
 	if cfg.Environment != j.Environment || cfg.Values["PKI_STATE_BACKEND"] != "openbao" || binding == nil || binding.Generation != j.PlanSHA256 || !environmentPreflightDigest.MatchString(binding.ServiceRootSHA256) {
 		return bad()
 	}
-	entry := j.Entries[len(j.Entries)-3]
+	index := len(exportPublicationHistory(j).Entries) - 3
+	if index < 0 {
+		return bad()
+	}
+	entry := j.Entries[index]
 	name := strings.TrimPrefix(entry.Key, "server-export-")
 	ns := j.Stack + "-video-cloud"
 	var owner environmentCreateApplicationOwner
@@ -180,11 +190,12 @@ func finishExportCleanup(ctx context.Context, e *environmentCreateExecution, sta
 	return e.Check(ctx)
 }
 
-func runCreateExportCleanup(args []string) error {
-	fs := flag.NewFlagSet("recover-create-cleanup", flag.ContinueOnError)
+func runCreateExportRecovery(command string, args []string) error {
+	publish := command == serverSecretRecoveryCommand
+	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	env := fs.String("environment", "", "dev or staging")
 	sha := fs.String("parent-plan-sha256", "", "active create execution")
-	execute := fs.Bool("execute", false, "finish only the reviewed export cleanup")
+	execute := fs.Bool("execute", false, "finish only the reviewed export operation")
 	confirm := fs.String("confirm", "", "exact stack")
 	review := fs.String("review-sha256", "", "review digest")
 	if err := fs.Parse(args); err != nil {
@@ -193,7 +204,7 @@ func runCreateExportCleanup(args []string) error {
 	if fs.NArg() != 0 || !providerRecoveryEnvironment(*env) || !environmentPreflightDigest.MatchString(*sha) || (*execute && (*confirm != "video-cloud-"+*env || !environmentPreflightDigest.MatchString(*review))) || (!*execute && (*confirm != "" || *review != "")) {
 		return createProviderRecoveryBlock("select the exact dev or staging parent and separate review from execution")
 	}
-	if err := recoveryMutationGuard(append([]string{"deployment", "recover-create-cleanup"}, args...)); err != nil {
+	if err := recoveryMutationGuard(append([]string{"deployment", command}, args...)); err != nil {
 		return err
 	}
 	workspace, err := workspaceRoot()
@@ -215,7 +226,11 @@ func runCreateExportCleanup(args []string) error {
 		return err
 	}
 	defer e.Close()
-	stage, err := exportCleanupStage(e)
+	history := e.Journal
+	if publish {
+		history = exportPublicationHistory(history)
+	}
+	stage, err := exportRetirementStage(history, publish)
 	if err != nil {
 		return err
 	}
@@ -230,7 +245,7 @@ func runCreateExportCleanup(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := checkExportRetirementStage(e, stage, p); err != nil {
+	if err := checkExportRetirementJournal(history, stage, p); err != nil {
 		return err
 	}
 	if p.ConfigurationSHA256 != parent.ConfigurationSHA256 || p.ReleaseSHA256 != deploymentplan.Digest(parent.Release) {
@@ -240,8 +255,10 @@ func runCreateExportCleanup(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := verifyCleanupExport(cfg, e, binding, p); err != nil {
-		return err
+	if !publish {
+		if err := verifyCleanupExport(cfg, e, binding, p); err != nil {
+			return err
+		}
 	}
 	raw, err := readBoundedEnvironmentFile(store.KubeconfigPath(), true)
 	access := createOpenBaoACKCompletionEntry(e.Journal, "provider-kube-access")
@@ -255,6 +272,11 @@ func runCreateExportCleanup(args []string) error {
 	native.RolloutTimeout, err = environmentRolloutTimeout(cfg.Values)
 	if err != nil {
 		return err
+	}
+	if publish {
+		return recoverCreateServerSecret(ctx, cfg, e, parent, p, binding, native, *review, os.Stdout, func(ctx context.Context, stage string, plan *deploymentplan.Plan) error {
+			return executeCompiledEnvironmentCreateStage(ctx, cfg, store, parent, e, stage, plan, native, os.Stdout)
+		})
 	}
 	backend := environmentCreateKubernetesBackend{environmentKubernetesBackend: native, execution: e, cfg: cfg, store: store, stagePlanSHA256: p.SHA256()}
 	return reconcileExportCleanup(ctx, e, stage, p, backend, *review, func(ctx context.Context) error {

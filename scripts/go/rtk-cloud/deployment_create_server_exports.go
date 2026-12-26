@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
@@ -24,6 +25,29 @@ type environmentCreateOwnedServerMaterial struct {
 // Secret. Export receipts/logs contain no key; ordinary admitted Secret plans
 // remain private recovery data in the canonical 0600 child plan store.
 func publishEnvironmentCreateApplicationServers(ctx context.Context, cfg deploymentConfig, p environmentCreateBootstrapPlan, runtime environmentCreateBootstrapRuntime, service environmentCreateServiceCeremony, apply environmentCreateBootstrapApply) error {
+	if runtime.Execution != nil && cfg.Values["PKI_STATE_BACKEND"] == "openbao" {
+		j := runtime.Execution.Journal
+		if _, ok := serverSecretCheckpoint(j); ok {
+			return serverPublicationHint(j)
+		}
+		// An unrecognized suffix must not route a retired owner back into
+		// enrollment. Completed publications are authenticated below.
+		for _, entry := range j.Entries {
+			if entry.State != "completed" || (entry.Key != "server-export-video-cloud-api-app-pki" && entry.Key != "server-export-video-cloud-api-pki") {
+				continue
+			}
+			owner := strings.TrimPrefix(entry.Key, "server-export-")
+			secret := createOpenBaoACKCompletionEntry(j, "kubernetes/server-secret-"+owner)
+			if secret != nil && secret.State == "completed" {
+				continue
+			}
+			for _, retire := range j.Entries {
+				if strings.HasPrefix(retire.Key, "retire-pki-export-"+owner+"-") && retire.State == "completed" {
+					return serverPublicationError("retired reader with inconsistent publication history")
+				}
+			}
+		}
+	}
 	for _, owner := range environmentCreateApplicationOwners() {
 		if owner.Name != "video-cloud-api-pki" && owner.Name != "video-cloud-api-app-pki" {
 			continue
