@@ -62,6 +62,9 @@ func isOpenBaoFirstEarlyCheckpoint(j environmentCreateJournal) bool {
 // inspection only selects one; the original engine still verifies all native
 // ownership, signing outcomes, identity material and six required gates.
 func createRecoveryCheckpointProfile(j environmentCreateJournal) (string, string) {
+	if _, ok := serverSecretCheckpoint(j); ok {
+		return serverSecretRecoveryCommand, ""
+	}
 	if _, ok := deviceCustodyContinuationEntry(j); ok {
 		return issuerDeviceCustodyProfile, ""
 	}
@@ -382,6 +385,9 @@ func createCheckpointPreflightHint(cfg deploymentConfig, store secretStore) erro
 	if err != nil {
 		return &deploymentplan.Blocker{ID: "deployment.create.checkpoint", Cause: "an execution fence exists but its original create owner or private journal cannot be safely inspected", Next: "inspect the selected canonical owner and journal; preserve the fence and original identities; never substitute another worktree or environment"}
 	}
+	if checkpoint.Profile == serverSecretRecoveryCommand {
+		return serverPublicationHint(checkpoint.Journal)
+	}
 	if cfg.Environment != "dev" || checkpoint.Flag == "" {
 		return &deploymentplan.Blocker{ID: "deployment.create.checkpoint", Cause: "the original generation has an unfinished or uncertain checkpoint without a supported recovery preflight profile", Next: "inspect its original private journal and qualify a supported recovery for that exact checkpoint; do not delete the fence or restart fresh creation"}
 	}
@@ -417,8 +423,8 @@ func runCreateRecoveryPreflightWithRunner(ctx context.Context, cfg deploymentCon
 	blocked := func(cause, next string) error {
 		return emitBlocked(deploymentplan.Blocker{Cause: cause, Next: next})
 	}
-	if o.Action != "preflight" || o.Operation != "create" || o.Confirm != "" || o.PlanSHA256 != "" || cfg.Environment != "dev" || run == nil {
-		return blocked("recovery preflight requires the selected dev checkpoint and forbids execution", "use only the preflight script with --operation create; do not pass deployment confirmation or execution flags")
+	if o.Action != "preflight" || o.Operation != "create" || o.Confirm != "" || o.PlanSHA256 != "" || !providerRecoveryEnvironment(cfg.Environment) || run == nil {
+		return blocked("recovery preflight requires a selected original checkpoint and forbids execution", "use only the preflight script with --operation create; do not pass deployment confirmation or execution flags")
 	}
 	if ctx.Err() != nil {
 		return blocked("recovery preflight was cancelled before qualification", "repeat full preflight when ready; original execution remains fenced")
@@ -430,6 +436,12 @@ func runCreateRecoveryPreflightWithRunner(ctx context.Context, cfg deploymentCon
 	c, err := inspectCreateRecoveryCheckpoint(cfg, store)
 	if err != nil {
 		return blocked("original create owner and private journal cannot be safely inspected", "retain the fence and inspect original canonical ownership")
+	}
+	if c.Profile == serverSecretRecoveryCommand && (o.ParentPlanSHA256 == "" || o.ParentPlanSHA256 == c.Owner.PlanSHA256) {
+		return emitBlocked(*serverPublicationHint(c.Journal))
+	}
+	if cfg.Environment != "dev" {
+		return blocked("recovery preflight requires the selected dev checkpoint", "verify the selected original checkpoint")
 	}
 	if c.Profile == "initial-transport-successor-continuation" {
 		return blocked("the original temporary TLS successor is complete, but its issuer continuation is not yet supported", "preserve the existing owner and identity; repair and test the continuation before retrying")

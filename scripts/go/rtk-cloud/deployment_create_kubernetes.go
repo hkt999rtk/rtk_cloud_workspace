@@ -40,6 +40,11 @@ func (b environmentCreateKubernetesBackend) initialOpenBaoWaitResource(ctx conte
 }
 
 func (b environmentCreateKubernetesBackend) BeforeWrite(ctx context.Context, action string, body deploymentplan.Object) error {
+	if guard, ok := ctx.Value(publicationWriteGuardKey{}).(publicationWriteGuard); ok {
+		if err := guard(ctx, action, body); err != nil {
+			return err
+		}
+	}
 	return b.beforeSchemaOwnerWrite(ctx, body)
 }
 

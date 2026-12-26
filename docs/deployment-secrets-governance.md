@@ -1560,6 +1560,20 @@ and blocks a second uncertain write. Never clear a marker to force a retry.
 Only the selected generation's enrollment and export references are used.
 Recovery does not export keys, generate credentials or sign certificates.
 
+### Serving Secret recovery after cleanup
+
+For dev and staging, `recover-create-server-secret` uses the existing workload
+ServiceAccount, generation-specific OpenBao records and in-container registry
+verifier. Only execution invokes the private exporter. Keep the exported key
+out of arguments, logs, review output and parent receipts. The standard child
+writer stores the private Secret plan in
+`deployment/create/executions/<parent>/<execution>/stage-inputs/server-secret-<owner>.json`
+and its execution evidence in `deployment/rollback/<child-plan>/` under
+`~/.config/rtk_cloud/<environment>/` (0700 directories, 0600 files).
+The same stage reader verifies these records before resuming. Preserve
+uncertain writes for reconciliation. Never adopt another Secret or regenerate
+an identity to fill missing state.
+
 ## Staged create operational records
 
 The remaining-program artifacts, frozen stage inputs, product native receipts

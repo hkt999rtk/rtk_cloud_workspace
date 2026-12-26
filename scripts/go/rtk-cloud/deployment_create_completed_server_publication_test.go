@@ -60,33 +60,7 @@ func TestCompletedOpenBaoAPIServerPublicationDoesNotReenrollAfterSessionRenewal(
 	memory.captureJobLifecycle = true
 	b := completedPublicationBackend{memory}
 	runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: e.Journal.PlanSHA256, Custody: binding, Backend: environmentKubernetesBackend{Store: store, KubeconfigContent: []byte("isolated-native-api")}}
-	now := time.Now().UTC().Add(-time.Minute)
-	makeCert := func(cn string, ca bool, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey, string) {
-		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tmpl := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano() + int64(len(cn))), Subject: pkix.Name{CommonName: cn}, NotBefore: now, NotAfter: now.Add(4 * time.Hour), IsCA: ca, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature}
-		if ca {
-			tmpl.KeyUsage |= x509.KeyUsageCertSign | x509.KeyUsageCRLSign
-		} else {
-			tmpl.DNSNames = []string{cn}
-			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
-		}
-		if parent == nil {
-			parent = tmpl
-			parentKey = key
-		}
-		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, parentKey)
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert, err := x509.ParseCertificate(der)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return cert, key, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
-	}
+	makeCert := publicationCertificateFactory(t)
 	root, rootKey, rootPEM := makeCert("original-service-root", true, nil, nil)
 	issuer, issuerKey, issuerPEM := makeCert("original-service-issuer", true, root, rootKey)
 	service.Root.Certificate, service.Root.RootFingerprint = rootPEM, environmentPreflightBytesSHA256(root.Raw)
@@ -305,5 +279,35 @@ sys.exit(99)
 				t.Fatal("failed observation changed original serving owners")
 			}
 		})
+	}
+}
+
+func publicationCertificateFactory(t *testing.T) func(string, bool, *x509.Certificate, *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey, string) {
+	now := time.Now().UTC().Add(-time.Minute)
+	return func(cn string, ca bool, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey, string) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(now.UnixNano() + int64(len(cn))), Subject: pkix.Name{CommonName: cn}, NotBefore: now, NotAfter: now.Add(4 * time.Hour), IsCA: ca, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature}
+		if ca {
+			tmpl.KeyUsage |= x509.KeyUsageCertSign | x509.KeyUsageCRLSign
+		} else {
+			tmpl.DNSNames = []string{cn}
+			tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		}
+		if parent == nil {
+			parent = tmpl
+			parentKey = key
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, parent, &key.PublicKey, parentKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert, key, string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 	}
 }

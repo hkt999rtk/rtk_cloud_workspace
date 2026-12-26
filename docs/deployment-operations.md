@@ -1978,6 +1978,36 @@ entries after child acceptance and independent absence verification. The create
 owner stays active. Server Secret publication and deployment acceptance remain
 separate steps.
 
+### Resume a missing API serving Secret after reader retirement
+
+For dev and staging with OpenBao, keep the original workspace, parent digest,
+operator, selected cluster and create fence. After both retirement receipts
+are complete, review only the next API serving Secret.
+
+```sh
+scripts/deploy-environment.sh recover-create-server-secret --environment "$env" \
+  --parent-plan-sha256 "$parent"
+```
+
+Check the retained count, target, recorded owner status and review digest.
+Review checks Kubernetes ownership without exporting the private key.
+Use this review's digest only for the authorized publication.
+
+```sh
+scripts/deploy-environment.sh recover-create-server-secret --environment "$env" \
+  --parent-plan-sha256 "$parent" --execute --confirm "video-cloud-$env" \
+  --review-sha256 "$review"
+```
+
+The permanent application owner reads the existing committed OpenBao identity
+and verifies both registrations. Publication requires the original certificate
+digest, matching private key, valid Service chain and exact DNS name. The sole
+allowed resource change is creation of the absent serving Secret. If the child
+already recorded its UID, verify that same object and finish its receipt.
+Stop on uncertain writes, changed ownership or missing evidence. Preserve the
+execution fence. A scoped PASS confirms the child receipt and Secret readback.
+Full deployment qualification and acceptance remain separate.
+
 ### Recover a provider-only create failure
 
 Dev and staging share the same command. Select the original environment, stack,

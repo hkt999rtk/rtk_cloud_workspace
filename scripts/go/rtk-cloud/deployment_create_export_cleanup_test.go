@@ -45,7 +45,7 @@ func TestExportCleanupRetains165(t *testing.T) {
 			cfg.Values["PKI_STATE_KV_MOUNT"] = "identities"
 			cfg.Values["PKI_STATE_LEASE_DURATION"] = "30s"
 			b := &interruptedReaderBackend{completedPublicationBackend: completedPublicationBackend{freshStageBackend{&normalTailE2EBackend{e: e, objects: map[string]deploymentplan.Object{}, writes: map[string]int{}}}}}
-			for i := 0; i < 162; i++ {
+			for i := 0; i < 159; i++ {
 				now := time.Now().UTC()
 				e.Journal.Entries = append(e.Journal.Entries, environmentCreateJournalEntry{Key: fmt.Sprintf("prior-%d", i), Phase: "bootstrap", IntentSHA256: deploymentplan.Digest(i), StartedAt: now, CompletedAt: now, State: "completed", Receipt: mustProviderRecoveryJSON(map[string]int{"prior": i})})
 			}
@@ -63,6 +63,8 @@ func TestExportCleanupRetains165(t *testing.T) {
 			body := func(kind, name string) deploymentplan.Object {
 				return deploymentplan.Object{"apiVersion": "apps/v1", "kind": kind, "metadata": deploymentplan.Object{"namespace": ns, "name": name, "labels": deploymentplan.Object{"rtk.realtek.com/stack": e.Journal.Stack, "app.kubernetes.io/managed-by": "rtk-cloud"}}, "spec": deploymentplan.Object{"replicas": float64(1), "template": deploymentplan.Object{"spec": deploymentplan.Object{"containers": []any{deploymentplan.Object{"name": "custody", "image": "example.invalid/app@sha256:" + strings.Repeat("c", 64)}}}}}}
 			}
+			image := "ghcr.io/hkt999rtk/rtk_video_cloud@sha256:" + strings.Repeat("c", 64)
+			parent := &environmentCreatePlan{Environment: env, Stack: e.Journal.Stack, ConfigurationSHA256: deploymentplan.Digest(cfg), Bootstrap: environmentCreateBootstrapPlan{Stack: e.Journal.Stack, Environment: env, Image: image}, Release: environmentRelease{Images: map[string]environmentReleaseImage{"LKE_VIDEO_CLOUD_IMAGE": {Reference: image}}}}
 			compile := func(stage string, obj deploymentplan.Object, retire bool) *deploymentplan.Plan {
 				phase := "bootstrap"
 				var live []deploymentplan.Object
@@ -71,14 +73,20 @@ func TestExportCleanupRetains165(t *testing.T) {
 					live = []deploymentplan.Object{obj}
 				}
 				defs := []deploymentplan.Definition{{Object: obj, Phase: phase, Retire: retire}}
-				p, err := deploymentplan.Compile(deploymentplan.Inputs{Environment: env, Stack: e.Journal.Stack, Operation: "scoped", ConfigurationSHA256: deploymentplan.Digest(cfg), ReleaseSHA256: deploymentplan.Digest("release"), BindingsSHA256: environmentCreateStageBindingsSHA(stage, defs)}, defs, live)
+				p, err := deploymentplan.Compile(deploymentplan.Inputs{Environment: env, Stack: e.Journal.Stack, Operation: "scoped", ConfigurationSHA256: deploymentplan.Digest(cfg), ReleaseSHA256: deploymentplan.Digest(parent.Release), BindingsSHA256: environmentCreateStageBindingsSHA(stage, defs)}, defs, live)
 				if err != nil {
 					t.Fatal(err)
 				}
 				return p
 			}
-			root := strings.Repeat("a", 64)
 			serverName := owner + "." + ns + ".svc"
+			material := serverSecretFixture(t, e, serverName)
+			root := material.Root
+			host := body("Deployment", owner)
+			configurePublicationHost(host, e, owner, image, root)
+			if err := apply(t.Context(), "app-intermediate-trust", compile("app-intermediate-trust", host, false)); err != nil {
+				t.Fatal(err)
+			}
 			settings := map[string]string{"PKI_ENVIRONMENT": env, "PKI_SERVER_DOMAIN": "service", "PKI_SERVER_NAME": serverName, "PKI_SERVER_DNS_NAMES": serverName, "PKI_SERVER_ROOT_SHA256": root, "PKI_SERVER_IDENTITY_STATE": "/var/lib/video-cloud-app-service/private/server.json", "PKI_SERVER_BOOTSTRAP_REQUEST_ID": "aaaaaaaa-1111-4111-8111-111111111111:" + owner + ":server", "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_STATE": "/var/lib/video-cloud-app-service/private/client.json", "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_SUBJECT": "service:video-cloud-api", "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_ROOT_SHA256": root}
 			job := body("Job", "enroll")
 			job["apiVersion"] = "batch/v1"
@@ -92,7 +100,7 @@ func TestExportCleanupRetains165(t *testing.T) {
 				}
 			}
 			uid := deploymentplan.String(deploymentplan.Map(b.objects[rid]["metadata"])["uid"])
-			binding := &environmentCustodyBinding{ServiceRootSHA256: root, Generation: e.Journal.PlanSHA256, OpenBaoRootSHA256: strings.Repeat("b", 64), Owners: []environmentCustodyOwnerBinding{{ID: "api-identity", Namespace: ns, ServiceAccount: "api", StorageAliases: []string{"video-cloud-api-app-service-state"}}}}
+			binding := &environmentCustodyBinding{ServiceRootSHA256: root, Generation: e.Journal.PlanSHA256, OpenBaoRootSHA256: strings.Repeat("b", 64), Owners: []environmentCustodyOwnerBinding{{ID: owner, Namespace: ns, ServiceAccount: owner, StorageAliases: []string{"video-cloud-api-app-service-state"}}}}
 			ref := func(file string) *environmentCustodyStateReference {
 				r, err := newEnvironmentCustodyStateReference(cfg, binding, ns, "video-cloud-api-app-service-state", "/var/lib/video-cloud-app-service/private/"+file+".json", root)
 				if err != nil {
@@ -100,7 +108,7 @@ func TestExportCleanupRetains165(t *testing.T) {
 				}
 				return r
 			}
-			proof := createServerExportProof{Certificate: deploymentplan.Digest("certificate"), Reader: uid, Pod: "aaaaaaaa-1111-4111-8111-111111111111", ReplicaSet: "bbbbbbbb-1111-4111-8111-111111111111", Server: owner + "." + ns + ".svc", Client: ref("client"), State: ref("server")}
+			proof := createServerExportProof{Certificate: environmentPreflightBytesSHA256([]byte(material.Certificate)), Reader: uid, Pod: "aaaaaaaa-1111-4111-8111-111111111111", ReplicaSet: "bbbbbbbb-1111-4111-8111-111111111111", Server: owner + "." + ns + ".svc", Client: ref("client"), State: ref("server")}
 			intent := deploymentplan.Object{"owner": owner, "namespace": ns, "reader_uid": uid, "pod_uid": proof.Pod, "replicaset_uid": proof.ReplicaSet, "server_name": proof.Server, "root_sha256": root, "client_state": proof.Client, "server_state": proof.State}
 			key := "server-export-" + owner
 			if err := e.BeginEntry(key, "bootstrap", mustProviderRecoveryJSON(intent), time.Now().UTC()); err != nil {
@@ -245,9 +253,10 @@ func TestExportCleanupRetains165(t *testing.T) {
 			if _, err := exportCleanupStage(e); err == nil {
 				t.Fatal("accepted a second cleanup")
 			}
-			if len(b.writes) != 2 || b.writes[rid] != 2 || b.writes["Job/"+ns+"/enroll"] != 1 || b.requests != 2 {
+			if len(b.writes) != 3 || b.writes[rid] != 2 || b.writes["Job/"+ns+"/enroll"] != 1 || b.requests != 2 {
 				t.Fatal("repeated allocation, enrollment or delete", b.writes, b.requests)
 			}
+			t.Run("recover-server-secret-retains-167", func(t *testing.T) { testServerSecretRecovery(t, cfg, e, parent, frozen, binding, b, material, owner) })
 		})
 	}
 }
@@ -331,8 +340,10 @@ func TestExportCleanupScope(t *testing.T) {
 		{"--environment", "dev", "--parent-plan-sha256", sha, "--execute", "--confirm", "video-cloud-dev"},
 		{"--environment", "staging", "--parent-plan-sha256", sha, "--review-sha256", sha},
 	} {
-		if runDeployment(append([]string{"recover-create-cleanup"}, args...)) == nil {
-			t.Fatal("invalid cleanup arguments accepted")
+		for _, cmd := range []string{"recover-create-cleanup", serverSecretRecoveryCommand} {
+			if runDeployment(append([]string{cmd}, args...)) == nil {
+				t.Fatal("invalid recovery arguments accepted", cmd)
+			}
 		}
 	}
 }
