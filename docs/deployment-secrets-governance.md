@@ -1546,6 +1546,20 @@ external volume. Existing failed/superseded proposals and all prior authorities
 remain intact. No fallback searches, receipt fabrication, PKI identity creation,
 native finalizer replay or private bootstrap material regeneration is allowed.
 
+## Interrupted PKI export cleanup
+
+Within `~/.config/rtk_cloud/<environment>/`, the dev and staging cleanup
+command saves the parent in
+`deployment/create/executions/<parent>/<execution>/cleanup-source-<review>.json`.
+The child executor preserves
+`deployment/rollback/<child-plan>/export-retirement-failed.json` and reserves
+`export-retirement-attempt.json` in that same directory before a conditional
+retry. Keep the original journals, copies and attempt record private together
+(0700 directories and 0600 files). The recovery reader checks existing evidence
+and blocks a second uncertain write. Never clear a marker to force a retry.
+Only the selected generation's enrollment and export references are used.
+Recovery does not export keys, generate credentials or sign certificates.
+
 ## Staged create operational records
 
 The remaining-program artifacts, frozen stage inputs, product native receipts

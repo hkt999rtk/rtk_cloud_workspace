@@ -670,6 +670,17 @@ func (b environmentKubernetesBackend) Wait(ctx context.Context, resource deploym
 	if resource.Action == "retire" {
 		args = append(args, "wait", "--for=delete", parts[0]+"/"+parts[2], waitTimeout)
 		_, err := b.command(ctx, nil, args...)
+		if err != nil && ctx.Err() == nil && resource.IsExportRetirement(b.Store.Environment) && transientDeploymentReadError(err) {
+			// A broken watch may follow a successful retirement. A fresh GET
+			// must independently prove absence, never reissue the DELETE.
+			live, readErr := b.Read(ctx, resource.ID)
+			if readErr != nil {
+				return errors.Join(err, readErr)
+			}
+			if live == nil {
+				return ctx.Err()
+			}
+		}
 		return err
 	}
 	if onDeleteOpenBao {
@@ -874,8 +885,23 @@ func (b environmentKubernetesBackend) retire(ctx context.Context, body deploymen
 		options["dryRun"] = []string{"All"}
 	}
 	raw, _ := json.Marshal(options)
-	if _, err := b.command(ctx, raw, "delete", "--raw="+path, "-f", "-"); err != nil {
-		return nil, err
+	// Only the server dry run carries dryRun=All in BOTH the query
+	// and DeleteOptions. Real DELETEs never enter a retry loop.
+	for attempt := 1; ; attempt++ {
+		_, err := b.command(ctx, raw, "delete", "--raw="+path, "-f", "-")
+		if err == nil {
+			return body, nil
+		}
+		if !dry || !providerRecoveryEnvironment(b.Store.Environment) {
+			return nil, err
+		}
+		if attempt >= deploymentReadMaxAttempts || !transientDeploymentReadError(err) {
+			return nil, fmt.Errorf("step=delete-dry-run attempts=%d: %w", attempt, err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(newDeploymentCheckRuntime(ctx, b.Store.Environment).retryDelay):
+		}
 	}
-	return body, nil
 }

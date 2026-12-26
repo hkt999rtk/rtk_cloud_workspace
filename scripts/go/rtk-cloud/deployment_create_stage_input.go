@@ -144,7 +144,15 @@ func executeEnvironmentCreateStagePlan(ctx context.Context, store secretStore, e
 	if e == nil || p == nil || backend == nil || qualify == nil || fence == nil || accept == nil || capture == nil {
 		return environmentCreateBootstrapBlocker("original stage execution adapters unavailable")
 	}
-	if _, _, err := readEnvironmentCreateStageProgress(store, e, stage, p); err != nil {
+	review, repair := ctx.Value(exportCleanupKey{}).(deploymentplan.ExportRetirement)
+	if repair {
+		if review.PlanSHA != p.SHA256() || len(p.Resources) != 1 || review.ID != p.Resources[0].ID || e.Check(ctx) != nil {
+			return createProviderRecoveryBlock("cleanup scope changed")
+		}
+		if err := checkExportRetirementStage(e, stage, p); err != nil {
+			return err
+		}
+	} else if _, _, err := readEnvironmentCreateStageProgress(store, e, stage, p); err != nil {
 		return err
 	}
 	if err := saveEnvironmentCreateStageInput(ctx, store, e, stage, p); err != nil {
@@ -179,6 +187,12 @@ func executeEnvironmentCreateStagePlan(ctx context.Context, store secretStore, e
 		}
 	}
 	if err := runEnvironmentProgress(ctx, out, "deployment.create.kubernetes."+stage, func(ctx context.Context) error {
+		if repair {
+			if len(phaseFences) != 0 {
+				return createProviderRecoveryBlock("cleanup cannot run a workload phase")
+			}
+			return p.ResumeExportRetirement(ctx, backend, store.Root, review, qualify, fence, accept)
+		}
 		return p.ExecuteResumable(ctx, backend, p.SHA256(), store.Root, qualify, fence, accept, phaseFences...)
 	}); err != nil {
 		return err

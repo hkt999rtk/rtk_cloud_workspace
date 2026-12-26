@@ -1947,6 +1947,37 @@ fence to repeat allocation or use retired full provision as a fallback.
 See [`staging-from-scratch.md`](staging-from-scratch.md) for the older test/bootstrap
 history, not an alternate create path or current qualification evidence.
 
+### Resume interrupted PKI export cleanup
+
+Use the same command for dev and staging with the active create parent digest.
+This scope covers only the temporary video API PKI reader immediately following
+its accepted enrollment, custody and server export. Keep the original release
+workspace, selected environment, checker binary and operator identity fixed.
+
+```sh
+scripts/deploy-environment.sh recover-create-cleanup --environment "$env" \
+  --parent-plan-sha256 "$parent"
+```
+
+Review the returned stage, completed prefix, reader state and digest. An
+absent, terminating or previously recorded reader requires no new DELETE.
+An unchanged present reader allows one conditional DELETE under the original
+execution fence and a fresh cluster Lease. Only run the following command
+after authorizing the reviewed cleanup.
+
+```sh
+scripts/deploy-environment.sh recover-create-cleanup --environment "$env" \
+  --parent-plan-sha256 "$parent" --execute --confirm "video-cloud-$env" \
+  --review-sha256 "$review"
+```
+
+A transient response loss triggers readback. If the outcome stays uncertain,
+preserve both journals and the attempt record. Stop on identity, version,
+receipt or scope drift. Successful cleanup completes only the linked retirement
+entries after child acceptance and independent absence verification. The create
+owner stays active. Server Secret publication and deployment acceptance remain
+separate steps.
+
 ### Recover a provider-only create failure
 
 Dev and staging share the same command. Select the original environment, stack,
