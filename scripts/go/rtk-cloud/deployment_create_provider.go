@@ -390,12 +390,15 @@ func qualifyEnvironmentCreateProviders(ctx context.Context, cfg deploymentConfig
 			return createProviderBlocker(fmt.Sprintf("account capacity cannot cover fresh allocations (current=%d provider=%d workload=%d limit=%d)", current, plan.AdditionalActiveServices, plan.WorkloadAllocations, limit))
 		}
 	}
+	return qualifyEnvironmentCreateProviderCapabilities(ctx, token, plan.Resources)
+}
+func qualifyEnvironmentCreateProviderCapabilities(ctx context.Context, token string, resources []environmentCreateProviderResource) error {
 	checkedRegions, checkedTypes, checkedImages := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	endpoints, err := environmentCreateProviderList(ctx, token, "/object-storage/endpoints")
 	if err != nil {
 		return createProviderBlocker("complete storage endpoint capability inventory cannot be read")
 	}
-	for _, resource := range plan.Resources {
+	for _, resource := range resources {
 		if !checkedRegions[resource.Region+"/"+resource.Kind] {
 			raw, err := environmentCreateProviderRequest(ctx, token, http.MethodGet, "/regions/"+url.PathEscape(resource.Region), nil)
 			var region struct {
@@ -746,4 +749,36 @@ func fetchEnvironmentCreateKubeconfig(ctx context.Context, cfg deploymentConfig,
 		return nil, createProviderBlocker("the exact new cluster kubeconfig cannot initialize the selected Kubernetes identity")
 	}
 	return kubeconfig, nil
+}
+
+// Keep the status and the frozen stage key. Neither the request nor a provider
+// error body is safe for the journal, progress log or operator report.
+type providerStageFailure struct {
+	key    string
+	native *environmentCreateProviderHTTPError
+}
+
+func (e *providerStageFailure) Error() string { return e.key + ": " + e.native.Error() }
+func (e *providerStageFailure) Unwrap() error { return e.native }
+
+func recordProviderFailure(e *environmentCreateExecution, key string, err error) error {
+	var native *environmentCreateProviderHTTPError
+	if !errors.As(err, &native) {
+		return err
+	}
+	failure := &providerStageFailure{key, native}
+	if checkErr := e.Check(context.Background()); checkErr != nil {
+		return errors.Join(failure, checkErr)
+	}
+	for i := range e.Journal.Entries {
+		entry := &e.Journal.Entries[i]
+		if entry.Phase == "provider" && entry.Key == key && entry.State != "completed" && entry.ProviderHTTPStatus == 0 {
+			entry.ProviderHTTPStatus = native.Status
+			if saveErr := e.save(); saveErr != nil {
+				return errors.Join(failure, saveErr)
+			}
+			break
+		}
+	}
+	return failure
 }

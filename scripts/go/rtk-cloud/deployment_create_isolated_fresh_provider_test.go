@@ -65,8 +65,8 @@ func (f *isolatedFreshProvider) safeRequestLog() []byte {
 
 func newIsolatedFreshProvider(t *testing.T, cfg deploymentConfig, operator map[string]string, kubeconfig []byte) *isolatedFreshProvider {
 	t.Helper()
-	if cfg.Environment != "dev" || operator["LINODE_TOKEN"] != "isolated-provider-token" || len(kubeconfig) == 0 {
-		t.Fatal("isolated provider requires synthetic dev credentials and kubeconfig")
+	if (cfg.Environment != "dev" && cfg.Environment != "staging") || operator["LINODE_TOKEN"] != "isolated-provider-token" || len(kubeconfig) == 0 {
+		t.Fatal("isolated provider requires synthetic dev or staging credentials and kubeconfig")
 	}
 	f := &isolatedFreshProvider{token: operator["LINODE_TOKEN"], kubeconfig: append([]byte(nil), kubeconfig...), targets: map[string]deploymentStorageTarget{}, secrets: map[string]string{}, resources: map[string][]map[string]any{}, objects: map[string][]byte{}, nextID: 100}
 	for i, target := range []deploymentStorageTarget{cfg.Storage.RuntimeMedia, cfg.Storage.OTAFirmware} {

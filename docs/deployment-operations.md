@@ -1947,11 +1947,17 @@ fence to repeat allocation or use retired full provision as a fallback.
 See [`staging-from-scratch.md`](staging-from-scratch.md) for the older test/bootstrap
 history, not an alternate create path or current qualification evidence.
 
-### Recover a provider-only dev create failure
+### Recover a provider-only create failure
 
-If the original dev create allocated all reviewed provider resources and published
-its canonical kubeconfig, but stopped at storage privacy validation before any
-storage canary or Kubernetes/PKI bootstrap write, qualify a separate recovery:
+Dev and staging share the same command. Select the original environment, stack,
+private report path and plan digest together. The examples use dev. For staging
+use `--environment staging`, `--confirm video-cloud-staging` during execution
+and reports beneath `~/.config/rtk_cloud/staging/deployment/reports/`.
+Keep the source workspace at the original release revision. If the recovery
+checker was built from a newer revision, set `RTK_CLOUD_WORKSPACE` to the
+original checkout for both commands. The review binds the checker separately.
+
+Qualify the stopped original execution before authorizing any writes.
 
 ```sh
 scripts/deploy-environment.sh recover-create-provider --environment dev \
@@ -1959,11 +1965,27 @@ scripts/deploy-environment.sh recover-create-provider --environment dev \
   --report ~/.config/rtk_cloud/dev/deployment/reports/provider-create-recovery.json
 ```
 
-This narrow profile requires the original executor to be stopped, every allocation
-receipt complete, the original kubeconfig unchanged, no Kubernetes execution Lease
-or stack namespace, and no initialized runtime/PKI state. It reads every original
-provider ID, complete current inventory and remaining account capacity. Exact
-formal images, private storage ACL/policy and key grants, native bootstrap
+The journal selects the recovery profile.
+
+* **Pending first bucket** requires completed LKE, edge and TURN allocations,
+  followed by a pending runtime bucket without a receipt or later stages. The
+  checker compares original request digests, VM host keys, the active ownership
+  ledger and exact provider IDs. It reads namespaces using the original LKE
+  access in memory. Both planned buckets must be absent from complete inventory
+  and each exact lookup must return HTTP 404. An existing bucket, ambiguous
+  response, missing host key, local kubeconfig, prior storage activation or
+  bootstrap state blocks continuation. Execution repeats these checks and
+  checks each bucket again immediately before its single journaled POST.
+  Storage key grants are checked before allocation. Actual privacy, signed
+  access and canary checks run during normal storage activation. Key issuance
+  is unavailable at this checkpoint.
+* **Pending storage activation** requires every allocation receipt complete,
+  the original kubeconfig unchanged, no Kubernetes execution Lease
+  or stack namespace, and no initialized runtime/PKI state. This profile checks
+  actual private storage ACLs, policy and grants during qualification.
+
+Both profiles verify original provider IDs, complete current inventory and
+remaining account capacity. Exact formal images, native bootstrap
 capabilities, DNS prerequisites and stable inputs must all qualify again. An
 expired original qualification provides provenance only; it grants no new
 execution admission. Actual recovery evidence expires after one hour.
@@ -2015,10 +2037,14 @@ snapshots beneath its `owner-recovery-handoff/`. It holds the original process
 lock continuously while publishing the newly qualified owner, and uses a new
 execution journal linked by the original journal digest. Verified completed
 provider receipts are retained as historical provenance. New bootstrap writes
-receive new intents/actual receipts. Original VM host keys and kubeconfig remain
-unchanged; no provider allocation is replayed. Uncertain provider outcomes, a
-storage canary, initialized namespace/PKI state, or an already recovered execution
-require a different separately qualified recovery and are rejected by this profile.
+receive new intents and actual receipts. Existing VM host keys and cluster access
+remain unchanged. The pending first bucket profile publishes the first local
+kubeconfig after both bucket receipts are complete. A second interruption
+requires separate reconciliation. Never delete the fence or repeat create.
+
+Provider allocation errors retain the HTTP status when available in the journal,
+progress log and failure report. Historical missing codes and transport failures
+remain unknown. A failure code alone never proves absence.
 
 One further narrow profile, `--after-storage-canary`, can qualify a stopped
 provider-only recovery whose storage activation is still pending and whose only

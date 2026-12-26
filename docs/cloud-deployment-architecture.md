@@ -401,8 +401,15 @@ Fresh dev/staging execution uses the same planner at each stage after the native
 LKE API exists. An exclusive canonical parent journal records requests before
 allocation and captures original provider/PVC IDs before subsequent work.
 
-Provider-only dev recovery is a separate qualification profile for a stopped
-original create that completed all provider allocations and canonical Kubernetes
+Dev and staging use the same provider-only recovery command. A stopped create
+with a completed compute prefix and a receipt-free pending first bucket must
+match the original intents, host identities, resource ledger and live allocations.
+The executor checks empty stack namespaces with in-memory access from the exact
+LKE ID. Complete inventory and exact 404 responses must agree before it can
+allocate either missing bucket. Storage activation retains all privacy checks.
+
+The storage recovery profile covers a stopped original create that completed
+all provider allocations and canonical Kubernetes
 access, then failed before any storage canary or Kubernetes/PKI bootstrap. It
 verifies each original native ID, complete inventory/capacity, unchanged kubeconfig,
 empty stack namespace inventory, actual S3 privacy/grants, exact formal release,
@@ -430,7 +437,7 @@ journals, requalifies every gate and scopes new canaries to its new plan digest.
 All these paths use the selected canonical environment store, 0700 directories
 and 0600 files. The profile rejects uncertain requests, existing bootstrap state
 and repeated recovery; it never reallocates resources or rewrites the failed
-journal. See [recovery operations](deployment-operations.md#recover-a-provider-only-dev-create-failure).
+journal. See [recovery operations](deployment-operations.md#recover-a-provider-only-create-failure).
 
 The separate initial-foundation dev profile verifies the original 33 write owners,
 32 completed resources, released child Lease, original three retained volumes and

@@ -62,6 +62,17 @@ func prepareEnvironmentCreateProviderMaterial(ctx context.Context, cfg deploymen
 	} else if err != nil {
 		return nil, createProviderBlocker("original selected VM host private key cannot be read")
 	}
+	material, err := environmentCreateVMHostMaterial(private)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeEnvironmentCreateDerivedPrivateFile(store, privateRel+".pub", []byte(material["host_public_key"]+"\n")); err != nil {
+		return nil, err
+	}
+	return material, nil
+}
+
+func environmentCreateVMHostMaterial(private string) (map[string]string, error) {
 	private = strings.TrimSpace(private) + "\n"
 	key, err := ssh.ParseRawPrivateKey([]byte(private))
 	if err != nil {
@@ -72,9 +83,6 @@ func prepareEnvironmentCreateProviderMaterial(ctx context.Context, cfg deploymen
 		return nil, createProviderBlocker("original selected VM host identity is not Ed25519")
 	}
 	public := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
-	if err := writeEnvironmentCreateDerivedPrivateFile(store, privateRel+".pub", []byte(public+"\n")); err != nil {
-		return nil, err
-	}
 	cloud, err := yaml.Marshal(map[string]any{"ssh_keys": map[string]string{"ed25519_private": private, "ed25519_public": public}})
 	if err != nil {
 		return nil, createProviderBlocker("persisted selected VM host bootstrap cannot be encoded")
@@ -111,8 +119,7 @@ func installEnvironmentCreateKubeconfig(ctx context.Context, cfg deploymentConfi
 	if execution == nil || execution.Store.Root != store.Root {
 		return createProviderBlocker("original selected create journal is required for Kubernetes access publication")
 	}
-	intent, _ := json.Marshal(map[string]any{"cluster": cluster, "destination": "kube/kubeconfig.yaml"})
-	if err := execution.BeginEntry("provider-kube-access", "provider", intent, time.Now().UTC()); err != nil {
+	if err := beginEnvironmentCreateKubeconfig(execution, cluster); err != nil {
 		return err
 	}
 	var kubeconfig []byte
@@ -124,12 +131,16 @@ func installEnvironmentCreateKubeconfig(ctx context.Context, cfg deploymentConfi
 		}
 		var native *environmentCreateProviderHTTPError
 		if !errors.As(err, &native) || native.Status != 503 {
-			return err
+			return recordProviderFailure(execution, "provider-kube-access", err)
 		}
 		if err := waitEnvironmentCreateProviderPoll(ctx); err != nil {
 			return err
 		}
 	}
+	return publishEnvironmentCreateKubeconfig(ctx, cfg, store, cluster, operator, execution, kubeconfig)
+}
+
+func publishEnvironmentCreateKubeconfig(ctx context.Context, cfg deploymentConfig, store secretStore, cluster environmentCreateProviderReceipt, operator map[string]string, execution *environmentCreateExecution, kubeconfig []byte) error {
 	if err := writeEnvironmentCreateDerivedPrivateFile(store, "kube/kubeconfig.yaml", kubeconfig); err != nil {
 		return err
 	}
@@ -137,8 +148,11 @@ func installEnvironmentCreateKubeconfig(ctx context.Context, cfg deploymentConfi
 	// The allocated version is read from the actual exact cluster, never chosen
 	// again from a changing version catalog after the reviewed plan was consumed.
 	raw, err := environmentCreateProviderRequest(ctx, operator["LINODE_TOKEN"], "GET", "/lke/clusters/"+cluster.NativeID, nil)
+	if err != nil {
+		return recordProviderFailure(execution, "provider-kube-access", err)
+	}
 	var actual lkeCluster
-	if err != nil || json.Unmarshal(raw, &actual) != nil || strconv.Itoa(actual.ID) != cluster.NativeID || actual.Label != cluster.Name || actual.Region != cluster.Region || !validEnvironmentCreateKubernetesVersion(actual.K8sVersion) {
+	if json.Unmarshal(raw, &actual) != nil || strconv.Itoa(actual.ID) != cluster.NativeID || actual.Label != cluster.Name || actual.Region != cluster.Region || !validEnvironmentCreateKubernetesVersion(actual.K8sVersion) {
 		return createProviderBlocker("exact allocated cluster metadata cannot be verified before provider state publication")
 	}
 	state["LKE_CLUSTER_VERSION"] = actual.K8sVersion
@@ -669,4 +683,12 @@ func environmentCreateHostMaterialPlan(execution *environmentCreateExecution) st
 		return execution.Journal.ProviderMaterialPlanSHA256
 	}
 	return execution.Journal.PlanSHA256
+}
+
+func beginEnvironmentCreateKubeconfig(execution *environmentCreateExecution, cluster environmentCreateProviderReceipt) error {
+	intent, _ := json.Marshal(map[string]any{"cluster": cluster, "destination": "kube/kubeconfig.yaml"})
+	if err := execution.BeginEntry("provider-kube-access", "provider", intent, time.Now().UTC()); err != nil {
+		return err
+	}
+	return nil
 }
