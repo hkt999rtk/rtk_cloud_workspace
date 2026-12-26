@@ -339,7 +339,7 @@ type Journal struct {
 // Execute requires the current plan, real qualification and a private rollback
 // root. It never automatically reverts schema, PKI state or a concurrent update.
 func (p *Plan) Execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, phaseFences ...PhaseFence) (resultErr error) {
-	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, false, RetainedFailure{}, nil, phaseFences...)
+	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, false, RetainedFailure{}, nil, nil, phaseFences...)
 }
 
 // ExecuteUpgrade uses the same input/owner fence at every phase and after
@@ -349,7 +349,7 @@ func (p *Plan) ExecuteUpgrade(ctx context.Context, backend Backend, sha, root st
 		return errors.New("upgrade plan and inventory fence required")
 	}
 	fence := func(ctx context.Context, p *Plan) error { _, err := inventory(ctx, p); return err }
-	return p.execute(ctx, backend, sha, root, qualify, fence, accept, false, RetainedFailure{}, inventory, inventory)
+	return p.execute(ctx, backend, sha, root, qualify, fence, accept, false, RetainedFailure{}, inventory, nil, inventory)
 }
 
 // ExecuteResumable continues only recorded, successful resource writes of the
@@ -357,7 +357,7 @@ func (p *Plan) ExecuteUpgrade(ctx context.Context, backend Backend, sha, root st
 // or business transaction. An uncertain in-flight write always needs separate
 // reconciliation; an absent owner never authorizes adoption or recreation.
 func (p *Plan) ExecuteResumable(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, phaseFences ...PhaseFence) error {
-	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, true, RetainedFailure{}, nil, phaseFences...)
+	return p.execute(ctx, backend, expectedDigest, privateRoot, qualify, fence, accept, true, RetainedFailure{}, nil, nil, phaseFences...)
 }
 
 const (
@@ -398,10 +398,10 @@ func (p *Plan) ResumeRetainedAcceptance(ctx context.Context, backend Backend, pl
 	// Only qualification precedes ownership. Both recovery fences take fresh
 	// inventory after the corresponding readiness waits under the Lease.
 	fence := func(ctx context.Context, plan *Plan) error { _, err := inventory(ctx, plan); return err }
-	return p.execute(ctx, backend, planSHA, root, qualify, fence, accept, false, failure, nil, inventory)
+	return p.execute(ctx, backend, planSHA, root, qualify, fence, accept, false, failure, nil, nil, inventory)
 }
 
-func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, resumable bool, recovery RetainedFailure, finalFence PhaseFence, phaseFences ...PhaseFence) (resultErr error) {
+func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, privateRoot string, qualify, fence, accept func(context.Context, *Plan) error, resumable bool, recovery RetainedFailure, finalFence PhaseFence, cleanup *ExportRetirement, phaseFences ...PhaseFence) (resultErr error) {
 	if expectedDigest == "" || expectedDigest != p.SHA256() {
 		return blocked("deployment.plan", "", "reviewed plan digest does not match", "repeat preflight and use its exact plan SHA-256")
 	}
@@ -457,7 +457,7 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 	admission := p
 	if resumable {
 		var err error
-		prior, err = p.resumableEvidence(privateRoot)
+		prior, err = cleanup.evidence(ctx, p, backend, privateRoot, false)
 		if err != nil {
 			return err
 		}
@@ -590,7 +590,7 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 	_, planErr := os.Lstat(filepath.Join(directory, "plan.json"))
 	journal := Journal{PlanSHA256: expectedDigest, Owners: map[string]string{}}
 	if resumable && prior != nil {
-		fresh, err := p.resumableEvidence(privateRoot)
+		fresh, err := cleanup.evidence(ctx, p, backend, privateRoot, true)
 		if err != nil || fresh == nil || !bytes.Equal(prior.planRaw, fresh.planRaw) || !bytes.Equal(prior.journalRaw, fresh.journalRaw) {
 			return existingExecutionEvidenceBlocker()
 		}
@@ -969,11 +969,27 @@ func (p *Plan) execute(ctx context.Context, backend Backend, expectedDigest, pri
 					if err = saveJournal(directory, journal); err != nil {
 						return err
 					}
+					if cleanup != nil {
+						if err = lease.Check(ctx); err != nil {
+							return err
+						}
+						if err = cleanup.recordAttempt(privateRoot, body); err != nil {
+							return err
+						}
+					}
 					var actual Object
 					// A failed response may follow a persisted API write. Preserve its
 					// in-flight journal evidence even though execution locks are released.
 					actual, err = backend.Write(ctx, resource.Action, body, false)
 					owner = String(Map(actual["metadata"])["uid"])
+					if err != nil && hasParent && resumable && p.isExportRetirement() {
+						if err = observeInterruptedDelete(ctx, backend, resource, err); err != nil {
+							err = fmt.Errorf("step=delete: %w", err)
+						} else {
+							owner = resource.UID
+							err = lease.Check(ctx)
+						}
+					}
 					if err == nil && (owner == "" || (resource.UID != "" && owner != resource.UID)) {
 						err = errors.New("Kubernetes update returned an unbound owner")
 					}
