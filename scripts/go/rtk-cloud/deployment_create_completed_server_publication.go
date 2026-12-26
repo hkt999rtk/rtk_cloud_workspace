@@ -59,24 +59,8 @@ func observeCompletedEnvironmentServerPublication(ctx context.Context, cfg deplo
 	if err != nil {
 		return bad("enrollment")
 	}
-	var job deploymentplan.Object
-	for _, r := range enrollment.Resources {
-		if r.Desired["kind"] == "Job" {
-			if job != nil {
-				return bad("enrollment-owner")
-			}
-			job = r.Desired
-		}
-	}
-	containers := certIssuerObjectList(environmentPKIPod(job)["containers"])
-	if len(containers) != 1 {
-		return bad("enrollment-recipe")
-	}
-	c := deploymentplan.Map(containers[0])
-	request := mqttFoundationEnv(c, "PKI_SERVER_BOOTSTRAP_REQUEST_ID")
-	originalSession, ok := strings.CutSuffix(request, ":"+owner.Name+":server")
-	if !ok || !environmentBootstrapOwnerUUID.MatchString(originalSession) || mqttFoundationEnv(c, "PKI_ENVIRONMENT") != cfg.Environment || mqttFoundationEnv(c, "PKI_SERVER_DOMAIN") != "service" || mqttFoundationEnv(c, "PKI_SERVER_NAME") != serverName || mqttFoundationEnv(c, "PKI_SERVER_DNS_NAMES") != serverName || mqttFoundationEnv(c, "PKI_SERVER_ROOT_SHA256") != service.Root.RootFingerprint || mqttFoundationEnv(c, "PKI_SERVER_IDENTITY_STATE") != serverPath || mqttFoundationEnv(c, "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_STATE") != owner.ClientState || mqttFoundationEnv(c, "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_SUBJECT") != "service:"+owner.Role || mqttFoundationEnv(c, "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_ROOT_SHA256") != service.Root.RootFingerprint {
-		return bad("original-server-request")
+	if reason := originalServerEnrollmentFailure(enrollment, owner, cfg.Environment, serverName, serverPath, service.Root.RootFingerprint); reason != "" {
+		return bad(reason)
 	}
 	readerName := "pki-export-" + owner.Name + "-" + runtime.ExecutionSHA256[:12]
 	readerID := "Deployment/" + ns + "/" + readerName
@@ -88,15 +72,7 @@ func observeCompletedEnvironmentServerPublication(ctx context.Context, cfg deplo
 	if reader == nil {
 		return bad("reader")
 	}
-	var proof struct {
-		Certificate string                            `json:"certificate_sha256"`
-		Reader      string                            `json:"reader_uid"`
-		Pod         string                            `json:"pod_uid"`
-		ReplicaSet  string                            `json:"replicaset_uid"`
-		Server      string                            `json:"server_name"`
-		Client      *environmentCustodyStateReference `json:"client_state"`
-		State       *environmentCustodyStateReference `json:"server_state"`
-	}
+	var proof createServerExportProof
 	exported := createOpenBaoACKCompletionEntry(e.Journal, "server-export-"+owner.Name)
 	if exported == nil || exported.State != "completed" || exported.Phase != "bootstrap" || exported.CompletedAt.IsZero() || decodeEnvironmentJSON(exported.Receipt, &proof) != nil || proof.Server != serverName || proof.Reader != cj.Owners[readerID] || !environmentBootstrapOwnerUUID.MatchString(proof.Reader) || !environmentBootstrapOwnerUUID.MatchString(proof.Pod) || !environmentBootstrapOwnerUUID.MatchString(proof.ReplicaSet) || !environmentPreflightDigest.MatchString(proof.Certificate) {
 		return bad("export-receipt")
@@ -385,4 +361,39 @@ func readCompletedEnvironmentAccountServer(ctx context.Context, cfg deploymentCo
 	}
 	material.registrationCore = definitions
 	return material, nil
+}
+
+type createServerExportProof struct {
+	Certificate string                            `json:"certificate_sha256"`
+	Reader      string                            `json:"reader_uid"`
+	Pod         string                            `json:"pod_uid"`
+	ReplicaSet  string                            `json:"replicaset_uid"`
+	Server      string                            `json:"server_name"`
+	Client      *environmentCustodyStateReference `json:"client_state"`
+	State       *environmentCustodyStateReference `json:"server_state"`
+}
+
+// Check the admitted request, including its original bootstrap session, without
+// asking the issuer to repeat enrollment.
+func originalServerEnrollmentFailure(enrollment *deploymentplan.Plan, owner environmentCreateApplicationOwner, environment, serverName, serverPath, root string) string {
+	var job deploymentplan.Object
+	for _, r := range enrollment.Resources {
+		if r.Desired["kind"] == "Job" {
+			if job != nil {
+				return "enrollment-owner"
+			}
+			job = r.Desired
+		}
+	}
+	containers := certIssuerObjectList(environmentPKIPod(job)["containers"])
+	if len(containers) != 1 {
+		return "enrollment-recipe"
+	}
+	c := deploymentplan.Map(containers[0])
+	request := mqttFoundationEnv(c, "PKI_SERVER_BOOTSTRAP_REQUEST_ID")
+	originalSession, ok := strings.CutSuffix(request, ":"+owner.Name+":server")
+	if !ok || !environmentBootstrapOwnerUUID.MatchString(originalSession) || mqttFoundationEnv(c, "PKI_ENVIRONMENT") != environment || mqttFoundationEnv(c, "PKI_SERVER_DOMAIN") != "service" || mqttFoundationEnv(c, "PKI_SERVER_NAME") != serverName || mqttFoundationEnv(c, "PKI_SERVER_DNS_NAMES") != serverName || mqttFoundationEnv(c, "PKI_SERVER_ROOT_SHA256") != root || mqttFoundationEnv(c, "PKI_SERVER_IDENTITY_STATE") != serverPath || mqttFoundationEnv(c, "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_STATE") != owner.ClientState || mqttFoundationEnv(c, "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_SUBJECT") != "service:"+owner.Role || mqttFoundationEnv(c, "PKI_SERVER_BOOTSTRAP_OWNER_CLIENT_ROOT_SHA256") != root {
+		return "original-server-request"
+	}
+	return ""
 }
