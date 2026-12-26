@@ -160,7 +160,7 @@ func qualifyEnvironmentCreatePlanForCheckpoint(ctx context.Context, cfg deployme
 		{"deployment.create.target", func(ctx context.Context) error {
 			if original != nil {
 				e := original.Execution
-				if e == nil || e.Store != store || e.Journal.PlanSHA256 != sha || e.Check(ctx) != nil {
+				if e == nil || e.Store != store || (e.Journal.PlanSHA256 != sha && (original.applicationResume == nil || e.Journal.OriginalJournal == "")) || e.Check(ctx) != nil {
 					return environmentCreateBlocker("deployment.create.target", "original create owner or immutable plan changed")
 				}
 				admitted, _, err := loadEnvironmentCreateAdmittedGeneration(store, e.Journal.PlanSHA256, e.Journal.ArtifactSHA256)
@@ -179,7 +179,11 @@ func qualifyEnvironmentCreatePlanForCheckpoint(ctx context.Context, cfg deployme
 			return qualifyEnvironmentCreateProviders(ctx, cfg, plan.Provider, operator)
 		}},
 		{"deployment.create.bootstrap", func(ctx context.Context) error {
-			if original != nil {
+			if original != nil && original.applicationResume != nil {
+				if err := original.applicationResume.prepare(ctx, cfg, plan, operator, original, ""); err != nil {
+					return err
+				}
+			} else if original != nil {
 				if err := qualifyEnvironmentCreateBootstrapCapabilities(ctx, cfg, plan.Bootstrap, store, operator); err != nil {
 					return err
 				}
@@ -253,6 +257,11 @@ func runUnifiedFreshEnvironmentDeployment(ctx context.Context, cfg deploymentCon
 		})
 		if err != nil {
 			return emitEnvironmentCreateFailure(out, diagnostics, o, report, err)
+		}
+		for _, gate := range artifact.Qualification.Gates {
+			if gate.ID == "deployment.create.bootstrap" && gate.EvidenceSHA256 != artifact.PlanSHA256 {
+				return emitEnvironmentCreateFailure(out, diagnostics, o, report, environmentCreateBlocker("deployment.preflight.proof", "checkpoint qualification cannot authorize fresh creation"))
+			}
 		}
 		var plan environmentCreatePlan
 		if decodeEnvironmentJSON(artifact.Plan, &plan) != nil || validateEnvironmentCreatePlan(cfg, &plan, operator) != nil {

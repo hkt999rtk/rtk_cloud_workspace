@@ -62,6 +62,9 @@ func isOpenBaoFirstEarlyCheckpoint(j environmentCreateJournal) bool {
 // inspection only selects one; the original engine still verifies all native
 // ownership, signing outcomes, identity material and six required gates.
 func createRecoveryCheckpointProfile(j environmentCreateJournal) (string, string) {
+	if applicationResumeCheckpoint(j) {
+		return applicationResumeProfile, ""
+	}
 	if _, ok := serverSecretCheckpoint(j); ok {
 		return serverSecretRecoveryCommand, ""
 	}
@@ -384,6 +387,9 @@ func createCheckpointPreflightHint(cfg deploymentConfig, store secretStore) erro
 	checkpoint, err := inspectCreateRecoveryCheckpoint(cfg, store)
 	if err != nil {
 		return &deploymentplan.Blocker{ID: "deployment.create.checkpoint", Cause: "an execution fence exists but its original create owner or private journal cannot be safely inspected", Next: "inspect the selected canonical owner and journal; preserve the fence and original identities; never substitute another worktree or environment"}
+	}
+	if checkpoint.Profile == applicationResumeProfile {
+		return &deploymentplan.Blocker{ID: "deployment.create.checkpoint", Cause: "original application server publications are complete", Next: "run scripts/deploy-environment.sh preflight --operation create --environment " + cfg.Environment + " --parent-plan-sha256 " + checkpoint.Journal.PlanSHA256 + " --read-only"}
 	}
 	if checkpoint.Profile == serverSecretRecoveryCommand {
 		return serverPublicationHint(checkpoint.Journal)

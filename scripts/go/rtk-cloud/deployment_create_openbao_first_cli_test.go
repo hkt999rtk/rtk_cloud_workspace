@@ -48,7 +48,7 @@ func TestOpenBaoFirstCreateOptionsPreserveExplicitScope(t *testing.T) {
 // The production dispatcher must reject absent ordinary GO or source evidence
 // before any native API call. Original plans, keys and parent bytes stay exact.
 func TestOpenBaoFirstCreateEntryRequiresOrdinaryGOAndSourceProof(t *testing.T) {
-	for _, mode := range []string{"missing-go", "invalid-source-binding", "missing-source", "foreign-parent", "failed-preflight"} {
+	for _, mode := range []string{"missing-go", "invalid-source-binding", "missing-source", "foreign-parent", "failed-preflight", "application-missing-go", "application-wrong-cluster", "application-stale-go"} {
 		t.Run(mode, func(t *testing.T) {
 			providerCfg, operator := createProviderTestFixture(t, "dev")
 			mutations := createProviderTestAPI(t, nil)
@@ -58,6 +58,7 @@ func TestOpenBaoFirstCreateEntryRequiresOrdinaryGOAndSourceProof(t *testing.T) {
 			}
 			cfg, store, _, prior := createStateFixture(t, "dev")
 			cfg.Values["DEPLOYMENT_ROLLOUT_TIMEOUT_SECONDS"] = "300"
+			cfg.Values["DEPLOYMENT_UPGRADE_WINDOW_SECONDS"] = "3600"
 			for key, value := range operator {
 				if err := store.write(filepath.Join("operator/env", key), []byte(value), false); err != nil {
 					t.Fatal(err)
@@ -89,9 +90,6 @@ func TestOpenBaoFirstCreateEntryRequiresOrdinaryGOAndSourceProof(t *testing.T) {
 				t.Fatal(err)
 			}
 			recordOpenBaoFirstTestTransport(t, cfg, store, e, lkeOpenBaoDNSNames(environmentCreateProviderValues(cfg)), "completed")
-			if err := e.Close(); err != nil {
-				t.Fatal(err)
-			}
 			kube, err := yaml.Marshal(frozenKubernetesFixture(t))
 			t.Setenv("RTK_CLOUD_CONFIG_ROOT", store.ConfigRoot)
 			if err != nil {
@@ -99,6 +97,18 @@ func TestOpenBaoFirstCreateEntryRequiresOrdinaryGOAndSourceProof(t *testing.T) {
 			}
 			if err := store.write("kube/kubeconfig.yaml", kube, false); err != nil {
 				t.Fatal(err)
+			}
+			if strings.HasPrefix(mode, "application-") {
+				seedApplicationResumeJournal(t, e)
+				access := &e.Journal.Entries[0]
+				access.Key, access.Phase = "provider-kube-access", "provider"
+				access.Receipt = mustProviderRecoveryJSON(map[string]string{"kubeconfig_sha256": environmentPreflightBytesSHA256(kube)})
+				if mode == "application-wrong-cluster" {
+					access.Receipt = mustProviderRecoveryJSON(map[string]string{"kubeconfig_sha256": strings.Repeat("f", 64)})
+				}
+				if err := e.save(); err != nil {
+					t.Fatal(err)
+				}
 			}
 			calls := filepath.Join(t.TempDir(), "native-calls")
 			shim := filepath.Join(t.TempDir(), "kubectl")
@@ -108,9 +118,20 @@ func TestOpenBaoFirstCreateEntryRequiresOrdinaryGOAndSourceProof(t *testing.T) {
 			}
 			t.Setenv("RTK_CLOUD_KUBECTL", shim)
 			t.Setenv("RTK_ENTRY_NATIVE_CALLS", calls)
+			if strings.HasPrefix(mode, "application-") {
+				before := createBootstrapStateSnapshot(t, store.Root)
+				var review bytes.Buffer
+				if err := reviewCreateApplication(t.Context(), cfg, e, operator, &review); err == nil || strings.Contains(review.String(), "PASS") || !strings.Contains(review.String(), "journal=unchanged") {
+					t.Fatal("review accepted missing provider ledger or failed to verify the journal", err, review.String())
+				}
+				assertRecoveryContractReadOnly(t, store, before)
+			}
+			if err := e.Close(); err != nil {
+				t.Fatal(err)
+			}
 			o := unifiedDeploymentOptions{Action: "create", Operation: "create", Environment: "dev", Confirm: plan.Stack, PlanSHA256: sha, Timeout: time.Hour}
 			switch mode {
-			case "missing-go":
+			case "missing-go", "application-missing-go":
 				if err := invalidateEnvironmentPreflightProof(cfg); err != nil {
 					t.Fatal(err)
 				}
@@ -144,6 +165,12 @@ func TestOpenBaoFirstCreateEntryRequiresOrdinaryGOAndSourceProof(t *testing.T) {
 				if err := store.write("deployment/create/preflight/active.json", mustProviderRecoveryJSON(active), true); err != nil {
 					t.Fatal(err)
 				}
+			case "application-stale-go":
+				var fresh bytes.Buffer
+				err := runUnifiedFreshEnvironmentDeployment(t.Context(), cfg, o, &unifiedDeploymentReport{}, &fresh, io.Discard, defaultEnvironmentCreateDependencies())
+				if err == nil || !strings.Contains(fresh.String()+err.Error(), "checkpoint qualification cannot authorize fresh creation") {
+					t.Fatal("checkpoint proof authorized a fresh execution", err, fresh.String())
+				}
 			case "foreign-parent":
 				o.ParentPlanSHA256 = strings.Repeat("e", 64)
 			case "failed-preflight":
@@ -160,6 +187,11 @@ func TestOpenBaoFirstCreateEntryRequiresOrdinaryGOAndSourceProof(t *testing.T) {
 			handled, err := tryUnifiedOpenBaoFirstCreate(t.Context(), cfg, o, &report, &out, io.Discard)
 			if !handled || err == nil || report.Completed || report.Decision == "GO" || !strings.Contains(out.String(), "NO-GO environment=dev") {
 				t.Fatal("dispatcher authorized incomplete evidence", handled, err, out.String())
+			}
+			if mode == "application-missing-go" || mode == "application-stale-go" {
+				if report.Plan == nil || len(report.Plan.Resources) != 5 || report.Plan.Resources[1].ID != "Stage/managed-application-owners" {
+					t.Fatal("application continuation did not select the remaining plan", out.String())
+				}
 			}
 			if _, err := os.Lstat(calls); !os.IsNotExist(err) {
 				t.Fatal("failed authorization reached native API", err)

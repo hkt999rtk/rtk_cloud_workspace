@@ -33,6 +33,73 @@ func openBaoFirstCompletedEntry(j environmentCreateJournal, key, phase string) (
 	return found, nil
 }
 
+// A provider handoff copies completed entries verbatim. Check each receipt
+// against the admission that produced it, without backdating the new owner.
+// Later stages and newly allocated resources retain their own admission time.
+func originalCreateProviderEntry(e *environmentCreateExecution, key string) (*environmentCreateJournalEntry, error) {
+	j := e.Journal
+	if j.OriginalJournal == "" && j.ProviderMaterialPlanSHA256 == "" && j.OriginalJournalSHA256 == "" {
+		return openBaoFirstCompletedEntry(j, key, "provider")
+	}
+	bad := func() (*environmentCreateJournalEntry, error) {
+		return nil, createProviderRecoveryBlock("provider receipt differs from its authenticated handoff: " + key)
+	}
+	material := environmentCreateHostMaterialPlan(e)
+	seen := map[string]bool{}
+	var result *environmentCreateJournalEntry
+	for j.OriginalJournal != "" {
+		if seen[j.PlanSHA256] || !environmentPreflightDigest.MatchString(j.PlanSHA256) || j.ProviderMaterialPlanSHA256 != material {
+			return bad()
+		}
+		seen[j.PlanSHA256] = true
+		a, err := readProviderRecoveryAdmission(filepath.Join(e.Store.Root, "deployment/create/recovery", j.PlanSHA256, "qualification.json"), j.PlanSHA256, j.AdmittedAt)
+		p := a.Plan
+		if err != nil || deploymentplan.Digest(a) != j.ArtifactSHA256 || !environmentPreflightDigest.MatchString(p.OriginalPlanSHA256) || p.OriginalJournal != j.OriginalJournal || p.OriginalJournalSHA256 != j.OriginalJournalSHA256 || !strings.HasPrefix(p.OriginalJournal, "deployment/create/executions/"+p.OriginalPlanSHA256+"/execution-") {
+			return bad()
+		}
+		path, err := privateDeploymentStatePath(e.Store.Environment, p.OriginalJournal)
+		var parent environmentCreateJournal
+		var owner environmentCreateOwner
+		if err != nil || filepath.Base(path) != "journal.json" || readEnvironmentPreflightJSON(path, &parent) != nil || deploymentplan.Digest(parent) != p.OriginalJournalSHA256 || parent.PlanSHA256 != p.OriginalPlanSHA256 || parent.Environment != j.Environment || parent.Stack != j.Stack || parent.AdmittedAt.After(j.AdmittedAt) ||
+			readEnvironmentPreflightJSON(filepath.Join(filepath.Dir(path), "owner-recovery-handoff/owner.json"), &owner) != nil || deploymentplan.Digest(owner) != p.OriginalOwnerSHA256 || owner.Journal != p.OriginalJournal || owner.OwnerToken != parent.OwnerToken || owner.PlanSHA256 != parent.PlanSHA256 || owner.Environment != parent.Environment || owner.Stack != parent.Stack {
+			return bad()
+		}
+		n := 0
+		for _, entry := range parent.Entries {
+			if entry.Phase != "provider" || entry.State != "completed" {
+				continue
+			}
+			if n >= len(j.Entries) || deploymentplan.Digest(entry) != deploymentplan.Digest(j.Entries[n]) || entry.CompletedAt.After(j.AdmittedAt) {
+				return bad()
+			}
+			n++
+		}
+		// Only the authenticated prefix may predate this admission.
+		for i, x := range j.Entries {
+			if i >= n && x.StartedAt.Before(j.AdmittedAt) {
+				return bad()
+			}
+			if x.Key == key && i >= n {
+				if result != nil {
+					return bad()
+				}
+				result, err = openBaoFirstCompletedEntry(j, key, "provider")
+				if err != nil {
+					return bad()
+				}
+			}
+		}
+		j = parent
+	}
+	if j.PlanSHA256 != material || j.OriginalJournalSHA256 != "" || j.ProviderMaterialPlanSHA256 != "" {
+		return bad()
+	}
+	if result != nil {
+		return result, nil
+	}
+	return openBaoFirstCompletedEntry(j, key, "provider")
+}
+
 func openBaoFirstIntentMatches(entry *environmentCreateJournalEntry, intent any) bool {
 	raw, err := json.Marshal(intent)
 	if err != nil {
@@ -217,11 +284,11 @@ func verifyOpenBaoFirstOuterGates(ctx context.Context, cfg deploymentConfig, sto
 	}
 	var cluster environmentCreateProviderReceipt
 	for _, resource := range plan.Provider.Resources {
-		entry, err := openBaoFirstCompletedEntry(e.Journal, resource.Key, "provider")
+		entry, err := originalCreateProviderEntry(e, resource.Key)
 		if err != nil {
 			return err
 		}
-		material, err := readOpenBaoFirstProviderMaterial(store, e.Journal.PlanSHA256, resource)
+		material, err := readOpenBaoFirstProviderMaterial(store, environmentCreateHostMaterialPlan(e), resource)
 		if err != nil || !openBaoFirstIntentMatches(entry, struct {
 			Resource       environmentCreateProviderResource `json:"resource"`
 			MaterialSHA256 string                            `json:"material_sha256"`
@@ -244,7 +311,7 @@ func verifyOpenBaoFirstOuterGates(ctx context.Context, cfg deploymentConfig, sto
 			cluster = receipt
 		}
 	}
-	entry, err := openBaoFirstCompletedEntry(e.Journal, "provider-kube-access", "provider")
+	entry, err := originalCreateProviderEntry(e, "provider-kube-access")
 	if err != nil {
 		return err
 	}

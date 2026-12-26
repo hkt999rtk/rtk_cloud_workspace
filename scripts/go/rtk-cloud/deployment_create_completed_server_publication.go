@@ -18,6 +18,12 @@ import (
 // producer; a new temporary session must not reenroll the permanent server or
 // resurrect its retired exporter.
 func observeCompletedEnvironmentServerPublication(ctx context.Context, cfg deploymentConfig, p environmentCreateBootstrapPlan, runtime environmentCreateBootstrapRuntime, service environmentCreateServiceCeremony, owner environmentCreateApplicationOwner) (bool, error) {
+	return verifyCompletedServerPublication(ctx, cfg, p, runtime, service, owner, true)
+}
+
+// Preflight verifies original Jobs, retirement, serving Secret, private key
+// and chain without launching inspection Jobs. Execution also requires KV.
+func verifyCompletedServerPublication(ctx context.Context, cfg deploymentConfig, p environmentCreateBootstrapPlan, runtime environmentCreateBootstrapRuntime, service environmentCreateServiceCeremony, owner environmentCreateApplicationOwner, inspectKV bool) (bool, error) {
 	e := runtime.Execution
 	if e == nil || cfg.Values["PKI_STATE_BACKEND"] != "openbao" {
 		return false, nil
@@ -135,6 +141,9 @@ func observeCompletedEnvironmentServerPublication(ctx context.Context, cfg deplo
 	issuer, ie := parseFirstCertificatePEM([]byte(service.Intermediate.Certificate))
 	if len(data) != 3 || ce != nil || ke != nil || ae != nil || pe != nil || len(pair.Certificate) != 3 || chainErr != nil || len(chain) != 3 || re != nil || ie != nil || string(ca) != service.Root.Certificate || environmentPreflightBytesSHA256(cert) != proof.Certificate || environmentPreflightBytesSHA256(root.Raw) != service.Root.RootFingerprint || !bytes.Equal(chain[1].Raw, issuer.Raw) || !bytes.Equal(chain[2].Raw, root.Raw) || issuer.CheckSignatureFrom(root) != nil || chain[0].CheckSignatureFrom(issuer) != nil || chain[0].VerifyHostname(serverName) != nil || !slices.Equal(chain[0].DNSNames, []string{serverName}) || !chain[0].NotAfter.After(time.Now()) || chain[0].NotBefore.After(time.Now()) {
 		return bad("registered-certificate")
+	}
+	if !inspectKV {
+		return true, verifyCurrent()
 	}
 	source := environmentPKIPod(reader.Desired)
 	for _, ref := range []*environmentCustodyStateReference{proof.Client, proof.State} {

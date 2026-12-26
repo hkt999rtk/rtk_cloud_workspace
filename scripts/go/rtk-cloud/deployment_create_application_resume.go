@@ -1,0 +1,418 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"strings"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
+)
+
+const applicationReviewCommand = "check-create-application-resume"
+const applicationResumeProfile = "openbao-application-owners"
+
+// Select by the two complete publication transactions, never by journal length.
+// An interrupted child must have its own frozen intent before it can resume.
+func applicationResumeCheckpoint(j environmentCreateJournal) bool {
+	if len(j.Entries) < 12 || (j.Environment != "dev" && j.Environment != "staging") {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, x := range j.Entries {
+		if seen[x.Key] || x.State != "completed" || x.StartedAt.IsZero() || x.CompletedAt.Before(x.StartedAt) || len(x.Receipt) == 0 || !environmentPreflightDigest.MatchString(x.IntentSHA256) {
+			return false
+		}
+		seen[x.Key] = true
+	}
+	if seen["kubernetes/managed-application-owners"] || seen["kubernetes/workload"] || seen["product-identities/fresh"] {
+		return false
+	}
+	if seen["kubernetes/application-initial-crls"] {
+		last := j.Entries[len(j.Entries)-1]
+		if last.Key != "kubernetes/application-initial-crls" || last.Phase != "application-initial-crls" {
+			return false
+		}
+		j.Entries = j.Entries[:len(j.Entries)-1]
+	}
+	for _, owner := range []string{"video-cloud-api-app-pki", "video-cloud-api-pki"} {
+		n := len(j.Entries)
+		if n < 6 {
+			return false
+		}
+		x := j.Entries[n-1]
+		if x.Phase != "server-secret-"+owner || x.Key != "kubernetes/"+x.Phase || x.StartedAt.Before(j.Entries[n-2].CompletedAt) {
+			return false
+		}
+		j.Entries = j.Entries[:n-1]
+		if _, err := exportRetirementStage(j, true); err != nil || j.Entries[n-4].Key != "server-export-"+owner {
+			return false
+		}
+		j.Entries = j.Entries[:n-6]
+	}
+	return true
+}
+
+type applicationResumeExecutor func(context.Context, string, *deploymentplan.Plan) error
+
+type createApplicationResume struct {
+	execute              applicationResumeExecutor
+	roots, intermediates map[string]environmentCreateRegisteredIssuer
+	prefixSHA            string
+	count                int
+	stages               []applicationResumeStage
+	proof                string
+	clients              string
+	materials            map[string]string
+}
+type applicationResumeStage struct {
+	name string
+	plan *deploymentplan.Plan
+}
+
+func (r *createApplicationResume) check(ctx context.Context, e *environmentCreateExecution) error {
+	if e == nil || r.count <= 0 || len(e.Journal.Entries) < r.count || deploymentplan.Digest(e.Journal.Entries[:r.count]) != r.prefixSHA {
+		return createProviderRecoveryBlock("original application publication receipts changed")
+	}
+	return e.Check(ctx)
+}
+
+func (r *createApplicationResume) apply(ctx context.Context, e *environmentCreateExecution, apply applicationResumeExecutor) error {
+	if err := r.check(ctx, e); err != nil {
+		return err
+	}
+	if apply == nil || len(e.Journal.Entries) != r.count || !applicationResumeCheckpoint(e.Journal) || len(r.stages) != 2 || r.stages[0].name != "application-initial-crls" || r.stages[1].name != "managed-application-owners" {
+		return createProviderRecoveryBlock("application continuation requires its exact original entry point and ordered stages")
+	}
+	for _, stage := range r.stages {
+		if stage.plan == nil || stage.plan.Environment != e.Journal.Environment || stage.plan.Stack != e.Journal.Stack {
+			return createProviderRecoveryBlock("qualified application child belongs to another environment")
+		}
+	}
+	for _, stage := range r.stages {
+		if err := apply(ctx, stage.name, stage.plan); err != nil {
+			return err
+		}
+		if err := r.check(ctx, e); err != nil {
+			return err
+		}
+		accepted, _, err := managedTransportPostAcceptedStage(e.Store, e, "kubernetes/"+stage.name)
+		if err != nil || accepted.SHA256() != stage.plan.SHA256() {
+			return createProviderRecoveryBlock("application child acceptance differs from its qualified input: " + stage.name)
+		}
+	}
+	return nil
+}
+
+// Scoped review holds the original execution lock, never publishes a GO,
+// authenticates a new session, starts a Job or invokes a write adapter.
+func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *environmentCreateExecution, operator map[string]string, out io.Writer) error {
+	if e == nil || !applicationResumeCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || e.Check(ctx) != nil {
+		return createProviderRecoveryBlock("expected the original completed API publication checkpoint")
+	}
+	return reportApplicationReview(ctx, e, out, func() error {
+		parent, err := authenticatedCreateOperatorPlan(e.Store, e)
+		if err != nil {
+			return err
+		}
+		if err := validateEnvironmentCreatePlan(cfg, parent, operator); err != nil {
+			return err
+		}
+		b, err := applicationResumeBackend(cfg, e)
+		if err != nil {
+			return err
+		}
+		if err := verifyOpenBaoFirstOuterGates(ctx, cfg, e.Store, e, b, operator); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "provider=retained resources=%d\n", len(parent.Provider.Resources))
+		runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: e.Journal.PlanSHA256, Backend: b}
+		r := &createApplicationResume{}
+		return r.history(ctx, cfg, parent, &runtime, out)
+	})
+}
+
+// Check the fence and journal on every exit, including blocked prerequisites.
+func reportApplicationReview(ctx context.Context, e *environmentCreateExecution, out io.Writer, check func() error) error {
+	before := deploymentplan.Digest(e.Journal)
+	fmt.Fprintf(out, "scope=application-resume environment=%s parent=%s completed=%d prefix=%s\n", e.Journal.Environment, e.Journal.PlanSHA256, len(e.Journal.Entries), deploymentplan.Digest(e.Journal.Entries))
+	err := check()
+	if e.Check(ctx) != nil || deploymentplan.Digest(e.Journal) != before {
+		return createProviderRecoveryBlock("original journal changed during application review")
+	}
+	fmt.Fprintf(out, "journal=unchanged completed=%d deployment_authorized=false\n", len(e.Journal.Entries))
+	if err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "PASS scope=application-resume next=managed-application-owners requires=create-preflight")
+	return nil
+}
+
+func applicationResumeBackend(cfg deploymentConfig, e *environmentCreateExecution) (environmentKubernetesBackend, error) {
+	access, err := originalCreateProviderEntry(e, "provider-kube-access")
+	raw, readErr := readBoundedEnvironmentFile(e.Store.KubeconfigPath(), true)
+	if err != nil || readErr != nil || jsonRawObject(access.Receipt)["kubeconfig_sha256"] != environmentPreflightBytesSHA256(raw) {
+		return environmentKubernetesBackend{}, createProviderRecoveryBlock("original Kubernetes access changed")
+	}
+	return newEnvironmentKubernetesBackendForConfig(string(raw), cfg)
+}
+
+// Read-only dependencies cannot apply a child, renew a session, or publish GO.
+type applicationHistoryReader struct {
+	registry     func() error
+	custody      func() (*environmentCustodyBinding, error)
+	publications func(environmentCreateServiceCeremony) error
+	stage        func(string) error
+	clients      func(environmentCreateServiceCeremony, []string) (string, error)
+	session      func(environmentCreateRegisteredIssuer, bool) (environmentCreateServiceCeremony, error)
+}
+
+func (r *createApplicationResume) history(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, original *environmentCreateBootstrapRuntime, out io.Writer) error {
+
+	e, b := original.Execution, original.Backend
+	if e == nil {
+		return createProviderRecoveryBlock("missing application execution")
+	}
+	store := e.Store
+	read := applicationHistoryReader{
+		registry: func() error {
+			p := &createFoundationRecoveryPlan{Plan: *plan, Materials: r.materials}
+			return verifyPublishedApplicationRegistry(ctx, cfg, store, e, b, p, r.roots, r.intermediates)
+		},
+		custody: func() (*environmentCustodyBinding, error) {
+			return readInitializedCreateCustodyBinding(cfg, store, e.Journal.PlanSHA256, e)
+		},
+		publications: func(s environmentCreateServiceCeremony) error {
+			return verifyApplicationPublications(ctx, cfg, plan.Bootstrap, *original, s, false)
+		},
+		stage: func(name string) error {
+			_, err := verifyAcceptedStageAfterRecordedHistory(ctx, store, e, b, "kubernetes/"+name)
+			return err
+		},
+		clients: func(s environmentCreateServiceCeremony, core []string) (string, error) {
+			return readManagedSessionClients(ctx, cfg, *original, s, core)
+		},
+		session: func(root environmentCreateRegisteredIssuer, required bool) (environmentCreateServiceCeremony, error) {
+			return restoreRegisteredServiceSession(ctx, cfg, store, e, b, *plan, root, required, true)
+		},
+	}
+	return r.verifyHistory(ctx, cfg, plan, original, out, read)
+}
+
+// Verify the original outputs before testing whether the session still
+// permits outstanding product enrollment. An expired session cannot be used.
+func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, original *environmentCreateBootstrapRuntime, out io.Writer, read applicationHistoryReader) error {
+	e := original.Execution
+	if e == nil || !applicationResumeCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || plan.Environment != cfg.Environment || plan.Stack != e.Journal.Stack || original.ExecutionSHA256 != e.Journal.PlanSHA256 || original.Backend.Store != e.Store || cfg.Values["PKI_STATE_BACKEND"] != "openbao" || !plan.OpenBaoFirst || e.Check(ctx) != nil {
+		return createProviderRecoveryBlock("application continuation requires both original completed server publications")
+	}
+	r.count, r.prefixSHA = len(e.Journal.Entries), deploymentplan.Digest(e.Journal.Entries)
+	r.roots, r.intermediates = map[string]environmentCreateRegisteredIssuer{}, map[string]environmentCreateRegisteredIssuer{}
+	r.materials = map[string]string{}
+
+	if err := read.registry(); err != nil {
+		return err
+	}
+	custody, err := read.custody()
+	if err != nil {
+		return err
+	}
+	if custody == nil || custody.Generation != e.Journal.PlanSHA256 || custody.ServiceRootSHA256 != r.roots["service"].RootFingerprint || custody.OpenBaoRootSHA256 != r.roots["openbao_tls"].RootFingerprint {
+		return createProviderRecoveryBlock("application custody differs from the published Service or OpenBao authority")
+	}
+	original.Custody = custody
+	s := environmentCreateServiceCeremony{Root: r.roots["service"], Intermediate: r.intermediates["service"]}
+	if err := read.publications(s); err != nil {
+		return err
+	}
+	fmt.Fprintln(out, "issuers=verified serving_secrets=2 retired_exporters=2")
+	for _, stage := range []string{"application-client-enrollment", "app-intermediate-trust", "transport-managed-hosts"} {
+		if err := read.stage(stage); err != nil {
+			return err
+		}
+	}
+	core, err := environmentCreateBootstrapSubjects(cfg)
+	if err != nil {
+		return err
+	}
+	clients, err := read.clients(s, core)
+	if err != nil {
+		return err
+	}
+
+	r.clients = clients
+	fmt.Fprintln(out, "prior_owners=verified clients=verified")
+	service, err := read.session(s.Root, len(plan.Bootstrap.ProductIdentities) > 0)
+	if err != nil {
+		return err
+	}
+	if service.Root.ID != s.Root.ID || service.Intermediate.ID != s.Intermediate.ID || deploymentplan.Digest(service.Intermediate.Document) != deploymentplan.Digest(r.intermediates["service"].Document) {
+		return createProviderRecoveryBlock("registered Service intermediate changed")
+	}
+
+	original.AcceptedIssuerEnrollment = &service
+	return r.check(ctx, e)
+}
+
+func verifyApplicationPublications(ctx context.Context, cfg deploymentConfig, bootstrap environmentCreateBootstrapPlan, runtime environmentCreateBootstrapRuntime, s environmentCreateServiceCeremony, inspectKV bool) error {
+	verifiedOwners := 0
+	for _, owner := range environmentCreateApplicationOwners() {
+		if owner.Name != "video-cloud-api-pki" && owner.Name != "video-cloud-api-app-pki" {
+			continue
+		}
+		verifiedOwners++
+		verified, err := verifyCompletedServerPublication(ctx, cfg, bootstrap, runtime, s, owner, inspectKV)
+		if err != nil {
+			return err
+		}
+		if !verified {
+			return createProviderRecoveryBlock("missing original TLS publication for " + owner.Name)
+		}
+	}
+	if verifiedOwners != 2 {
+		return createProviderRecoveryBlock("expected both managed application server identities")
+	}
+
+	return nil
+}
+
+// Reconstruct consumers from the published authorities. This path has no
+// provider, issuer ceremony, enrollment, export or retirement executor.
+func (r *createApplicationResume) prepare(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, operator map[string]string, original *environmentCreateBootstrapRuntime, expectedProof string) error {
+	if err := r.history(ctx, cfg, plan, original, io.Discard); err != nil {
+		return err
+	}
+	e, b := original.Execution, original.Backend
+	store := e.Store
+	if expectedProof == "" {
+		publications := map[string]string{}
+		for _, domain := range managedPKIDomains {
+			publications["pki/"+domain+"/issuer.json"] = r.materials["accepted-service-core-managed-published-"+domain]
+		}
+		if err := qualifyEnvironmentCreateBootstrapCapabilitiesWithMode(ctx, cfg, plan.Bootstrap, store, operator, publications, "", true, r.roots["service"].ID, r.roots["mqtt"].ID, r.roots["openbao_tls"].ID, r.roots["app"].ID); err != nil {
+			return err
+		}
+	}
+
+	s := *original.AcceptedIssuerEnrollment
+	runtime, err := prepareRegisteredIssuerRuntime(ctx, cfg, store, e, b, operator, *plan, nil, func(*environmentCreatePKIClient) (environmentCreateServiceCeremony, error) { return s, nil })
+	if err != nil {
+		return err
+	}
+	runtime.ServiceCeremony, runtime.Custody, runtime.applicationResume = &s, original.Custody, r
+	runtime.InitialListeners, err = configureCreateBrokerServiceConsumer(plan.Bootstrap, runtime.InitialListeners)
+	if err != nil {
+		return err
+	}
+	ctx = withEnvironmentCreateBootstrapRuntime(ctx, runtime)
+	apps, err := renderEnvironmentCreateApplicationOwners(ctx, cfg, plan.Bootstrap, plan.Release, store, operator, s)
+	if err != nil {
+		return err
+	}
+	if err := r.planOwners(ctx, cfg, plan, runtime, apps, b.Inventory, expectedProof); err != nil {
+		return err
+	}
+	*original = runtime
+	return r.check(ctx, e)
+}
+
+func (r *createApplicationResume) planOwners(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, initial []deploymentplan.Definition, inventory func(context.Context, string) ([]deploymentplan.Object, error), expectedProof string) error {
+	s := *runtime.AcceptedIssuerEnrollment
+	apps, err := configureEnvironmentCreateDeviceConsumers(cfg, plan.Bootstrap, r.roots["device"], initial)
+	if err != nil {
+		return err
+	}
+	apps, err = configureEnvironmentCreateAppConsumers(plan.Bootstrap, r.roots["app"], []environmentCreateRegisteredIssuer{r.intermediates["app"]}, apps)
+	if err != nil {
+		return err
+	}
+	apps, err = finalizeEnvironmentCreateApplicationDefinitions(ctx, cfg, plan.Bootstrap, plan.Release, runtime, s, r.roots, r.intermediates, apps)
+	if err != nil {
+		return err
+	}
+
+	live, err := inventory(ctx, plan.Stack)
+	if err != nil {
+		return err
+	}
+	if err := r.compile(ctx, cfg, plan, runtime, apps, live, expectedProof); err != nil {
+		return err
+	}
+	if expectedProof != "" {
+		if err := verifyApplicationPublications(ctx, cfg, plan.Bootstrap, runtime, s, true); err != nil {
+			return err
+		}
+	}
+	return r.check(ctx, runtime.Execution)
+}
+
+func (r *createApplicationResume) compile(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, apps []deploymentplan.Definition, live []deploymentplan.Object, expectedProof string) error {
+	e, s := runtime.Execution, *runtime.AcceptedIssuerEnrollment
+	r.stages = nil
+	inputs := []string{applicationResumeProfile, r.clients, deploymentplan.Digest(e.owner), deploymentplan.Digest(e.Journal), deploymentplan.Digest(plan), deploymentplan.Digest(runtime.Custody)}
+	err := applyCreateApplicationOwners(ctx, cfg, plan.Bootstrap, plan.Release, runtime, s, r.roots, r.intermediates, apps, func(ctx context.Context, name string, defs []deploymentplan.Definition) error {
+		child, err := qualifyApplicationResumeStage(ctx, cfg, plan, runtime, name, defs, live)
+		if err != nil {
+			return err
+		}
+		inputs = append(inputs, name, child.SHA256())
+		r.stages = append(r.stages, applicationResumeStage{name, child})
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	r.proof = deploymentplan.Digest(inputs)
+	// Never start even a temporary custody inspection for a stale GO.
+	if expectedProof != "" && r.proof != expectedProof {
+		return createProviderRecoveryBlock("application checkpoint, owner or qualified child inputs changed")
+	}
+
+	return r.check(ctx, e)
+}
+
+func qualifyApplicationResumeStage(ctx context.Context, cfg deploymentConfig, parent *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, name string, defs []deploymentplan.Definition, live []deploymentplan.Object) (*deploymentplan.Plan, error) {
+	e := runtime.Execution
+	if x := createOpenBaoACKCompletionEntry(e.Journal, "kubernetes/"+name); x != nil {
+		plan, _, err := managedTransportPostAcceptedStage(e.Store, e, x.Key)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok, err := readEnvironmentCreateStageProgress(e.Store, e, name, plan); err != nil || !ok {
+			return nil, createProviderRecoveryBlock("missing accepted application child lease")
+		}
+		if _, err := verifyAcceptedStageAfterRecordedHistory(ctx, e.Store, e, runtime.Backend, x.Key); err != nil {
+			return nil, err
+		}
+		return plan, nil
+	}
+	frozen, err := readEnvironmentCreateStageInput(e.Store, e, name)
+	if err != nil || frozen != nil {
+		return nil, createProviderRecoveryBlock("unexpected frozen application stage without a parent receipt")
+	}
+	projected, err := projectEnvironmentCreateCustodyStage(ctx, cfg, e.Store, parent, e, defs, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := bindOpenBaoAllocations(projected, live); err != nil {
+		return nil, err
+	}
+	inputs := deploymentplan.Inputs{Environment: cfg.Environment, Stack: parent.Stack, Operation: "scoped", ConfigurationSHA256: parent.ConfigurationSHA256, ReleaseSHA256: deploymentplan.Digest(parent.Release), BindingsSHA256: environmentCreateStageBindingsSHA(name, projected)}
+	child, err := deploymentplan.Compile(inputs, projected, live)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, resource := range child.Resources {
+		if resource.Action == "retire" || strings.HasPrefix(resource.ID, "Job/") && resource.UID != "" {
+			return nil, createProviderRecoveryBlock("unrecorded application Job or retirement is not resumable")
+		}
+	}
+	if _, _, err := readEnvironmentCreateStageProgress(e.Store, e, name, child); err != nil {
+		return nil, err
+	}
+	if err := child.Admit(ctx, runtime.Backend); err != nil {
+		return nil, err
+	}
+	return child, nil
+}

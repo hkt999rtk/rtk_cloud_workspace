@@ -57,6 +57,7 @@ type environmentCreateBootstrapApply func(context.Context, string, []deploymentp
 // Only the orchestration owner can construct this after its native kubeconfig
 // and selected Account Manager tunnel have been bound to the allocated cluster.
 type environmentCreateBootstrapRuntime struct {
+	applicationResume                   *createApplicationResume
 	APIOrigin                           string
 	APIClient                           *http.Client
 	Backend                             environmentKubernetesBackend

@@ -181,7 +181,7 @@ func runDeployment(args []string) error {
 			return runEnvironmentCRLSchedule(args[1:])
 		case "capture-runtime-configuration-source":
 			return runCreateNormalTailRuntimeSourceCapture(args[1:])
-		case "recover-create-cleanup", serverSecretRecoveryCommand:
+		case "recover-create-cleanup", serverSecretRecoveryCommand, applicationReviewCommand:
 			return runCreateExportRecovery(args[0], args[1:])
 		case "recover-create-provider":
 			return runEnvironmentCreateProviderRecovery(args[1:])

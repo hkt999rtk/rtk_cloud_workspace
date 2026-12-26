@@ -2008,6 +2008,48 @@ Stop on uncertain writes, changed ownership or missing evidence. Preserve the
 execution fence. A scoped PASS confirms the child receipt and Secret readback.
 Full deployment qualification and acceptance remain separate.
 
+### Continue create after both API serving Secrets
+
+Dev and staging use the same create entry points. Keep the original execution
+fence and parent journal. To review only the original checkpoint, run
+
+```sh
+scripts/deploy-environment.sh check-create-application-resume --environment "$env" \
+  --parent-plan-sha256 "$parent"
+```
+
+The review checks provider ownership, registered issuers, prior clients, both
+Secret publications and session eligibility. It does not create inspection
+Jobs, issue credentials, publish a GO or change the existing preflight pointer.
+A scoped PASS still requires separate full qualification before execution.
+Select the original parent during qualification.
+
+```sh
+scripts/deploy-environment.sh preflight --environment "$env" --operation create \
+  --parent-plan-sha256 "$parent" --read-only
+```
+
+The two complete API publication histories select this checkpoint. A journal
+length alone cannot select it. Qualification checks the original allocations
+and handoffs, five issuer publications, existing clients, serving Secrets,
+and the two application child plans. Outstanding product enrollment requires
+a valid original session. Stop on expiry, unknown writes or ownership drift.
+
+After all six gates pass, use the plan digest from the new GO. A provider
+handoff can give the parent journal a different digest. Keep that journal.
+
+```sh
+scripts/deploy-environment.sh create --environment "$env" --operation create \
+  --confirm "video-cloud-$env" --plan-sha256 "$qualified_plan"
+```
+
+Execution verifies the committed OpenBao identities before applying changes.
+It checks or completes `application-initial-crls` before
+`managed-application-owners`, then rejoins ordinary issuer ACK, outstanding
+product enrollment, workload, routing and rollout acceptance. Earlier provider,
+enrollment, exporter retirement and Secret publication steps remain closed.
+A child receipt alone cannot release the parent fence.
+
 ### Recover a provider-only create failure
 
 Dev and staging share the same command. Select the original environment, stack,

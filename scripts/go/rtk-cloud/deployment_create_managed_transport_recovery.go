@@ -326,6 +326,10 @@ func verifyManagedTransportNativeRegistry(ctx context.Context, cfg deploymentCon
 		return err
 	}
 	roots, intermediates := map[string]environmentCreateRegisteredIssuer{}, map[string]environmentCreateRegisteredIssuer{}
+	return verifyPublishedApplicationRegistry(ctx, cfg, store, e, b, p, roots, intermediates)
+}
+
+func verifyPublishedApplicationRegistry(ctx context.Context, cfg deploymentConfig, store secretStore, e *environmentCreateExecution, b environmentKubernetesBackend, p *createFoundationRecoveryPlan, roots, intermediates map[string]environmentCreateRegisteredIssuer) error {
 	expected := map[string]map[string]any{}
 	for _, domain := range managedPKIDomains {
 		var publication map[string]map[string]any
