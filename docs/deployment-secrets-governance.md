@@ -1574,6 +1574,15 @@ The same stage reader verifies these records before resuming. Preserve
 uncertain writes for reconciliation. Never adopt another Secret or regenerate
 an identity to fill missing state.
 
+After both API publications, the dev and staging create continuation reads
+the original provider handoff records, protected issuer publications and
+existing Secret plans. The bootstrap gate stores only a digest of the
+continuation evidence in the ordinary create qualification. Keep child inputs
+`application-initial-crls.json` and `managed-application-owners.json` in the
+same private `stage-inputs/` directory. The normal execution reader verifies
+the corresponding `deployment/rollback/<child-plan>/` evidence. No additional
+key export or credential copy is required.
+
 ## Staged create operational records
 
 The remaining-program artifacts, frozen stage inputs, product native receipts

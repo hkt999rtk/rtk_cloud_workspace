@@ -156,6 +156,12 @@ func issuerEnrollmentForwardPlan(original environmentCreatePlan, images map[stri
 }
 
 func prepareIssuerEnrollmentRuntime(ctx context.Context, cfg deploymentConfig, store secretStore, e *environmentCreateExecution, b environmentKubernetesBackend, operator map[string]string, original environmentCreatePlan, replacements map[string]string, mqttRootReady, deviceRootReady bool, allowExpired ...bool) (environmentCreateBootstrapRuntime, error) {
+	return prepareRegisteredIssuerRuntime(ctx, cfg, store, e, b, operator, original, replacements, func(client *environmentCreatePKIClient) (environmentCreateServiceCeremony, error) {
+		return restoreAcceptedIssuerEnrollment(ctx, cfg, store, e, b, operator, client, original, mqttRootReady, deviceRootReady, allowExpired...)
+	})
+}
+
+func prepareRegisteredIssuerRuntime(ctx context.Context, cfg deploymentConfig, store secretStore, e *environmentCreateExecution, b environmentKubernetesBackend, operator map[string]string, original environmentCreatePlan, replacements map[string]string, restore func(*environmentCreatePKIClient) (environmentCreateServiceCeremony, error)) (environmentCreateBootstrapRuntime, error) {
 	runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: e.Journal.PlanSHA256, Backend: b, InitialAuthSeparated: true}
 	if _, _, err := originalCreateOpenBaoFoundationIdentity(ctx, cfg, store, e, b, "kubernetes/foundation"); err != nil {
 		return runtime, err
@@ -175,7 +181,7 @@ func prepareIssuerEnrollmentRuntime(ctx context.Context, cfg deploymentConfig, s
 	if _, err := runtime.PKIClient.Authenticate(ctx, operator["ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_EMAIL"], operator["ACCOUNT_MANAGER_BOOTSTRAP_PLATFORM_ADMIN_PASSWORD"]); err != nil {
 		return runtime, err
 	}
-	service, err := restoreAcceptedIssuerEnrollment(ctx, cfg, store, e, b, operator, runtime.PKIClient, original, mqttRootReady, deviceRootReady, allowExpired...)
+	service, err := restore(runtime.PKIClient)
 	if err != nil {
 		return runtime, err
 	}
@@ -425,17 +431,41 @@ func issuerEnrollmentSessionExpired(intent createServiceSessionIntent, state man
 }
 
 func restoreAcceptedIssuerEnrollment(ctx context.Context, cfg deploymentConfig, store secretStore, e *environmentCreateExecution, b environmentKubernetesBackend, operator map[string]string, client *environmentCreatePKIClient, plan environmentCreatePlan, mqttRootReady, deviceRootReady bool, allowExpired ...bool) (environmentCreateServiceCeremony, error) {
-	var service environmentCreateServiceCeremony
-	bad := func() (environmentCreateServiceCeremony, error) {
-		return service, createProviderRecoveryBlock("original CertIssuer enrollment requires its exact active Service issuer and observed session custody")
-	}
 	materials := map[string]string{}
 	if deviceRootReady {
 		materials["device-custody-continuation"] = e.Journal.PlanSHA256
 	}
 	root, _, err := loadOriginalReadyServiceRoot(ctx, cfg, store, e, b, operator, &createFoundationRecoveryPlan{Plan: plan, Materials: materials}, true, mqttRootReady)
 	if err != nil {
-		return service, err
+		return environmentCreateServiceCeremony{}, err
+	}
+	return restoreRegisteredServiceSession(ctx, cfg, store, e, b, plan, root, false, allowExpired...)
+}
+
+// The completed publications prove history only. Pending products still
+// require the exact live session and must not already have been installed.
+func verifyApplicationProductSession(cfg deploymentConfig, intent createServiceSessionIntent, observed, current managedSessionState, now time.Time) error {
+	if !issuerEnrollmentSessionUsable(intent, current, now) || current.Fingerprint != observed.Fingerprint || !current.Expires.Equal(observed.Expires) {
+		return createProviderRecoveryBlock("original product enrollment session expired or changed before application rollout")
+	}
+	core, err := environmentCreateBootstrapSubjects(cfg)
+	if err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	for _, subject := range current.Installed {
+		if seen[subject] || !slices.Contains(core, subject) {
+			return createProviderRecoveryBlock("unexpected installed subject before product enrollment")
+		}
+		seen[subject] = true
+	}
+	return nil
+}
+
+func restoreRegisteredServiceSession(ctx context.Context, cfg deploymentConfig, store secretStore, e *environmentCreateExecution, b environmentKubernetesBackend, plan environmentCreatePlan, root environmentCreateRegisteredIssuer, requireProductSession bool, allowExpired ...bool) (environmentCreateServiceCeremony, error) {
+	var service environmentCreateServiceCeremony
+	bad := func() (environmentCreateServiceCeremony, error) {
+		return service, createProviderRecoveryBlock("original CertIssuer enrollment requires its exact active Service issuer and observed session custody")
 	}
 	base := filepath.Join(store.Root, "deployment", "create", e.Journal.PlanSHA256, "bootstrap", "service")
 	var intent createServiceSessionIntent
@@ -451,6 +481,19 @@ func restoreAcceptedIssuerEnrollment(ctx context.Context, cfg deploymentConfig, 
 		len(observed.UIDs) != len(intent.Namespaces) || !slices.Equal(intent.Namespaces, []string{plan.Stack + "-video-cloud", plan.Stack + "-account-manager", plan.Stack + "-secrets"}) ||
 		observed.Reader != "pki-bootstrap-custody-"+e.Journal.PlanSHA256[:12] {
 		return bad()
+	}
+	if requireProductSession {
+		subjects, err := environmentCreatePlannedServiceSubjects(cfg, plan.Bootstrap)
+		if err != nil || !slices.Equal(subjects, intent.Subjects) {
+			return bad()
+		}
+		current, _, err := readManagedSessionState(ctx, cfg, environmentCreateBootstrapRuntime{Execution: e, Backend: b}, intent.SessionID)
+		if err != nil {
+			return service, err
+		}
+		if err := verifyApplicationProductSession(cfg, intent, session, current, time.Now().UTC()); err != nil {
+			return service, err
+		}
 	}
 	intermediate, err := environmentCreateRegisteredIssuerFromMap(intermediateDocument, root.RootFingerprint)
 	if err != nil || intermediate.ID != intent.IssuerID || intermediate.Status != "active" ||

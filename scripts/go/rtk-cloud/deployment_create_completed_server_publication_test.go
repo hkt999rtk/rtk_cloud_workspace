@@ -214,6 +214,13 @@ sys.exit(99)
 	forbidden := func(context.Context, string, []deploymentplan.Definition) error {
 		return fmt.Errorf("completed publication attempted enrollment/export/retirement")
 	}
+	if err := verifyApplicationPublications(t.Context(), cfg, p, runtime, service, false); err != nil {
+		t.Fatal("read-only review", err)
+	}
+	var stats map[string]any
+	if readExecutionJSON(nativeFile, &stats) != nil || stats["inspections"] != nil && stats["inspections"] != float64(0) {
+		t.Fatal("review launched custody Jobs")
+	}
 	if err := publishEnvironmentCreateApplicationServers(t.Context(), cfg, p, runtime, service, forbidden); err != nil {
 		t.Fatal("reuse both completed API publications after session renewal", err)
 	}

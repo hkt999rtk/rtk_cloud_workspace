@@ -192,6 +192,7 @@ func finishExportCleanup(ctx context.Context, e *environmentCreateExecution, sta
 
 func runCreateExportRecovery(command string, args []string) error {
 	publish := command == serverSecretRecoveryCommand
+	checkOnly := command == applicationReviewCommand
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
 	env := fs.String("environment", "", "dev or staging")
 	sha := fs.String("parent-plan-sha256", "", "active create execution")
@@ -200,6 +201,9 @@ func runCreateExportRecovery(command string, args []string) error {
 	review := fs.String("review-sha256", "", "review digest")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if checkOnly && *execute {
+		return createProviderRecoveryBlock("application review cannot execute a deployment")
 	}
 	if fs.NArg() != 0 || !providerRecoveryEnvironment(*env) || !environmentPreflightDigest.MatchString(*sha) || (*execute && (*confirm != "video-cloud-"+*env || !environmentPreflightDigest.MatchString(*review))) || (!*execute && (*confirm != "" || *review != "")) {
 		return createProviderRecoveryBlock("select the exact dev or staging parent and separate review from execution")
@@ -226,6 +230,9 @@ func runCreateExportRecovery(command string, args []string) error {
 		return err
 	}
 	defer e.Close()
+	if checkOnly {
+		return reviewCreateApplication(ctx, cfg, e, operator, os.Stdout)
+	}
 	history := e.Journal
 	if publish {
 		history = exportPublicationHistory(history)

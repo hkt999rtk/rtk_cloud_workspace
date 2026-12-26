@@ -46,6 +46,12 @@ func executeEnvironmentCreateBootstrap(ctx context.Context, cfg deploymentConfig
 	// The foundation owns this very client; journal every authenticated registry
 	// mutation with that parent, including calls made by the ceremony helpers.
 	runtime.PKIClient.Execution = runtime.Execution
+	if r := runtime.applicationResume; r != nil {
+		if err := r.apply(ctx, runtime.Execution, r.execute); err != nil {
+			return empty, err
+		}
+		return completeEnvironmentCreateAfterApplicationOwners(ctx, cfg, plan, release, store, operator, runtime, *runtime.AcceptedIssuerEnrollment, r.roots, r.intermediates, apply)
+	}
 	if bindings, restored, err := restoreEnvironmentFreshProductBootstrap(ctx, cfg, plan, release, store, runtime, apply); err != nil || restored {
 		return bindings, err
 	}
