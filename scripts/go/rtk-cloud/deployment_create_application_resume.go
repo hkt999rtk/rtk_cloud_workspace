@@ -18,6 +18,9 @@ func applicationResumeCheckpoint(j environmentCreateJournal) bool {
 	if len(j.Entries) < 12 || (j.Environment != "dev" && j.Environment != "staging") {
 		return false
 	}
+	if applicationPendingReview(j) != "" {
+		j.Entries = j.Entries[:len(j.Entries)-3]
+	}
 	seen := map[string]bool{}
 	for _, x := range j.Entries {
 		if seen[x.Key] || x.State != "completed" || x.StartedAt.IsZero() || x.CompletedAt.Before(x.StartedAt) || len(x.Receipt) == 0 || !environmentPreflightDigest.MatchString(x.IntentSHA256) {
@@ -147,16 +150,21 @@ func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *envir
 // Check the fence and journal on every exit, including blocked prerequisites.
 func reportApplicationReview(ctx context.Context, e *environmentCreateExecution, out io.Writer, check func() error) error {
 	before := deploymentplan.Digest(e.Journal)
-	fmt.Fprintf(out, "scope=application-resume environment=%s parent=%s completed=%d prefix=%s\n", e.Journal.Environment, e.Journal.PlanSHA256, len(e.Journal.Entries), deploymentplan.Digest(e.Journal.Entries))
+	completed, next := len(e.Journal.Entries), "managed-application-owners"
+	if applicationPendingReview(e.Journal) != "" {
+		completed--
+		next = "service-session-original-key-renewal-rwo"
+	}
+	fmt.Fprintf(out, "scope=application-resume environment=%s parent=%s completed=%d prefix=%s\n", e.Journal.Environment, e.Journal.PlanSHA256, completed, deploymentplan.Digest(e.Journal.Entries))
 	err := check()
 	if e.Check(ctx) != nil || deploymentplan.Digest(e.Journal) != before {
 		return createProviderRecoveryBlock("original journal changed during application review")
 	}
-	fmt.Fprintf(out, "journal=unchanged completed=%d deployment_authorized=false\n", len(e.Journal.Entries))
+	fmt.Fprintf(out, "journal=unchanged completed=%d deployment_authorized=false pending=%d\n", completed, len(e.Journal.Entries)-completed)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "PASS scope=application-resume next=managed-application-owners requires=create-preflight")
+	fmt.Fprintf(out, "PASS scope=application-resume next=%s requires=create-preflight\n", next)
 	return nil
 }
 
@@ -267,6 +275,9 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 		return createProviderRecoveryBlock("registered Service intermediate changed")
 	}
 
+	if r.renewal == nil && applicationPendingReview(e.Journal) != "" {
+		return renewalBlock("pending renewal requires the original expired session")
+	}
 	if r.renewal != nil {
 		if err := r.renewal.prepare(ctx, cfg, plan, *original, service, r.clients, out); err != nil {
 			return err
@@ -386,7 +397,7 @@ func (r *createApplicationResume) compile(ctx context.Context, cfg deploymentCon
 	r.stages = nil
 	inputs := []string{applicationResumeProfile, r.clients, deploymentplan.Digest(e.owner), deploymentplan.Digest(e.Journal), deploymentplan.Digest(plan), deploymentplan.Digest(runtime.Custody)}
 	if a := r.renewal; a != nil {
-		inputs = append(inputs, a.recovery.Review, a.recovery.Candidate.SHA256(), deploymentplan.Digest(a.recovery.RenewedIntent))
+		inputs = append(inputs, a.recovery.Review, deploymentplan.Digest(a.mount), deploymentplan.Digest(a.failed), a.recovery.Candidate.SHA256(), deploymentplan.Digest(a.recovery.RenewedIntent))
 	}
 	err := applyCreateApplicationOwners(ctx, cfg, plan.Bootstrap, plan.Release, runtime, s, r.roots, r.intermediates, apps, func(ctx context.Context, name string, defs []deploymentplan.Definition) error {
 		child, err := qualifyApplicationResumeStage(ctx, cfg, plan, runtime, name, defs, live)

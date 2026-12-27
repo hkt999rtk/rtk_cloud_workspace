@@ -2024,6 +2024,20 @@ Jobs, issue credentials, publish a GO or change the existing preflight pointer.
 A scoped PASS still requires separate full qualification before execution.
 Select the original parent during qualification.
 
+Keep the original source checkout at the recorded path and release commit,
+including its pinned service revisions. Run the repaired checker from its own
+checkout and set `RTK_CLOUD_WORKSPACE` to that original source directory for
+both qualification and execution. The configuration binds the source path,
+the release gate checks its HEAD, and the GO binds the checker separately.
+
+If managed transport replaced the OpenBao Pod, verify the original
+`transport-managed-hosts` update against the accepted child plan, recorded
+Lease, StatefulSet UID and current body. A successful direct update has no
+storage-forward child. Reject conflicting histories. For an interrupted
+update, use its recorded storage-forward history. Both paths require the
+matching Pod owner, controller revision and original managed unseal receipt.
+Never restart or unseal OpenBao to manufacture missing deployment evidence.
+
 ```sh
 scripts/deploy-environment.sh preflight --environment "$env" --operation create \
   --parent-plan-sha256 "$parent" --read-only
@@ -2050,6 +2064,23 @@ OTA, Shadow, Video Storage and WebRTC can enroll new product clients.
 Finalization requires both the unchanged eight historical ACKs and the six
 distinct successor ACKs. Do not rerun a signing Job after an uncertain
 outcome. Inspect the recorded child and native session before proceeding.
+
+For dev and staging, the same application review and create preflight also
+check the original Bound ReadWriteOnce claim and the sole Ready custody Pod,
+including its ReplicaSet and Deployment ownership. The scheduler must place
+the renewal Job and the rolling reader replacement on the recorded node.
+A competing mount, unavailable node or changed placement blocks renewal.
+
+If the first renewal timed out waiting for the disk, keep the original
+execution, completed policy and role, failed Job, and its pending request.
+The application checkpoint admits one separately named `-rwo` Job only after
+the original Job UID and body match the failed child, Kubernetes reports
+terminal `DeadlineExceeded`, and the original init directory, successor
+registry row and local observation are all absent. A timeout alone cannot
+authorize a retry. The new GO binds that failure and the current placement.
+The child Lease protects a final check before create. Any unknown outcome
+or interrupted second attempt requires investigation. Never scale the
+reader, force detach a disk, erase a journal entry or replay the old Job.
 
 After all six gates pass, use the plan digest from the new GO. A provider
 handoff can give the parent journal a different digest. Keep that journal.

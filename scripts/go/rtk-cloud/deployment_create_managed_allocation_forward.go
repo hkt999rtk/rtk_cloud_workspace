@@ -13,6 +13,35 @@ func managedAllocationForwardStage(original *deploymentplan.Plan) string {
 	return "transport-managed-storage-forward-" + original.SHA256()[:12]
 }
 
+// A successful managed-host stage has no storage-forward child. Bind the
+// replacement to its accepted update and Lease. Never substitute that stage
+// for a failed, interrupted or conflicting forward recovery.
+func managedOpenBaoReplacementWrites(store secretStore, e *environmentCreateExecution) ([]activeTransportRenewalResource, error) {
+	const stage = "transport-managed-hosts"
+	const key = "kubernetes/" + stage
+	entry := createOpenBaoACKCompletionEntry(e.Journal, key)
+	if entry == nil || entry.State != "completed" || jsonRawObject(entry.Receipt)["plan_sha256"] == nil {
+		return completedManagedAllocationWrites(store, e)
+	}
+	original, err := readEnvironmentCreateStageInput(store, e, stage)
+	if err != nil || original == nil {
+		return nil, createProviderRecoveryBlock("missing or changed original managed-host input for OpenBao")
+	}
+	forward := managedAllocationForwardStage(original)
+	if child, err := readEnvironmentCreateStageInput(store, e, forward); err != nil || child != nil || createOpenBaoACKCompletionEntry(e.Journal, "kubernetes/"+forward) != nil {
+		return nil, createProviderRecoveryBlock("conflicting managed-host and storage-forward history for OpenBao")
+	}
+	plan, accepted, err := managedTransportPostAcceptedStage(store, e, key)
+	if err != nil || plan.SHA256() != original.SHA256() {
+		return nil, createProviderRecoveryBlock("original managed-host receipt does not match the accepted OpenBao stage")
+	}
+	journal, exists, err := readEnvironmentCreateStageProgress(store, e, stage, original)
+	if err != nil || !exists || deploymentplan.Digest(journal) != deploymentplan.Digest(accepted) {
+		return nil, createProviderRecoveryBlock("original managed-host execution, owners or Lease changed for OpenBao")
+	}
+	return completedManagedHostUpdates(original, journal)
+}
+
 // A stopped child may already have written its owners. Use only its original
 // recorded completed writes as the next link in the resource history.
 func completedManagedAllocationWrites(store secretStore, e *environmentCreateExecution) ([]activeTransportRenewalResource, error) {
@@ -29,6 +58,10 @@ func completedManagedAllocationWrites(store secretStore, e *environmentCreateExe
 	if err != nil || !exists || journal.InFlight != "" || journal.Failed != "" {
 		return nil, createProviderRecoveryBlock("managed host writes cannot be reconciled with their original child journal")
 	}
+	return completedManagedHostUpdates(plan, journal)
+}
+
+func completedManagedHostUpdates(plan *deploymentplan.Plan, journal deploymentplan.Journal) ([]activeTransportRenewalResource, error) {
 	var writes []activeTransportRenewalResource
 	for _, resource := range plan.Resources {
 		if !slices.Contains(journal.Completed, resource.ID) || resource.Action != "update" {

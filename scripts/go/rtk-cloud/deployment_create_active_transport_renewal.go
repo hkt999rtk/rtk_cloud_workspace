@@ -434,9 +434,9 @@ func originalCreateOpenBaoFoundationIdentity(ctx context.Context, cfg deployment
 		return "", "", err
 	}
 	if currentPodUID != proof.PodUID {
-		writes, err := completedManagedAllocationWrites(store, e)
+		writes, err := managedOpenBaoReplacementWrites(store, e)
 		if err != nil {
-			return "", "", activeTransportError()
+			return "", "", err
 		}
 		requiredRevision := deploymentplan.String(deploymentplan.Map(set["status"])["updateRevision"])
 		if hasInPlace {
@@ -478,7 +478,7 @@ func originalCreateOpenBaoFoundationIdentity(ctx context.Context, cfg deployment
 			}
 		}
 		if !recordedManagedOpenBaoReplacementAtRevision(e.Journal, writes, set, pod, proof.InitSHA, unseal, requiredRevision) {
-			return "", "", activeTransportError()
+			return "", "", createProviderRecoveryBlock("OpenBao replacement does not match the recorded StatefulSet, Pod revision or original managed unseal receipt")
 		}
 		return currentPodUID, proof.SetUID, e.Check(ctx)
 	}

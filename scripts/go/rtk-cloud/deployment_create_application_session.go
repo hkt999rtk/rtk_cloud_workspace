@@ -21,6 +21,9 @@ type applicationSessionRenewal struct {
 	pending    []string
 	source     managedSessionState
 	recovery   createServiceSessionRecovery
+	original   deploymentplan.Definition
+	mount      applicationMount
+	failed     *applicationFailedJob
 	definition deploymentplan.Definition
 	authorized string
 }
@@ -82,8 +85,11 @@ func (a *applicationSessionRenewal) prepare(ctx context.Context, cfg deploymentC
 	r.RenewedIntent.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, r.Review, r.Intent.SessionID)
 	r.RenewedIntent.Subjects = slices.Clone(a.pending)
 	r.RenewedCertPath = "/run/pki-bootstrap/renew-" + r.Review[:12] + "/bootstrap.crt"
-	a.definition, err = applicationSessionJob(job.Desired, e.Journal.PlanSHA256, plan.Stack, image, r)
+	a.original, err = applicationSessionJob(job.Desired, e.Journal.PlanSHA256, plan.Stack, image, r)
 	if err != nil {
+		return err
+	}
+	if err := a.preparePlacement(ctx, cfg, runtime); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "session=expired retained_acks=%d pending=%d renewal=original-key execution_required=true\n", len(a.source.Installed), len(a.pending))
@@ -114,6 +120,9 @@ func applicationSessionJob(source deploymentplan.Object, parent, stack string, i
 
 func (a *applicationSessionRenewal) qualify(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, live []deploymentplan.Object) error {
 	r := &a.recovery
+	if a.mount.Node == "" || a.mount.ClaimUID == "" || a.mount.NodeUID == "" || environmentPKIPod(a.definition.Object)["affinity"] == nil {
+		return mountBlock("renewal admission requires the verified custody placement")
+	}
 	child, err := qualifyApplicationResumeStage(ctx, cfg, plan, runtime, a.stage(), []deploymentplan.Definition{a.definition}, live)
 	if err != nil {
 		return err
@@ -126,7 +135,11 @@ func (a *applicationSessionRenewal) qualify(ctx context.Context, cfg deploymentC
 }
 
 func (a *applicationSessionRenewal) stage() string {
-	return "service-session-original-key-renewal-" + a.recovery.Review
+	name := applicationRenewalPrefix + a.recovery.Review
+	if a.failed != nil {
+		return name + "-rwo"
+	}
+	return name
 }
 
 // Application enrollment already completed. Only the pending owner should send
@@ -210,9 +223,28 @@ func (a *applicationSessionRenewal) activate(ctx context.Context, cfg deployment
 	if recheck.OriginalKeySHA != r.OriginalKeySHA || recheck.OriginalCSRSHA != r.OriginalCSRSHA || deploymentplan.Digest(recheck.Intent) != deploymentplan.Digest(r.Intent) {
 		return empty, createProviderRecoveryBlock("original key, CSR or intent changed before session renewal")
 	}
+	if err := a.recheckPlacement(ctx, cfg, runtime); err != nil {
+		return empty, err
+	}
 	runtime.ServiceSessionRecovery = r
+	// Recheck under the Kubernetes child Lease immediately before the one Job write.
 	scoped := a.sessionStages(runtime, apply)
-	next, err := createEnvironmentServiceSession(ctx, cfg, p, e.Store, runtime, r.Ceremony, a.pending, scoped)
+	guarded := func(ctx context.Context, name string, defs []deploymentplan.Definition) error {
+		if name == a.stage() {
+			guard := publicationWriteGuard(func(ctx context.Context, action string, body deploymentplan.Object) error {
+				if action != "create" || len(r.Candidate.Resources) != 1 || deploymentplan.Digest(body) != deploymentplan.Digest(r.Candidate.Resources[0].Desired) {
+					return renewalBlock("unexpected signing Job mutation")
+				}
+				if err := app.check(ctx, e); err != nil {
+					return err
+				}
+				return a.recheckPlacement(ctx, cfg, runtime)
+			})
+			ctx = context.WithValue(ctx, publicationWriteGuardKey{}, guard)
+		}
+		return scoped(ctx, name, defs)
+	}
+	next, err := createEnvironmentServiceSession(ctx, cfg, p, e.Store, runtime, r.Ceremony, a.pending, guarded)
 	if err != nil {
 		return empty, err
 	}
@@ -244,6 +276,9 @@ func (a *applicationSessionRenewal) sessionStages(runtime environmentCreateBoots
 				if len(defs) != 1 || deploymentplan.ID(defs[0].Object) != "Deployment/"+r.Ceremony.BootstrapCredentialNamespace+"/"+r.Ceremony.CustodyReader {
 					return createProviderRecoveryBlock("original custody reader changed")
 				}
+				if err := a.mount.pin(defs[0].Object); err != nil {
+					return err
+				}
 			} else {
 				target := r.Ceremony
 				target.BootstrapSessionID = r.RenewedIntent.SessionID
@@ -260,6 +295,9 @@ func (a *applicationSessionRenewal) sessionStages(runtime environmentCreateBoots
 		accepted, _, err := managedTransportPostAcceptedStage(e.Store, e, "kubernetes/"+name)
 		if err != nil || name == a.stage() && accepted.SHA256() != r.Candidate.SHA256() {
 			return createProviderRecoveryBlock("application session stage lacks its qualified receipt: " + name)
+		}
+		if name == a.stage() && a.failed != nil {
+			return a.completeForward(ctx, e, app, accepted)
 		}
 		return app.check(ctx, e)
 	}
