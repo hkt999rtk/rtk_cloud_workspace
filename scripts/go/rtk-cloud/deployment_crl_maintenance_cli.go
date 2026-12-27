@@ -308,6 +308,8 @@ func runConfiguredCRLMaintenance(parent context.Context, r *maintenanceRuntime, 
 				return err
 			}
 		}
+	} else if err := r.bindMaintenanceCreate(); err != nil {
+		return err
 	}
 	r.ensureImage = func(ctx context.Context) (string, error) { return maintenanceImage(ctx, cfg, image, helperRevision) }
 	options := crlMaintenanceOptions{Environment: cfg.Environment, Execute: execute, Recover: recoverExpired, ResumePublished: r.resumePublished, RenewBefore: r.renewBefore, ClusterSHA: environmentPreflightBytesSHA256(backend.KubeconfigContent), Now: time.Now}

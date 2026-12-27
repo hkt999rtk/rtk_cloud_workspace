@@ -128,8 +128,11 @@ func (r *maintenanceRuntime) observe(ctx context.Context) (crlMaintenanceInvento
 					continue
 				}
 				path := deploymentplan.String(e["value"])
+				if path == "" && e["valueFrom"] == nil && setting == "VIDEO_CLOUD_AUTH_CRL_MANIFEST" && r.bootstrapAuthManifestDisabled(ns, meta, c) {
+					continue
+				}
 				if path == "" || e["valueFrom"] != nil {
-					return out, fmt.Errorf("%s/%s has indirect CRL manifest", ns, name)
+					return out, fmt.Errorf("%s/%s has indirect CRL manifest: %s", ns, name, setting)
 				}
 				cm, key, err := mountedPKICRLConfigMap(typed, container, path)
 				if err != nil {
@@ -296,6 +299,9 @@ func (r *maintenanceRuntime) install(ctx context.Context, c crlMaintenanceConsum
 		return installFailure(err)
 	}
 	if !access.Writable {
+		if r.pendingApplicationCreate() {
+			return maintenanceCRLConsumerFailure(c, "writer repair would change a journal-owned workload", "CRL_CREATE_WRITER_REPAIR_BLOCKED", nil)
+		}
 		repair, err := r.qualifyWriterRepair(ctx, c, access)
 		if err != nil {
 			return installFailure(err)
@@ -577,7 +583,7 @@ func (r *maintenanceRuntime) converge(ctx context.Context, inventory crlMaintena
 			return fmt.Errorf("published CRL verification incomplete: %s", strings.Join(pending, ", "))
 		}
 
-		if inventory.Restart && len(pendingConsumers) > 0 && time.Since(reloadStarted) >= 75*time.Second {
+		if inventory.Restart && !r.pendingApplicationCreate() && len(pendingConsumers) > 0 && time.Since(reloadStarted) >= 75*time.Second {
 			pendingInventory := inventory
 			pendingInventory.Consumers = pendingConsumers
 			if err := r.restartExpiredConsumers(ctx, pendingInventory, records); err != nil {
@@ -707,4 +713,53 @@ func maintenanceInstalledMatches(environment string, raw []byte, issuer environm
 	}
 	_, err := validateMaintenanceCRL(environment, issuer, installed.CRL, true, time.Now())
 	return err == nil
+}
+
+// The two bootstrap API variants explicitly disable the product manifest
+// before application-initial-crls. Their Service manifests remain mandatory.
+func (r *maintenanceRuntime) bootstrapAuthManifestDisabled(ns string, meta, c deploymentplan.Object) bool {
+	e := r.createExecution
+	if !r.pendingApplicationCreate() || ns != e.Journal.Stack+"-video-cloud" || c["name"] != "app" {
+		return false
+	}
+	labels := deploymentplan.Map(meta["labels"])
+	name := deploymentplan.String(labels["app.kubernetes.io/name"])
+	if labels["rtk.realtek.com/stack"] != e.Journal.Stack || mqttFoundationEnv(c, "PKI_STATE_RECORD_PREFIX") != r.cfg.Environment+"/"+e.Journal.PlanSHA256+"/"+name || mqttFoundationEnv(c, "PKI_STATE_BACKEND") != "openbao" {
+		return false
+	}
+	flags := map[string]string{}
+	for _, raw := range certIssuerObjectList(c["env"]) {
+		v := deploymentplan.Map(raw)
+		key := deploymentplan.String(v["name"])
+		if !strings.HasPrefix(key, "VIDEO_CLOUD_AUTH_") && key != "VIDEO_CLOUD_CONTROLLER_IDENTITY_RENEWAL_SERVER_CRL_MANIFEST" && key != "VIDEO_CLOUD_CONTROLLER_IDENTITY_SERVER_CRL_MANIFEST" {
+			continue
+		}
+		if _, seen := flags[key]; seen {
+			return false
+		}
+		if v["valueFrom"] != nil {
+			flags[key] = "indirect"
+		} else {
+			flags[key] = deploymentplan.String(v["value"])
+		}
+	}
+	product, app, required := flags["VIDEO_CLOUD_AUTH_PRODUCT_PKI_ENABLED"], flags["VIDEO_CLOUD_AUTH_APP_PKI_ENABLED"], flags["VIDEO_CLOUD_AUTH_PRODUCT_PKI_REQUIRE_CRLS"]
+	const servicePath = environmentCreateServiceTrust + "/outbound-crls.json"
+	if value, present := flags["VIDEO_CLOUD_AUTH_CRL_MANIFEST"]; !present || value != "" || flags["VIDEO_CLOUD_CONTROLLER_IDENTITY_RENEWAL_SERVER_CRL_MANIFEST"] != servicePath || flags["VIDEO_CLOUD_CONTROLLER_IDENTITY_SERVER_CRL_MANIFEST"] != servicePath {
+		return false
+	}
+	switch name {
+	case "video-cloud-api-pki":
+		return product == "true" && app == "false" && required == "false"
+	case "video-cloud-api-app-pki":
+		return app == "true" && product == "false" && required == ""
+	}
+	return false
+}
+
+// The resume proof binds the original workload bodies. CRL maintenance
+// must not rewrite their security contexts or trigger a rollout.
+func (r *maintenanceRuntime) pendingApplicationCreate() bool {
+	e := r.createExecution
+	return e != nil && e.Journal.Environment == r.cfg.Environment && e.Journal.Stack == r.cfg.Values["CLOUD_STACK_NAME"] && applicationResumeCheckpoint(e.Journal)
 }

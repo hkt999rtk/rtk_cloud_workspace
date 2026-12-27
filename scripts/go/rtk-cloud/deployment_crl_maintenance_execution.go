@@ -11,27 +11,10 @@ import (
 )
 
 func (r *maintenanceRuntime) acquireMaintenanceExecution(ctx context.Context, plan *deploymentplan.Plan) error {
-	fence := filepath.Join(r.store.Root, "deployment/.execution-active")
-	if _, err := os.Lstat(fence); err == nil {
-		var owner environmentCreateOwner
-		if readEnvironmentPreflightJSON(filepath.Join(fence, "owner.json"), &owner) != nil {
-			return errors.New("CRL recovery cannot authenticate the retained original create owner")
-		}
-		e, artifact, err := loadCreateRecoveryExecutionOwner(r.cfg, r.store, owner.PlanSHA256)
-		if err != nil {
-			return err
-		}
-		accepted := false
-		defer func() {
-			if !accepted {
-				_ = e.Close()
-			}
-		}()
-		// The original admission binds raw input bytes. The backend separately
-		// freezes that exact input into a selected, normalized API/auth context.
-		if !environmentPreflightDigest.MatchString(r.sourceKubeconfigSHA) || artifact.Plan.KubeconfigSHA256 != r.sourceKubeconfigSHA {
-			return errors.New("CRL recovery Kubernetes target differs from the original create generation")
-		}
+	if err := r.bindMaintenanceCreate(); err != nil {
+		return err
+	}
+	if e := r.createExecution; e != nil {
 		plan.CreateParentSHA256 = e.Journal.PlanSHA256
 		if err := checkCreateRootCRLLeaseAvailable(ctx, e, r.backend, plan); err != nil {
 			return err
@@ -47,8 +30,7 @@ func (r *maintenanceRuntime) acquireMaintenanceExecution(ctx context.Context, pl
 			_ = lease.Release(cleanup)
 			return err
 		}
-		r.lease, r.createExecution = lease, e
-		accepted = true
+		r.lease = lease
 		return nil
 	}
 	if err := checkEnvironmentExecutionOccupancy(ctx, r.backend, plan, r.store.Root); err != nil {
@@ -59,5 +41,30 @@ func (r *maintenanceRuntime) acquireMaintenanceExecution(ctx context.Context, pl
 		return err
 	}
 	r.lease = lease
+	return nil
+}
+
+// Status and execution must use the same authenticated pending generation.
+func (r *maintenanceRuntime) bindMaintenanceCreate() error {
+	fence := filepath.Join(r.store.Root, "deployment/.execution-active")
+	if _, err := os.Lstat(fence); err == nil {
+		var owner environmentCreateOwner
+		if readEnvironmentPreflightJSON(filepath.Join(fence, "owner.json"), &owner) != nil {
+			return errors.New("CRL recovery cannot authenticate the retained original create owner")
+		}
+		e, artifact, err := loadCreateRecoveryExecutionOwner(r.cfg, r.store, owner.PlanSHA256)
+		if err != nil {
+			return err
+		}
+		// The original admission binds raw input bytes. The backend separately
+		// freezes that exact input into a selected, normalized API/auth context.
+		if !environmentPreflightDigest.MatchString(r.sourceKubeconfigSHA) || artifact.Plan.KubeconfigSHA256 != r.sourceKubeconfigSHA {
+			_ = e.Close()
+			return errors.New("CRL recovery Kubernetes target differs from the original create generation")
+		}
+		r.createExecution = e
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return nil
 }
