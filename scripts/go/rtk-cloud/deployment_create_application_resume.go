@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
@@ -59,6 +60,7 @@ func applicationResumeCheckpoint(j environmentCreateJournal) bool {
 type applicationResumeExecutor func(context.Context, string, *deploymentplan.Plan) error
 
 type createApplicationResume struct {
+	crls                 *applicationCRLs
 	renewal              *applicationSessionRenewal
 	execute              applicationResumeExecutor
 	roots, intermediates map[string]environmentCreateRegisteredIssuer
@@ -197,20 +199,38 @@ func (r *createApplicationResume) history(ctx context.Context, cfg deploymentCon
 	read := applicationHistoryReader{
 		registry: func() error {
 			p := &createFoundationRecoveryPlan{Plan: *plan, Materials: r.materials}
-			return verifyPublishedApplicationRegistry(ctx, cfg, store, e, b, p, r.roots, r.intermediates)
+			if err := verifyPublishedApplicationRegistry(ctx, cfg, store, e, b, p, r.roots, r.intermediates); err != nil {
+				return err
+			}
+			return r.readCRLs(ctx, cfg, *original)
 		},
 		custody: func() (*environmentCustodyBinding, error) {
 			return readInitializedCreateCustodyBinding(cfg, store, e.Journal.PlanSHA256, e)
 		},
 		publications: func(s environmentCreateServiceCeremony) error {
-			return verifyApplicationPublications(ctx, cfg, plan.Bootstrap, *original, s, false)
+			review := *original
+			review.applicationResume = r
+			return verifyApplicationPublications(ctx, cfg, plan.Bootstrap, review, s, false)
 		},
 		stage: func(name string) error {
 			_, err := verifyAcceptedStageAfterRecordedHistory(ctx, store, e, b, "kubernetes/"+name)
 			return err
 		},
 		clients: func(s environmentCreateServiceCeremony, core []string) (string, error) {
-			return readManagedSessionClients(ctx, cfg, *original, s, core)
+			clients, err := readManagedSessionClientRows(ctx, cfg, *original)
+			if err != nil || !validateManagedSessionClients(clients, s, core, time.Now().UTC()) {
+				return "", createProviderRecoveryBlock("application requires every original registered client")
+			}
+			for _, row := range clients {
+				leaf, err := parseFirstCertificatePEM([]byte(row.Certificate))
+				if err != nil {
+					return "", err
+				}
+				if err = r.crls.checkCertificate(row.Issuer, leaf); err != nil {
+					return "", err
+				}
+			}
+			return deploymentplan.Digest(clients), nil
 		},
 		session: func(root environmentCreateRegisteredIssuer, required bool) (environmentCreateServiceCeremony, error) {
 			var application *createApplicationResume
@@ -342,11 +362,32 @@ func (r *createApplicationResume) prepare(ctx context.Context, cfg deploymentCon
 	if err != nil {
 		return err
 	}
-	if err := r.planOwners(ctx, cfg, plan, runtime, apps, b.Inventory, expectedProof); err != nil {
+	if err := r.admitOwners(ctx, cfg, plan, runtime, apps, b.Inventory, expectedProof); err != nil {
 		return err
 	}
 	*original = runtime
 	return r.check(ctx, e)
+}
+
+// Full preflight and deployment run the same read-only native inspections.
+// The scoped journal review stops in history and never creates a Job.
+func (r *createApplicationResume) admitOwners(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, initial []deploymentplan.Definition, inventory func(context.Context, string) ([]deploymentplan.Object, error), expectedProof string) error {
+	if r.renewal != nil {
+		r.renewal.authorized = ""
+	}
+	if err := r.planOwners(ctx, cfg, plan, runtime, initial, inventory, expectedProof); err != nil {
+		return err
+	}
+	if err := verifyApplicationPublications(ctx, cfg, plan.Bootstrap, runtime, *runtime.AcceptedIssuerEnrollment, true); err != nil {
+		return err
+	}
+	if err := r.check(ctx, runtime.Execution); err != nil {
+		return err
+	}
+	if r.renewal != nil && expectedProof != "" {
+		r.renewal.authorized = expectedProof
+	}
+	return nil
 }
 
 func (r *createApplicationResume) planOwners(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, initial []deploymentplan.Definition, inventory func(context.Context, string) ([]deploymentplan.Object, error), expectedProof string) error {
@@ -381,14 +422,6 @@ func (r *createApplicationResume) planOwners(ctx context.Context, cfg deployment
 	if err := r.compile(ctx, cfg, plan, runtime, apps, live, expectedProof); err != nil {
 		return err
 	}
-	if expectedProof != "" {
-		if err := verifyApplicationPublications(ctx, cfg, plan.Bootstrap, runtime, s, true); err != nil {
-			return err
-		}
-		if r.renewal != nil {
-			r.renewal.authorized = expectedProof
-		}
-	}
 	return r.check(ctx, runtime.Execution)
 }
 
@@ -396,6 +429,10 @@ func (r *createApplicationResume) compile(ctx context.Context, cfg deploymentCon
 	e, s := runtime.Execution, *runtime.AcceptedIssuerEnrollment
 	r.stages = nil
 	inputs := []string{applicationResumeProfile, r.clients, deploymentplan.Digest(e.owner), deploymentplan.Digest(e.Journal), deploymentplan.Digest(plan), deploymentplan.Digest(runtime.Custody)}
+	if r.crls == nil || len(r.crls.digests) == 0 {
+		return createProviderRecoveryBlock("missing signed CRL inventory for application qualification")
+	}
+	inputs = append(inputs, deploymentplan.Digest(r.crls.digests))
 	if a := r.renewal; a != nil {
 		inputs = append(inputs, a.recovery.Review, deploymentplan.Digest(a.mount), deploymentplan.Digest(a.failed), a.recovery.Candidate.SHA256(), deploymentplan.Digest(a.recovery.RenewedIntent))
 	}

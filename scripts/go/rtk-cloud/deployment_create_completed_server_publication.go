@@ -142,6 +142,11 @@ func verifyCompletedServerPublication(ctx context.Context, cfg deploymentConfig,
 	if len(data) != 3 || ce != nil || ke != nil || ae != nil || pe != nil || len(pair.Certificate) != 3 || chainErr != nil || len(chain) != 3 || re != nil || ie != nil || string(ca) != service.Root.Certificate || environmentPreflightBytesSHA256(cert) != proof.Certificate || environmentPreflightBytesSHA256(root.Raw) != service.Root.RootFingerprint || !bytes.Equal(chain[1].Raw, issuer.Raw) || !bytes.Equal(chain[2].Raw, root.Raw) || issuer.CheckSignatureFrom(root) != nil || chain[0].CheckSignatureFrom(issuer) != nil || chain[0].VerifyHostname(serverName) != nil || !slices.Equal(chain[0].DNSNames, []string{serverName}) || !chain[0].NotAfter.After(time.Now()) || chain[0].NotBefore.After(time.Now()) {
 		return bad("registered-certificate")
 	}
+	if r := runtime.applicationResume; r != nil {
+		if err := r.crls.checkCertificate(service.Intermediate.ID, chain[0]); err != nil {
+			return false, err
+		}
+	}
 	if !inspectKV {
 		return true, verifyCurrent()
 	}
@@ -155,6 +160,15 @@ func verifyCompletedServerPublication(ctx context.Context, cfg deploymentConfig,
 		}
 		state, err := inspectEnvironmentCustodyIdentity(ctx, cfg, runtime.Backend, runtime.Custody, ref, source, p.Image, domain, subject, names)
 		if err != nil {
+			if failure, ok := err.(*deploymentplan.Blocker); ok {
+				kind := "client"
+				if ref.StatePath == serverPath {
+					kind = "server"
+				}
+				detail := *failure
+				detail.Cause += " owner=" + owner.Name + " credential=" + kind + " issuer=" + service.Intermediate.ID + " root=" + service.Root.ID
+				return false, &detail
+			}
 			return false, err
 		}
 		if state.Pending || ref.StatePath == serverPath && (state.Fingerprint != environmentPreflightBytesSHA256(chain[0].Raw) || state.PublicKeySHA256 != environmentPreflightBytesSHA256(chain[0].RawSubjectPublicKeyInfo)) {

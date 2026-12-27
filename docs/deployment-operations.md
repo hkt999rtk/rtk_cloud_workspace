@@ -2049,6 +2049,30 @@ and handoffs, five issuer publications, existing clients, serving Secrets,
 and the two application child plans. An active original session remains
 valid only for the recorded issuer, fingerprint, expiry and targets.
 
+At this application checkpoint the scoped review, full preflight and
+execution read the latest signed CRL for every original issuer. The CRLs
+must cover the configured PKI window and the remaining command deadline.
+The proof binds their digests. Full preflight and execution also use the
+same temporary, read-only admission Jobs for both API clients and servers.
+Only execution can authorize a renewal. The scoped review creates no Jobs.
+
+For a failed native admission Job, inspect the failed gate in the private
+deployment report. The checker records the owner, credential type, issuer,
+original Job, and bounded diagnostic from its verified Pod before cleanup.
+Unknown log content is redacted. An unavailable log never changes the
+original failure or permits a retry.
+
+A paused create can outlive its first Root CRLs. Check the selected
+environment with `deployment renew-crls --environment "$env" --status`.
+Use the original generation and its reviewed helper for authorized recovery.
+The two bootstrap API profiles explicitly leave the product CRL manifest
+empty until application rollout. The original create fence and exact
+profile are required to recognize this state. The Service manifests and
+required consumer checks remain in force. The maintainer cannot repair a
+writer by modifying a journal-owned Deployment or request a rollout here.
+Published CRLs and consumer completion are separate results. Retain pending
+maintenance journals until the declared consumers can acknowledge them.
+
 When the original session has elapsed, the common dev and staging path
 can qualify one same-key successor at this checkpoint. It requires the
 exact eight original installation ACKs, all original core clients, the

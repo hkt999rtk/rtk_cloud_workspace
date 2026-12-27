@@ -338,7 +338,11 @@ func runEnvironmentCustodyJobOnce(ctx context.Context, b environmentKubernetesBa
 		if err := b.Wait(bounded, deploymentplan.Resource{ID: id, UID: uid, Phase: "bootstrap", Action: "create", Desired: job}); err != nil {
 			var failure *deploymentplan.Blocker
 			if errors.As(err, &failure) {
-				return nil, &deploymentplan.Blocker{ID: failure.ID, Resource: id, Cause: failure.Cause + " [" + failure.ID + "]", Next: custodyNext}
+				detail := ""
+				if failure.ID == "deployment.rollout.job-failed" {
+					detail = custodyFailureLog(ctx, b, job, namespace, name, uid, verifyJob)
+				}
+				return nil, &deploymentplan.Blocker{ID: failure.ID, Resource: id, Cause: failure.Cause + " [" + failure.ID + "]" + detail, Next: custodyNext}
 			}
 			return nil, blocked("native custody inspection did not complete admission [PKI_CUSTODY_JOB_WAIT_FAILED]")
 		}

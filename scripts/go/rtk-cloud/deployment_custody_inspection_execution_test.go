@@ -13,7 +13,7 @@ import (
 )
 
 func TestCustodyInspectionJobExecutionFencesOriginalJobPodAndCleanup(t *testing.T) {
-	for _, mode := range []string{"success", "lost-create-response", "lost-delete-response", "foreign-pod", "bad-public-output", "replaced-job-after-log", "job-read-forbidden", "missing-job", "failed-job"} {
+	for _, mode := range []string{"success", "lost-create-response", "lost-delete-response", "foreign-pod", "bad-public-output", "replaced-job-after-log", "job-read-forbidden", "missing-job", "failed-job", "failed-job-replaced-pod", "failed-job-unknown"} {
 		t.Run(mode, func(t *testing.T) {
 			cfg, store, _, _ := createStateFixture(t, "dev")
 			fixture := t.TempDir()
@@ -49,6 +49,12 @@ func TestCustodyInspectionJobExecutionFencesOriginalJobPodAndCleanup(t *testing.
 				if !errors.As(err, &blocker) || !strings.HasPrefix(blocker.Resource, "Job/"+ref.Namespace+"/pki-custody-inspect-") || !strings.Contains(blocker.Cause, "["+code+"]") {
 					t.Fatalf("expected original Job and code %s, got %v", code, err)
 				}
+			}
+			if mode == "failed-job" && (!strings.Contains(err.Error(), "step=inspect-admitted subject=service:api") || !strings.Contains(err.Error(), "exit=1") || !strings.Contains(err.Error(), "PKI_CUSTODY_ADMISSION_REFUSED")) {
+				t.Fatal("missing pre-cleanup diagnostic", err)
+			}
+			if want := map[string]string{"failed-job-replaced-pod": "log=unavailable", "failed-job-unknown": "log=redacted"}[mode]; want != "" && (!strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "BackoffLimitExceeded") || strings.Contains(err.Error(), "PKI_CUSTODY_ADMISSION_REFUSED")) {
+				t.Fatal("failed to preserve safe diagnostic", err)
 			}
 			raw, readErr := os.ReadFile(filepath.Join(fixture, "delete.json"))
 			var deletion struct {
@@ -97,10 +103,11 @@ if 'create' in args:
  if not (root/'measure').exists():
   count=root/'creates';count.write_text(str((int(count.read_text()) if count.exists() else 0)+1))
  job=json.load(sys.stdin);selected=job['metadata']['name'];job['metadata']['uid']=str(uuid.uuid4()) if mode=='public-pooled' else '11111111-1111-4111-8111-111111111111';job['metadata']['resourceVersion']='1';job['status']={'conditions':[{'type':'Complete','status':'True'}]};save('job.json',job)
- if mode=='failed-job':
+ if mode.startswith('failed-job'):
   job['status']={'conditions':[{'type':'FailureTarget','status':'True','reason':'BackoffLimitExceeded','message':'private-error-marker'}]};save('job.json',job)
  with (root/'created-recipes.jsonl').open('a') as history:history.write(json.dumps(job)+'\n')
  pod={'apiVersion':'v1','kind':'Pod','metadata':{'name':'original-inspection-pod-'+selected if mode=='public-pooled' else 'original-inspection-pod','namespace':job['metadata']['namespace'],'uid':str(uuid.uuid4()) if mode=='public-pooled' else '22222222-2222-4222-8222-222222222222','ownerReferences':[{'kind':'Job','name':job['metadata']['name'],'uid':job['metadata']['uid'],'controller':True}],'labels':job['spec']['template']['metadata']['labels']},'spec':copy.deepcopy(job['spec']['template']['spec']),'status':{'phase':'Succeeded'}}
+ if mode.startswith('failed-job'):pod['status']={'phase':'Failed','containerStatuses':[{'name':'inspect','state':{'terminated':{'exitCode':1,'message':'private-error-marker'}}}]}
  if mode=='foreign-pod':pod['metadata']['ownerReferences'][0]['uid']='foreign-job'
  if mode.startswith('public-'):pod['status']={'phase':'Running','containerStatuses':[{'name':'inspect','ready':True,'state':{'running':{}}}]}
  save('pod.json',pod)
@@ -120,7 +127,7 @@ elif 'get' in args:
  else:sys.exit(90)
 elif 'wait' in args:
  if '--for=delete' in args:sys.exit(0)
- if mode=='failed-job':time.sleep(10)
+ if mode.startswith('failed-job'):time.sleep(10)
  sys.exit(0)
 elif 'exec' in args:
  if 'cat' in args and (root/'forbid-app-cat').exists():sys.exit(92)
@@ -145,6 +152,12 @@ elif 'exec' in args:
  if mode=='public-bad-output':print('private-error-marker')
  else:print(json.dumps(load('public-states.json')[args[-2]] if (root/'public-states.json').exists() else load('public.json')))
 elif 'logs' in args:
+ if mode.startswith('failed-job'):
+  if mode=='failed-job-replaced-pod':
+   pod=load('pod.json');pod['metadata']['uid']=str(uuid.uuid4());save('pod.json',pod)
+  if mode=='failed-job-unknown':print('private-error-marker');sys.exit(0)
+  assert '--limit-bytes=4096' in args and '--tail=20' in args
+  print('private-error-marker');print('committed identity admission refused');sys.exit(0)
  if mode=='replaced-job-after-log':
   job=load('job.json');job['metadata']['uid']='33333333-3333-4333-8333-333333333333';save('job.json',job)
  if mode=='bad-public-output':print('private-error-marker')
