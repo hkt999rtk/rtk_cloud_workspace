@@ -2024,6 +2024,20 @@ Jobs, issue credentials, publish a GO or change the existing preflight pointer.
 A scoped PASS still requires separate full qualification before execution.
 Select the original parent during qualification.
 
+Keep the original source checkout at the recorded path and release commit,
+including its pinned service revisions. Run the repaired checker from its own
+checkout and set `RTK_CLOUD_WORKSPACE` to that original source directory for
+both qualification and execution. The configuration binds the source path,
+the release gate checks its HEAD, and the GO binds the checker separately.
+
+If managed transport replaced the OpenBao Pod, verify the original
+`transport-managed-hosts` update against the accepted child plan, recorded
+Lease, StatefulSet UID and current body. A successful direct update has no
+storage-forward child. Reject conflicting histories. For an interrupted
+update, use its recorded storage-forward history. Both paths require the
+matching Pod owner, controller revision and original managed unseal receipt.
+Never restart or unseal OpenBao to manufacture missing deployment evidence.
+
 ```sh
 scripts/deploy-environment.sh preflight --environment "$env" --operation create \
   --parent-plan-sha256 "$parent" --read-only
