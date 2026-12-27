@@ -15,6 +15,10 @@ const applicationResumeProfile = "openbao-application-owners"
 
 // Select by the two complete publication transactions, never by journal length.
 // An interrupted child must have its own frozen intent before it can resume.
+func applicationRecoveryCheckpoint(j environmentCreateJournal) bool {
+	return applicationResumeCheckpoint(j) || applicationRoutingReview(j) != ""
+}
+
 func applicationResumeCheckpoint(j environmentCreateJournal) bool {
 	if len(j.Entries) < 12 || (j.Environment != "dev" && j.Environment != "staging") {
 		return false
@@ -60,6 +64,8 @@ func applicationResumeCheckpoint(j environmentCreateJournal) bool {
 type applicationResumeExecutor func(context.Context, string, *deploymentplan.Plan) error
 
 type createApplicationResume struct {
+	routed               bool
+	publicCRLReview      string
 	crls                 *applicationCRLs
 	renewal              *applicationSessionRenewal
 	execute              applicationResumeExecutor
@@ -86,6 +92,13 @@ func (r *createApplicationResume) check(ctx context.Context, e *environmentCreat
 func (r *createApplicationResume) apply(ctx context.Context, e *environmentCreateExecution, apply applicationResumeExecutor, activate ...func() error) error {
 	if err := r.check(ctx, e); err != nil {
 		return err
+	}
+	if r.routed {
+		if len(e.Journal.Entries) != r.count || r.renewal == nil || applicationRoutingReview(e.Journal) != r.renewal.recovery.Review || !environmentPreflightDigest.MatchString(r.publicCRLReview) || r.renewal.authorized == "" || r.renewal.authorized != r.proof {
+			return renewalBlock("recorded application owners require their original session and qualified public CRLs")
+		}
+		r.renewal.authorized = ""
+		return nil // Already accepted. Neither enrollment nor owner writes may be replayed.
 	}
 	if apply == nil || len(e.Journal.Entries) != r.count || !applicationResumeCheckpoint(e.Journal) || len(r.stages) != 2 || r.stages[0].name != "application-initial-crls" || r.stages[1].name != "managed-application-owners" {
 		return createProviderRecoveryBlock("application continuation requires its exact original entry point and ordered stages")
@@ -124,7 +137,7 @@ func (r *createApplicationResume) apply(ctx context.Context, e *environmentCreat
 // Scoped review holds the original execution lock, never publishes a GO,
 // authenticates a new session, starts a Job or invokes a write adapter.
 func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *environmentCreateExecution, operator map[string]string, out io.Writer) error {
-	if e == nil || !applicationResumeCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || e.Check(ctx) != nil {
+	if e == nil || !applicationRecoveryCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || e.Check(ctx) != nil {
 		return createProviderRecoveryBlock("expected the original completed API publication checkpoint")
 	}
 	return reportApplicationReview(ctx, e, out, func() error {
@@ -153,6 +166,9 @@ func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *envir
 func reportApplicationReview(ctx context.Context, e *environmentCreateExecution, out io.Writer, check func() error) error {
 	before := deploymentplan.Digest(e.Journal)
 	completed, next := len(e.Journal.Entries), "managed-application-owners"
+	if applicationRoutingReview(e.Journal) != "" {
+		next = openBaoPublicCRLStage
+	}
 	if applicationPendingReview(e.Journal) != "" {
 		completed--
 		next = "service-session-original-key-renewal-rwo"
@@ -234,7 +250,7 @@ func (r *createApplicationResume) history(ctx context.Context, cfg deploymentCon
 		},
 		session: func(root environmentCreateRegisteredIssuer, required bool) (environmentCreateServiceCeremony, error) {
 			var application *createApplicationResume
-			if required {
+			if required && !r.routed {
 				application = r
 			}
 			return restoreRegisteredServiceSession(ctx, cfg, store, e, b, *plan, root, application, true)
@@ -247,10 +263,11 @@ func (r *createApplicationResume) history(ctx context.Context, cfg deploymentCon
 // permits outstanding product enrollment. An expired session cannot be used.
 func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, original *environmentCreateBootstrapRuntime, out io.Writer, read applicationHistoryReader) error {
 	e := original.Execution
-	if e == nil || !applicationResumeCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || plan.Environment != cfg.Environment || plan.Stack != e.Journal.Stack || original.ExecutionSHA256 != e.Journal.PlanSHA256 || original.Backend.Store != e.Store || cfg.Values["PKI_STATE_BACKEND"] != "openbao" || !plan.OpenBaoFirst || e.Check(ctx) != nil {
+	if e == nil || !applicationRecoveryCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || plan.Environment != cfg.Environment || plan.Stack != e.Journal.Stack || original.ExecutionSHA256 != e.Journal.PlanSHA256 || original.Backend.Store != e.Store || cfg.Values["PKI_STATE_BACKEND"] != "openbao" || !plan.OpenBaoFirst || e.Check(ctx) != nil {
 		return createProviderRecoveryBlock("application continuation requires both original completed server publications")
 	}
 	r.renewal = nil
+	r.routed = applicationRoutingReview(e.Journal) != ""
 	r.count, r.prefixSHA = len(e.Journal.Entries), deploymentplan.Digest(e.Journal.Entries)
 	r.roots, r.intermediates = map[string]environmentCreateRegisteredIssuer{}, map[string]environmentCreateRegisteredIssuer{}
 	r.materials = map[string]string{}
@@ -295,6 +312,14 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 		return createProviderRecoveryBlock("registered Service intermediate changed")
 	}
 
+	if r.routed {
+		next, err := r.restoreRoutedSession(ctx, cfg, plan, *original, service)
+		if err != nil {
+			return err
+		}
+		original.AcceptedIssuerEnrollment = &next
+		return r.check(ctx, e)
+	}
 	if r.renewal == nil && applicationPendingReview(e.Journal) != "" {
 		return renewalBlock("pending renewal requires the original expired session")
 	}
@@ -358,9 +383,15 @@ func (r *createApplicationResume) prepare(ctx context.Context, cfg deploymentCon
 		return err
 	}
 	ctx = withEnvironmentCreateBootstrapRuntime(ctx, runtime)
-	apps, err := renderEnvironmentCreateApplicationOwners(ctx, cfg, plan.Bootstrap, plan.Release, store, operator, s)
-	if err != nil {
+	if err := r.qualifyPublicCRLs(ctx, cfg, plan, runtime, s, expectedProof); err != nil {
 		return err
+	}
+	var apps []deploymentplan.Definition
+	if !r.routed {
+		apps, err = renderEnvironmentCreateApplicationOwners(ctx, cfg, plan.Bootstrap, plan.Release, store, operator, s)
+		if err != nil {
+			return err
+		}
 	}
 	if err := r.admitOwners(ctx, cfg, plan, runtime, apps, b.Inventory, expectedProof); err != nil {
 		return err
@@ -391,6 +422,21 @@ func (r *createApplicationResume) admitOwners(ctx context.Context, cfg deploymen
 }
 
 func (r *createApplicationResume) planOwners(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, initial []deploymentplan.Definition, inventory func(context.Context, string) ([]deploymentplan.Object, error), expectedProof string) error {
+	if r.routed {
+		if r.renewal == nil || r.crls == nil || !environmentPreflightDigest.MatchString(r.publicCRLReview) {
+			return renewalBlock("missing routed session or OpenBao public CRL qualification")
+		}
+		session := &r.renewal.recovery
+		r.proof = deploymentplan.Digest([]any{
+			applicationResumeProfile, r.clients, r.publicCRLReview, r.crls.digests,
+			runtime.Execution.owner, runtime.Execution.Journal, plan, runtime.Custody,
+			session.RenewedIntent, session.OriginalKeySHA, session.OriginalCSRSHA,
+		})
+		if expectedProof != "" && r.proof != expectedProof {
+			return renewalBlock("recorded session or public CRL proof changed")
+		}
+		return r.check(ctx, runtime.Execution)
+	}
 	s := *runtime.AcceptedIssuerEnrollment
 	apps, err := configureEnvironmentCreateDeviceConsumers(cfg, plan.Bootstrap, r.roots["device"], initial)
 	if err != nil {
@@ -428,7 +474,7 @@ func (r *createApplicationResume) planOwners(ctx context.Context, cfg deployment
 func (r *createApplicationResume) compile(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, apps []deploymentplan.Definition, live []deploymentplan.Object, expectedProof string) error {
 	e, s := runtime.Execution, *runtime.AcceptedIssuerEnrollment
 	r.stages = nil
-	inputs := []string{applicationResumeProfile, r.clients, deploymentplan.Digest(e.owner), deploymentplan.Digest(e.Journal), deploymentplan.Digest(plan), deploymentplan.Digest(runtime.Custody)}
+	inputs := []string{applicationResumeProfile, r.clients, r.publicCRLReview, deploymentplan.Digest(e.owner), deploymentplan.Digest(e.Journal), deploymentplan.Digest(plan), deploymentplan.Digest(runtime.Custody)}
 	if r.crls == nil || len(r.crls.digests) == 0 {
 		return createProviderRecoveryBlock("missing signed CRL inventory for application qualification")
 	}

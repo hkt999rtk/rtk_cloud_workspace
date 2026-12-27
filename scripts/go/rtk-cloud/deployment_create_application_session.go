@@ -81,7 +81,7 @@ func (a *applicationSessionRenewal) prepare(ctx context.Context, cfg deploymentC
 	if err != nil {
 		return err
 	}
-	r.Review = deploymentplan.Digest([]any{applicationResumeProfile, e.Journal.PlanSHA256, deploymentplan.Digest(e.owner), source.SHA256(), a.source, r.OriginalKeySHA, r.OriginalCSRSHA, clients})
+	r.Review = a.reviewDigest(e, source, clients)
 	r.RenewedIntent.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, r.Review, r.Intent.SessionID)
 	r.RenewedIntent.Subjects = slices.Clone(a.pending)
 	r.RenewedCertPath = "/run/pki-bootstrap/renew-" + r.Review[:12] + "/bootstrap.crt"

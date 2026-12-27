@@ -91,7 +91,11 @@ func tryUnifiedOpenBaoFirstCreate(ctx context.Context, cfg deploymentConfig, o u
 		runtime.Backend = native
 		runtime.applicationResume = &createApplicationResume{}
 		report.Plan.Resources = nil
-		for _, phase := range []string{"application-initial-crls", "managed-application-owners", "workload", "routing", "acceptance"} {
+		phases := []string{openBaoPublicCRLStage, "managed-complete-issuer", "workload", "routing", "acceptance"}
+		if applicationRoutingReview(e.Journal) == "" {
+			phases = []string{"application-initial-crls", "managed-application-owners", "workload", "routing", "acceptance"}
+		}
+		for _, phase := range phases {
 			report.Plan.Resources = append(report.Plan.Resources, deploymentplan.SummaryResource{ID: "Stage/" + phase, Phase: phase, Action: "resume"})
 		}
 	}

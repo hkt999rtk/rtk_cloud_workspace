@@ -3800,6 +3800,24 @@ parent-bound record; qualification and execution consume it. Existing
 `public-crl-v2.json` evidence remains unchanged. Both paths use the canonical
 private environment store with `0700` directories and `0600` files.
 
+For dev and staging application recovery, the bootstrap gate selects the
+OpenBao public CRL producer from the original admitted Release and the
+publication verified by the current release gate. Before the first
+`managed-complete-issuer` child exists, it uses the accepted Controller and
+CertIssuer owners. It freezes the signed records and cache Jobs in
+`deployment/create/<parent>/openbao-public-crl/<review>/qualification.json`,
+reopens the selection via `openbao-public-crl/selected.json` under the same
+parent and binds the review digest to the bootstrap evidence. Execution
+checks that selection before application writes and again before publishing
+the caches. A missing or changed selection blocks execution.
+
+Following an accepted RWO renewal, application owners and native routing
+proof, the next step is public cache initialization. Resume verifies the
+original eight installations, the Factory Enroll ACK on the sole active
+successor, the same key and CSR, both certificates and the accepted children.
+It preserves the failed Job and its forward receipt. An expired or ambiguous
+successor stops this continuation without starting another signing Job.
+
 Before rendering a new remaining issuer stage, a completed renewed session uses
 its supported immutable `pki-bootstrap-cleanup-binding-<session-prefix>` projection.
 A completed session renewal is observed rather than executed again. Its original

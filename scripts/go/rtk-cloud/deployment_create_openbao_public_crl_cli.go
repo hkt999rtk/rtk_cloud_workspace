@@ -151,7 +151,11 @@ func ensureEnvironmentCreateOpenBaoPublicCRLsWithObservations(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	if q == nil && openBaoPublicCRLFreshParent(parent, runtime.Execution) {
+	if app := runtime.applicationResume; app != nil {
+		if q == nil || review != app.publicCRLReview || !environmentPreflightDigest.MatchString(review) || app.check(ctx, runtime.Execution) != nil {
+			return openBaoPublicCRLBlock("application-qualified-producer-changed")
+		}
+	} else if q == nil && openBaoPublicCRLFreshParent(parent, runtime.Execution) {
 		q, review, err = prepareOpenBaoPublicCRLQualification(ctx, cfg, store, parent, runtime, service, core, observations...)
 		if err != nil {
 			return err

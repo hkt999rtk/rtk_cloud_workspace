@@ -269,7 +269,11 @@ func completeEnvironmentCreateAfterApplicationOwners(ctx context.Context, cfg de
 				return empty, err
 			}
 		} else {
-			if err := publishEnvironmentCreateAppRouting(ctx, cfg, p, runtime, apply); err != nil {
+			if app := runtime.applicationResume; app != nil && app.routed {
+				if err := app.verifyRouting(ctx, runtime); err != nil {
+					return empty, err
+				}
+			} else if err := publishEnvironmentCreateAppRouting(ctx, cfg, p, runtime, apply); err != nil {
 				return empty, err
 			}
 		}

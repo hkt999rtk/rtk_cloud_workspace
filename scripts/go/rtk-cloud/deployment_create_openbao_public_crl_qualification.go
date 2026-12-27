@@ -445,7 +445,11 @@ func selectOpenBaoPublicCRLTool(ctx context.Context, cfg deploymentConfig, store
 	if selected == nil {
 		return empty, openBaoPublicCRLBlock("missing-fresh-publication")
 	}
-	run := environmentCIImageCommand(cfg)
+	return admittedOpenBaoPublicCRLTool(ctx, environmentCIImageCommand(cfg), e, image, *selected)
+}
+
+func admittedOpenBaoPublicCRLTool(ctx context.Context, run environmentReleaseCommand, e *environmentCreateExecution, image environmentReleaseImage, selected environmentReleasePublicationProof) (failedForwardTool, error) {
+	var empty failedForwardTool
 	if _, err := verifyEnvironmentPublication(ctx, selected.Repository, selected.RunID, image, false, run); err != nil {
 		return empty, err
 	}
@@ -458,7 +462,7 @@ func selectOpenBaoPublicCRLTool(ctx context.Context, cfg deploymentConfig, store
 	if err != nil || capErr != nil || decodeEnvironmentJSON(canonical, &caps) != nil || !slices.Contains(caps.Features, openBaoPublicCRLCapability) {
 		return empty, openBaoPublicCRLBlock("fresh-native-capability")
 	}
-	return failedForwardTool{Image: image, Publication: *selected, Capabilities: canonical}, e.Check(ctx)
+	return failedForwardTool{Image: image, Publication: selected, Capabilities: canonical}, e.Check(ctx)
 }
 
 func openBaoPublicCRLFreshParent(parent *environmentCreatePlan, e *environmentCreateExecution) bool {

@@ -40,37 +40,9 @@ func preparePartialSessionCustody(ctx context.Context, cfg deploymentConfig, sto
 	if err != nil || !issuerEnrollmentSessionExpired(intent, state, time.Now().UTC()) {
 		return bad()
 	}
-	_, credentials, err := acceptedCreateStage(store, e, "kubernetes/service-credential-secrets")
-	if err != nil || len(intent.Namespaces) == 0 {
-		return bad()
-	}
-	var key, cert, ca []byte
-	for _, ns := range intent.Namespaces {
-		id := "Secret/" + ns + "/service-bootstrap-" + intent.SessionID
-		secret, readErr := b.Read(ctx, id)
-		uid := credentials.Owners[id]
-		if readErr != nil || secret == nil || !environmentBootstrapOwnerUUID.MatchString(uid) || observed.UIDs[ns] != uid || deploymentplan.Map(secret["metadata"])["uid"] != uid {
-			return bad()
-		}
-		data := deploymentplan.Map(secret["data"])
-		k, e1 := base64.StdEncoding.DecodeString(deploymentplan.String(data["tls.key"]))
-		c, e2 := base64.StdEncoding.DecodeString(deploymentplan.String(data["tls.crt"]))
-		root, e3 := base64.StdEncoding.DecodeString(deploymentplan.String(data["ca.crt"]))
-		if e1 != nil || e2 != nil || e3 != nil || len(k) == 0 || len(c) == 0 || len(root) == 0 || key != nil && (!bytes.Equal(key, k) || !bytes.Equal(cert, c) || !bytes.Equal(ca, root)) {
-			return bad()
-		}
-		key, cert, ca = k, c, root
-	}
-	reader := r.Ceremony.CustodyReader
-	for name, want := range map[string][]byte{"bootstrap.key": key, "bootstrap.crt": cert} {
-		actual, readErr := b.command(ctx, nil, "--namespace", intent.Namespaces[0], "exec", "deployment/"+reader, "--container", "custody", "--", "cat", "/run/pki-bootstrap/"+name)
-		if readErr != nil || !bytes.Equal(actual, want) {
-			return bad()
-		}
-	}
-	csrPEM, err := b.command(ctx, nil, "--namespace", intent.Namespaces[0], "exec", "deployment/"+reader, "--container", "custody", "--", "cat", "/run/pki-bootstrap/bootstrap.csr")
-	if err != nil || !partialSessionCustodyValid(key, cert, ca, csrPEM, r.Ceremony, state, time.Now().UTC()) {
-		return bad()
+	keySHA, csrSHA, err := verifyRecordedBootstrapCustody(ctx, e, b, r.Ceremony, intent, observed, state, "kubernetes/service-credential-secrets", "bootstrap.crt", true)
+	if err != nil {
+		return err
 	}
 	clients, err := readManagedSessionInventory(ctx, cfg, runtime, r.Ceremony, intent.Subjects, state, true)
 	if err != nil {
@@ -85,7 +57,7 @@ func preparePartialSessionCustody(ctx context.Context, cfg deploymentConfig, sto
 	r.Renewal, r.PostServiceRenewal = true, true
 	r.SourceRenewalStage = "kubernetes/service-session"
 	r.RenewedCertPath = "/run/pki-bootstrap/bootstrap.crt"
-	r.OriginalKeySHA, r.OriginalCSRSHA = environmentPreflightBytesSHA256(key), environmentPreflightBytesSHA256(csrPEM)
+	r.OriginalKeySHA, r.OriginalCSRSHA = keySHA, csrSHA
 	r.ManagedTransportRecovery.PartialSessionRenewal = true
 	return e.Check(ctx)
 }
@@ -182,4 +154,46 @@ func verifyPartialSessionOpenBaoTrust(ctx context.Context, store secretStore, e 
 		return bad()
 	}
 	return deploymentplan.Digest(owner), e.Check(ctx)
+}
+
+// Verify the accepted namespace copies against the original PVC, signed leaf
+// and CSR. Only digests leave this read-only check.
+func verifyRecordedBootstrapCustody(ctx context.Context, e *environmentCreateExecution, b environmentKubernetesBackend, service environmentCreateServiceCeremony, intent createServiceSessionIntent, observed createServiceSessionObserved, state managedSessionState, stage, certPath string, expired bool) (string, string, error) {
+	bad := func() error {
+		return createProviderRecoveryBlock("recorded bootstrap credential owners, key, certificate or CSR changed")
+	}
+	_, credentials, err := acceptedCreateStage(e.Store, e, stage)
+	if err != nil || len(intent.Namespaces) == 0 {
+		return "", "", bad()
+	}
+	var key, cert, ca []byte
+	for _, ns := range intent.Namespaces {
+		id := "Secret/" + ns + "/service-bootstrap-" + intent.SessionID
+		secret, readErr := b.Read(ctx, id)
+		uid := credentials.Owners[id]
+		if readErr != nil || secret == nil || !environmentBootstrapOwnerUUID.MatchString(uid) || observed.UIDs[ns] != uid || deploymentplan.Map(secret["metadata"])["uid"] != uid {
+			return "", "", bad()
+		}
+		data := deploymentplan.Map(secret["data"])
+		k, e1 := base64.StdEncoding.DecodeString(deploymentplan.String(data["tls.key"]))
+		c, e2 := base64.StdEncoding.DecodeString(deploymentplan.String(data["tls.crt"]))
+		root, e3 := base64.StdEncoding.DecodeString(deploymentplan.String(data["ca.crt"]))
+		if e1 != nil || e2 != nil || e3 != nil || len(k) == 0 || len(c) == 0 || len(root) == 0 || key != nil && (!bytes.Equal(key, k) || !bytes.Equal(cert, c) || !bytes.Equal(ca, root)) {
+			return "", "", bad()
+		}
+		key, cert, ca = k, c, root
+	}
+	reader := service.CustodyReader
+	for name, want := range map[string][]byte{"bootstrap.key": key, certPath: cert} {
+		actual, readErr := b.command(ctx, nil, "--namespace", intent.Namespaces[0], "exec", "deployment/"+reader, "--container", "custody", "--", "cat", "/run/pki-bootstrap/"+name)
+		if readErr != nil || !bytes.Equal(actual, want) {
+			return "", "", bad()
+		}
+	}
+	csrPEM, err := b.command(ctx, nil, "--namespace", intent.Namespaces[0], "exec", "deployment/"+reader, "--container", "custody", "--", "cat", "/run/pki-bootstrap/bootstrap.csr")
+	if err != nil || !partialSessionCertificateValid(key, cert, ca, csrPEM, service, state, time.Now().UTC(), expired) {
+		return "", "", bad()
+	}
+
+	return environmentPreflightBytesSHA256(key), environmentPreflightBytesSHA256(csrPEM), e.Check(ctx)
 }

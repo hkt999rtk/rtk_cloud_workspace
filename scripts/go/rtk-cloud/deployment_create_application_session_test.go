@@ -633,6 +633,52 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 			if err := app.apply(ctx, e, apply, activate); err == nil || starts != 1 {
 				t.Fatal("renewal replay")
 			}
+			if retry {
+				current.Installed = []string{factoryACKSubject}
+				syncFixture()
+				if applicationRecoveryCheckpoint(e.Journal) {
+					t.Fatal("owners without the routing proof admitted")
+				}
+				if len(e.Journal.Entries) != 178 {
+					t.Fatalf("unexpected application handoff: %d", len(e.Journal.Entries))
+				}
+				for _, k := range []string{"kubernetes/native-app-routing-profile", "native-app-routing-profile-proof"} {
+					phase := "bootstrap"
+					if strings.HasPrefix(k, "kubernetes/") {
+						phase = "native-app-routing-profile"
+					}
+					data := mustProviderRecoveryJSON(map[string]string{"id": k})
+					if e.BeginEntry(k, phase, data, time.Now()) != nil || e.RecordReceipt(k, data) != nil || e.CompleteEntry(k, time.Now()) != nil {
+						t.Fatal("routing fixture")
+					}
+				}
+				review := applicationRoutingReview(e.Journal)
+				if review != r.Review {
+					t.Fatal("180 receipt sequence did not select original renewal")
+				}
+				priorService := service
+				priorService.CleanupBinding.NamespaceUID = next.CleanupBinding.NamespaceUID
+				priorService.CleanupBinding.KubernetesCA = next.CleanupBinding.KubernetesCA
+				resumed := &createApplicationResume{routed: true, count: 180, prefixSHA: deploymentplan.Digest(e.Journal.Entries), clients: app.clients}
+				before := deploymentplan.Digest(b.writes)
+				restore := func() (environmentCreateServiceCeremony, error) {
+					return resumed.restoreApplicationCredentials(ctx, cfg, runtime, priorService, review, intent.Subjects, jsonRawObject(e.Journal.Entries[170].Receipt))
+				}
+				restored, err := restore()
+				if err != nil || restored.BootstrapSessionID != next.BootstrapSessionID || resumed.renewal.recovery.OriginalKeySHA != r.OriginalKeySHA || resumed.renewal.recovery.OriginalCSRSHA != r.OriginalCSRSHA {
+					t.Fatal("read back original credential and nine ACKs", err)
+				}
+				material[r.RenewedCertPath] = oldPEM
+				syncFixture()
+				if _, err := restore(); err == nil {
+					t.Fatal("substituted certificate accepted")
+				}
+				material[r.RenewedCertPath] = newPEM
+				syncFixture()
+				if starts != 1 || before != deploymentplan.Digest(b.writes) || resumed.check(ctx, e) != nil {
+					t.Fatal("replayed signing or configuration")
+				}
+			}
 			current.Installed = slices.Clone(a.pending)
 			syncFixture()
 			if err := waitFreshProductInstallations(ctx, cfg, &runtime, next, a.pending); err == nil {
