@@ -18,16 +18,26 @@ import (
 // source/native child journals, real kubectl adapter, Job/Pod/image acceptance,
 // lease and private qualification files are the production implementations.
 func TestOpenBaoPublicCRLProducerOrdinaryBoundaryAndRecordedJobResume(t *testing.T) {
-	base := newNativeCreateStageContract(t, "normal", func(path string) {
-		writeTestFile(t, path, readTestFile(t, path)+"\nPKI_STATE_BACKEND=openbao\nPKI_STATE_KV_MOUNT=identities\nPKI_STATE_LEASE_DURATION=30s\n")
-	})
-	cfg := base.cfg
-	operator, err := base.store.readOperator()
+	exerciseOpenBaoPublicCRLProducer(t, "dev", false)
+}
+
+func TestApplicationPublicCRLProducerQualification(t *testing.T) {
+	for _, env := range []string{"dev", "staging"} {
+		t.Run(env, func(t *testing.T) { exerciseOpenBaoPublicCRLProducer(t, env, true) })
+	}
+}
+
+func exerciseOpenBaoPublicCRLProducer(t *testing.T, env string, application bool) {
+	workspace := writeDeploymentFixture(t, env, "lke")
+	path := filepath.Join(workspace, "cloud_deploy/architectures/kubernetes/architecture.env")
+	writeTestFile(t, path, readTestFile(t, path)+"\nDEPLOYMENT_PROTECTION_PROFILE=standard\nPKI_STATE_BACKEND=openbao\nPKI_STATE_KV_MOUNT=identities\nPKI_STATE_LEASE_DURATION=30s\n")
+	cfg, err := resolveDeploymentConfig(workspace, env, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, p, recipeRuntime, service := createServiceRecipeFixture(t, "dev")
-	store := makeIsolatedTestSecretStore(t, "dev")
+	operator := map[string]string{"LINODE_TOKEN": "isolated-native-stage-operator"}
+	_, p, recipeRuntime, service := createServiceRecipeFixture(t, env)
+	store := makeIsolatedTestSecretStore(t, env)
 	for key, value := range operator {
 		if err := store.write("operator/env/"+key, []byte(value), false); err != nil {
 			t.Fatal(err)
@@ -43,8 +53,9 @@ func TestOpenBaoPublicCRLProducerOrdinaryBoundaryAndRecordedJobResume(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	parent := base.parent
-	_, _, parent.Release = completeEnvironmentRenderFixture("dev")
+	parent := environmentCreatePlan{OpenBaoFirst: true}
+	parent.Environment, parent.Stack = env, p.Stack
+	_, _, parent.Release = completeEnvironmentRenderFixture(env)
 	parent.Release.Schema, parent.Release.Environment, parent.Release.Stack, parent.Release.WorkspaceRevision = "rtk-cloud.release/v1", cfg.Environment, parent.Stack, strings.Repeat("a", 40)
 	for role, image := range parent.Release.Images {
 		if strings.HasPrefix(image.Reference, "ghcr.io/hkt999rtk/") {
@@ -53,6 +64,11 @@ func TestOpenBaoPublicCRLProducerOrdinaryBoundaryAndRecordedJobResume(t *testing
 			image.OTARegistration = nil // This native public-cache boundary has no OTA registration producer.
 			parent.Release.Images[role] = image
 		}
+	}
+	manifest := []byte(`{"schemaVersion":2,"config":{"digest":"sha256:` + strings.Repeat("c", 64) + `"},"layers":[]}`)
+	image := environmentReleaseImage{Reference: fmt.Sprintf("ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api@sha256:%x", sha256.Sum256(manifest)), SourceRevision: strings.Repeat("b", 40)}
+	if application {
+		parent.Release.Images["LKE_VIDEO_CLOUD_IMAGE"] = image
 	}
 	parent.Bootstrap = p
 	parent.ConfigurationSHA256 = deploymentplan.Digest(cfg)
@@ -179,8 +195,6 @@ func TestOpenBaoPublicCRLProducerOrdinaryBoundaryAndRecordedJobResume(t *testing
 	if err := e.CompleteEntry("fixture-public-lineage", time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	manifest := []byte(`{"schemaVersion":2,"config":{"digest":"sha256:` + strings.Repeat("c", 64) + `"},"layers":[]}`)
-	image := environmentReleaseImage{Reference: fmt.Sprintf("ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api@sha256:%x", sha256.Sum256(manifest)), SourceRevision: strings.Repeat("b", 40)}
 	release := environmentRelease{Images: map[string]environmentReleaseImage{"LKE_VIDEO_CLOUD_IMAGE": image}}
 	publication := coreContractPublicationProofs(t, &release)[0]
 	caps, _ := canonicalFailedForwardCapabilities([]byte(`{"schema":"rtk-cloud.deployment-capabilities/v1","service":"serviceidentity-bootstrap","features":["initial-public-crl-custody-v2","initial-openbao-public-crl-custody-v1"]}`))
@@ -225,6 +239,10 @@ func TestOpenBaoPublicCRLProducerOrdinaryBoundaryAndRecordedJobResume(t *testing
 		return records, nil
 	}, command: command}
 	runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: e.Journal.PlanSHA256, Backend: native, Custody: binding}
+	if application {
+		exerciseApplicationPublicCRLReadback(t, capture, a, cfg, &parent, runtime, service, core, reads)
+		return
+	}
 	flag := filepath.Join(dir, "fail-ready")
 	if err := os.WriteFile(flag, []byte("one original wait interruption"), 0600); err != nil {
 		t.Fatal(err)

@@ -62,7 +62,7 @@ func isOpenBaoFirstEarlyCheckpoint(j environmentCreateJournal) bool {
 // inspection only selects one; the original engine still verifies all native
 // ownership, signing outcomes, identity material and six required gates.
 func createRecoveryCheckpointProfile(j environmentCreateJournal) (string, string) {
-	if applicationResumeCheckpoint(j) {
+	if applicationRecoveryCheckpoint(j) {
 		return applicationResumeProfile, ""
 	}
 	if _, ok := serverSecretCheckpoint(j); ok {

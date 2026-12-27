@@ -26,6 +26,11 @@ func applicationPendingReview(j environmentCreateJournal) string {
 	if !environmentPreflightDigest.MatchString(review) || x.Phase != applicationRenewalPrefix+review || x.Key != "kubernetes/"+x.Phase || x.State != "pending" || len(x.Receipt) != 0 || !x.CompletedAt.IsZero() || x.StartedAt.Before(r.CompletedAt) || !environmentPreflightDigest.MatchString(x.IntentSHA256) {
 		return ""
 	}
+	return applicationRenewalReview(j, p, r, review)
+}
+
+func applicationRenewalReview(j environmentCreateJournal, p, r environmentCreateJournalEntry, review string) string {
+	n := len(j.Entries)
 	for _, entry := range []environmentCreateJournalEntry{p, r} {
 		if entry.Phase != "bootstrap" || entry.State != "completed" || entry.StartedAt.IsZero() || entry.CompletedAt.Before(entry.StartedAt) || activeTransportJournalDigest(jsonRawObject(entry.Receipt)) != entry.IntentSHA256 {
 			return ""
