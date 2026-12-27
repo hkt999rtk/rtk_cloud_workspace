@@ -47,7 +47,16 @@ func executeEnvironmentCreateBootstrap(ctx context.Context, cfg deploymentConfig
 	// mutation with that parent, including calls made by the ceremony helpers.
 	runtime.PKIClient.Execution = runtime.Execution
 	if r := runtime.applicationResume; r != nil {
-		if err := r.apply(ctx, runtime.Execution, r.execute); err != nil {
+		activate := func() error {
+			next, err := r.renewal.activate(ctx, cfg, plan, runtime, apply)
+			if err != nil {
+				return err
+			}
+			runtime.ServiceCeremony, runtime.AcceptedIssuerEnrollment = &next, &next
+			ctx = withEnvironmentCreateBootstrapRuntime(ctx, runtime)
+			return nil
+		}
+		if err := r.apply(ctx, runtime.Execution, r.execute, activate); err != nil {
 			return empty, err
 		}
 		return completeEnvironmentCreateAfterApplicationOwners(ctx, cfg, plan, release, store, operator, runtime, *runtime.AcceptedIssuerEnrollment, r.roots, r.intermediates, apply)

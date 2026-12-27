@@ -2032,8 +2032,24 @@ scripts/deploy-environment.sh preflight --environment "$env" --operation create 
 The two complete API publication histories select this checkpoint. A journal
 length alone cannot select it. Qualification checks the original allocations
 and handoffs, five issuer publications, existing clients, serving Secrets,
-and the two application child plans. Outstanding product enrollment requires
-a valid original session. Stop on expiry, unknown writes or ownership drift.
+and the two application child plans. An active original session remains
+valid only for the recorded issuer, fingerprint, expiry and targets.
+
+When the original session has elapsed, the common dev and staging path
+can qualify one same-key successor at this checkpoint. It requires the
+exact eight original installation ACKs, all original core clients, the
+original key and CSR, the expired bootstrap certificate and no competing
+session. The scoped review reports the pending count without minting.
+Full qualification binds the existing journal and the successor Job to
+the create proof. Stop on any other progress, unknown writes or drift.
+
+Execution alone can issue a new temporary bootstrap leaf on the original
+key and CSR. The successor accepts six installation ACKs. Factory Enroll
+uses its existing client and only acknowledges installation. Only MQTT,
+OTA, Shadow, Video Storage and WebRTC can enroll new product clients.
+Finalization requires both the unchanged eight historical ACKs and the six
+distinct successor ACKs. Do not rerun a signing Job after an uncertain
+outcome. Inspect the recorded child and native session before proceeding.
 
 After all six gates pass, use the plan digest from the new GO. A provider
 handoff can give the parent journal a different digest. Keep that journal.

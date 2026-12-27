@@ -18,6 +18,10 @@ import (
 // stage when the first seed expires after some native identities were issued.
 // This function is read-only; the caller must bind and admit the renewal plan.
 func preparePartialIssuerSessionRenewal(ctx context.Context, cfg deploymentConfig, store secretStore, e *environmentCreateExecution, b environmentKubernetesBackend, r *createServiceSessionRecovery) error {
+	return preparePartialSessionCustody(ctx, cfg, store, e, b, r, nil)
+}
+
+func preparePartialSessionCustody(ctx context.Context, cfg deploymentConfig, store secretStore, e *environmentCreateExecution, b environmentKubernetesBackend, r *createServiceSessionRecovery, verify func(managedSessionState, string) error) error {
 	bad := func() error {
 		return createProviderRecoveryBlock("expired session recovery requires the original session, credential owners and matching key/CSR custody")
 	}
@@ -68,8 +72,14 @@ func preparePartialIssuerSessionRenewal(ctx context.Context, cfg deploymentConfi
 	if err != nil || !partialSessionCustodyValid(key, cert, ca, csrPEM, r.Ceremony, state, time.Now().UTC()) {
 		return bad()
 	}
-	if _, err := readManagedSessionInventory(ctx, cfg, runtime, r.Ceremony, intent.Subjects, state, true); err != nil {
+	clients, err := readManagedSessionInventory(ctx, cfg, runtime, r.Ceremony, intent.Subjects, state, true)
+	if err != nil {
 		return err
+	}
+	if verify != nil {
+		if err := verify(state, clients); err != nil {
+			return err
+		}
 	}
 	r.Intent, r.RenewedIntent = intent, intent
 	r.Renewal, r.PostServiceRenewal = true, true

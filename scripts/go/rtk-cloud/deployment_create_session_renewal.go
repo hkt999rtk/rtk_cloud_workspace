@@ -622,6 +622,12 @@ func retireExpiredServiceBootstrapCopies(ctx context.Context, cfg deploymentConf
 		// Second-session ancestors were checked against their exact admitted
 		// native snapshots, including installed subjects, before any mutation.
 		known := r.SecondSession || len(session.Installed) == 0
+		if app := runtime.applicationResume; app != nil && app.renewal != nil {
+			if r != &app.renewal.recovery || sessionID != app.renewal.source.Session || !slices.Equal(session.Installed, app.renewal.source.Installed) || current.BootstrapSessionID != r.RenewedIntent.SessionID {
+				return createProviderRecoveryBlock("original session acknowledgments changed before cleanup")
+			}
+			known = true
+		}
 		if !r.SecondSession && r.ApplicationForward {
 			known = true
 			for _, subject := range session.Installed {

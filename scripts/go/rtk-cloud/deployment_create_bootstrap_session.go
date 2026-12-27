@@ -322,6 +322,12 @@ func createEnvironmentServiceSession(ctx context.Context, cfg deploymentConfig, 
 	if err != nil || decodeEnvironmentJSON(sessionRaw, &observed) != nil || observed.SessionID != s.BootstrapSessionID || observed.IssuerID != s.Intermediate.ID || observed.Root != s.Root.RootFingerprint || observed.Fingerprint != environmentPreflightBytesSHA256(leaf.Raw) || observed.Status != "active" || !slices.Equal(observed.Subjects, subjects) || !observed.Expires.After(time.Now().UTC()) {
 		return s, environmentCreateBootstrapBlocker("actual native session differs from original credential and workload policy")
 	}
+	if app := runtime.applicationResume; app != nil && app.renewal != nil {
+		state := managedSessionState{Fingerprint: observed.Fingerprint, Expires: observed.Expires}
+		if runtime.ServiceSessionRecovery != &app.renewal.recovery || !partialSessionSuccessorCustodyValid([]byte(material["bootstrap.key"]), []byte(material["bootstrap.crt"]), []byte(s.Root.Certificate), []byte(material["bootstrap.csr"]), s, state, time.Now().UTC()) {
+			return s, environmentCreateBootstrapBlocker("application successor must match the original signing authority, key and CSR")
+		}
+	}
 	var secrets []deploymentplan.Definition
 	for _, namespace := range s.BootstrapCredentialNamespaces {
 		definition := environmentCreateSecret(namespace, s.BootstrapCredentialSecret, map[string]string{"tls.crt": material["bootstrap.crt"], "tls.key": material["bootstrap.key"], "ca.crt": s.Root.Certificate})
@@ -378,7 +384,7 @@ func createEnvironmentServiceSession(ctx context.Context, cfg deploymentConfig, 
 		return s, environmentCreateBootstrapBlocker("original frozen Kubernetes CA cannot be bound to session cleanup")
 	}
 	s.CleanupBinding = environmentBootstrapCleanupBinding{Version: 1, Environment: cfg.Environment, SessionID: s.BootstrapSessionID, NamespaceUID: deploymentplan.String(deploymentplan.Map(namespace["metadata"])["uid"]), SecretUID: s.CredentialUIDs[s.BootstrapCredentialNamespace], PolicySHA256: environmentPreflightBytesSHA256([]byte(policy.ServiceClientSignerPolicy)), KubernetesCA: deploymentplan.String(frozen.Clusters[0].Cluster["certificate-authority-data"])}
-	if r := runtime.ServiceSessionRecovery; runtime.ProductIdentityScope != "" || r != nil && (r.OrderForward || r.ApplicationForward) {
+	if r := runtime.ServiceSessionRecovery; runtime.ProductIdentityScope != "" || r != nil && (r.OrderForward || r.ApplicationForward || runtime.applicationResume != nil && runtime.applicationResume.renewal != nil) {
 		s.CleanupBinding.ConfigMapName = "pki-bootstrap-cleanup-binding-" + s.BootstrapSessionID[:12]
 	}
 	if err := validateEnvironmentBootstrapCleanupBinding(&s.CleanupBinding, cfg.Environment); err != nil {

@@ -173,6 +173,12 @@ func TestManagedSessionSourceJobSupportsOriginalStageWithoutReplacingOwners(t *t
 
 func managedSessionClientFixture(t *testing.T) (environmentCreateServiceCeremony, []string, []managedSessionClient, time.Time) {
 	t.Helper()
+	service, subjects, rows, now, _, _ := managedSessionClientFixtureWithCA(t)
+	return service, subjects, rows, now
+}
+
+func managedSessionClientFixtureWithCA(t *testing.T) (environmentCreateServiceCeremony, []string, []managedSessionClient, time.Time, *x509.Certificate, *ecdsa.PrivateKey) {
+	t.Helper()
 	now := time.Now().UTC()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -205,7 +211,7 @@ func managedSessionClientFixture(t *testing.T) (environmentCreateServiceCeremony
 		}
 		rows = append(rows, managedSessionClient{Subject: subject, Caller: "service:deployment-bootstrap", Request: subject + string(rune('a'+i)), Issuer: service.Intermediate.ID, Fingerprint: environmentPreflightBytesSHA256(leafDER), Status: "succeeded", CSR: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})), Certificate: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}))})
 	}
-	return service, subjects, rows, now
+	return service, subjects, rows, now, ca, key
 }
 
 func TestManagedSeedRequiresEveryOriginalClientWithoutIssuanceReplay(t *testing.T) {

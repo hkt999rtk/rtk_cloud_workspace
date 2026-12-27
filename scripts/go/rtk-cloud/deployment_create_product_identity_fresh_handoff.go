@@ -34,7 +34,11 @@ func remainingFreshProductIssuerDefinitions(ctx context.Context, cfg deploymentC
 	if err != nil {
 		return nil, err
 	}
-	return configureEnvironmentCreateFinalIssuer(p, roots, intermediates, core)
+	core, err = configureEnvironmentCreateFinalIssuer(p, roots, intermediates, core)
+	if err == nil && runtime.applicationResume != nil && runtime.applicationResume.renewal != nil {
+		err = runtime.applicationResume.renewal.routeCore(core)
+	}
+	return core, err
 }
 
 func qualifyRemainingFreshProductIssuer(ctx context.Context, cfg deploymentConfig, store secretStore, parent *environmentCreatePlan, runtime environmentCreateBootstrapRuntime) error {

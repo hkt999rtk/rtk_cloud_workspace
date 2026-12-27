@@ -56,6 +56,7 @@ func applicationResumeCheckpoint(j environmentCreateJournal) bool {
 type applicationResumeExecutor func(context.Context, string, *deploymentplan.Plan) error
 
 type createApplicationResume struct {
+	renewal              *applicationSessionRenewal
 	execute              applicationResumeExecutor
 	roots, intermediates map[string]environmentCreateRegisteredIssuer
 	prefixSHA            string
@@ -77,7 +78,7 @@ func (r *createApplicationResume) check(ctx context.Context, e *environmentCreat
 	return e.Check(ctx)
 }
 
-func (r *createApplicationResume) apply(ctx context.Context, e *environmentCreateExecution, apply applicationResumeExecutor) error {
+func (r *createApplicationResume) apply(ctx context.Context, e *environmentCreateExecution, apply applicationResumeExecutor, activate ...func() error) error {
 	if err := r.check(ctx, e); err != nil {
 		return err
 	}
@@ -87,6 +88,17 @@ func (r *createApplicationResume) apply(ctx context.Context, e *environmentCreat
 	for _, stage := range r.stages {
 		if stage.plan == nil || stage.plan.Environment != e.Journal.Environment || stage.plan.Stack != e.Journal.Stack {
 			return createProviderRecoveryBlock("qualified application child belongs to another environment")
+		}
+	}
+	if r.renewal != nil {
+		if len(activate) != 1 || activate[0] == nil {
+			return createProviderRecoveryBlock("missing qualified session activation")
+		}
+		if err := activate[0](); err != nil {
+			return err
+		}
+		if err := r.check(ctx, e); err != nil {
+			return err
 		}
 	}
 	for _, stage := range r.stages {
@@ -193,7 +205,11 @@ func (r *createApplicationResume) history(ctx context.Context, cfg deploymentCon
 			return readManagedSessionClients(ctx, cfg, *original, s, core)
 		},
 		session: func(root environmentCreateRegisteredIssuer, required bool) (environmentCreateServiceCeremony, error) {
-			return restoreRegisteredServiceSession(ctx, cfg, store, e, b, *plan, root, required, true)
+			var application *createApplicationResume
+			if required {
+				application = r
+			}
+			return restoreRegisteredServiceSession(ctx, cfg, store, e, b, *plan, root, application, true)
 		},
 	}
 	return r.verifyHistory(ctx, cfg, plan, original, out, read)
@@ -206,6 +222,7 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 	if e == nil || !applicationResumeCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || plan.Environment != cfg.Environment || plan.Stack != e.Journal.Stack || original.ExecutionSHA256 != e.Journal.PlanSHA256 || original.Backend.Store != e.Store || cfg.Values["PKI_STATE_BACKEND"] != "openbao" || !plan.OpenBaoFirst || e.Check(ctx) != nil {
 		return createProviderRecoveryBlock("application continuation requires both original completed server publications")
 	}
+	r.renewal = nil
 	r.count, r.prefixSHA = len(e.Journal.Entries), deploymentplan.Digest(e.Journal.Entries)
 	r.roots, r.intermediates = map[string]environmentCreateRegisteredIssuer{}, map[string]environmentCreateRegisteredIssuer{}
 	r.materials = map[string]string{}
@@ -250,6 +267,11 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 		return createProviderRecoveryBlock("registered Service intermediate changed")
 	}
 
+	if r.renewal != nil {
+		if err := r.renewal.prepare(ctx, cfg, plan, *original, service, r.clients, out); err != nil {
+			return err
+		}
+	}
 	original.AcceptedIssuerEnrollment = &service
 	return r.check(ctx, e)
 }
@@ -331,9 +353,19 @@ func (r *createApplicationResume) planOwners(ctx context.Context, cfg deployment
 		return err
 	}
 
+	if r.renewal != nil {
+		if err := r.renewal.routeFactory(apps); err != nil {
+			return err
+		}
+	}
 	live, err := inventory(ctx, plan.Stack)
 	if err != nil {
 		return err
+	}
+	if r.renewal != nil {
+		if err := r.renewal.qualify(ctx, cfg, plan, runtime, live); err != nil {
+			return err
+		}
 	}
 	if err := r.compile(ctx, cfg, plan, runtime, apps, live, expectedProof); err != nil {
 		return err
@@ -341,6 +373,9 @@ func (r *createApplicationResume) planOwners(ctx context.Context, cfg deployment
 	if expectedProof != "" {
 		if err := verifyApplicationPublications(ctx, cfg, plan.Bootstrap, runtime, s, true); err != nil {
 			return err
+		}
+		if r.renewal != nil {
+			r.renewal.authorized = expectedProof
 		}
 	}
 	return r.check(ctx, runtime.Execution)
@@ -350,6 +385,9 @@ func (r *createApplicationResume) compile(ctx context.Context, cfg deploymentCon
 	e, s := runtime.Execution, *runtime.AcceptedIssuerEnrollment
 	r.stages = nil
 	inputs := []string{applicationResumeProfile, r.clients, deploymentplan.Digest(e.owner), deploymentplan.Digest(e.Journal), deploymentplan.Digest(plan), deploymentplan.Digest(runtime.Custody)}
+	if a := r.renewal; a != nil {
+		inputs = append(inputs, a.recovery.Review, a.recovery.Candidate.SHA256(), deploymentplan.Digest(a.recovery.RenewedIntent))
+	}
 	err := applyCreateApplicationOwners(ctx, cfg, plan.Bootstrap, plan.Release, runtime, s, r.roots, r.intermediates, apps, func(ctx context.Context, name string, defs []deploymentplan.Definition) error {
 		child, err := qualifyApplicationResumeStage(ctx, cfg, plan, runtime, name, defs, live)
 		if err != nil {
