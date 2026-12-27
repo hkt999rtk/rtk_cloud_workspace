@@ -489,7 +489,11 @@ func executeOriginalKeySessionRenewal(ctx context.Context, cfg deploymentConfig,
 	for _, resource := range r.Candidate.Resources {
 		defs = append(defs, deploymentplan.Definition{Phase: resource.Phase, Object: deploymentplan.Clone(resource.Desired)})
 	}
-	if err := apply(ctx, "service-session-original-key-renewal-"+r.Review, defs); err != nil {
+	stage := applicationRenewalPrefix + r.Review
+	if app := runtime.applicationResume; app != nil && app.renewal != nil && r == &app.renewal.recovery {
+		stage = app.renewal.stage()
+	}
+	if err := apply(ctx, stage, defs); err != nil {
 		return s, err
 	}
 	if r.PermissionsForward {

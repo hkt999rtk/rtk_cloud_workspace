@@ -736,6 +736,15 @@ An expired incomplete Service bootstrap session requires a separately bound
 same-key/CSR short-lived session renewal. Existing workload identities remain
 on their owners; only their actual native installation ACKs can complete the
 new session. Original CA ceremonies and completed enrollment are never replayed.
+
+At application handoff, the original claim UID, bound volume, reader UID,
+Pod UID and node name and UID participate in the bootstrap evidence.
+Required node affinity keeps both the same-key Job and the next reader on
+the current holder's node. A terminal mount timeout can select a single
+forward stage after proof that signing could not start. The create writer
+retains both child plans and journals. The original pending receipt links
+the failed plan and journal digests and Job UID to the accepted forward
+stage and its plan digest. It never rewrites the failed child as accepted.
 A partially written managed-host child can use the separately qualified
 `managed-transports-partial-rollout` continuation. Its exact failed plan/journal,
 written bodies/owners, completed renewal/enrollment proofs and original source

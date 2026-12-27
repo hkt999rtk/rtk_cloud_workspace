@@ -2065,6 +2065,23 @@ Finalization requires both the unchanged eight historical ACKs and the six
 distinct successor ACKs. Do not rerun a signing Job after an uncertain
 outcome. Inspect the recorded child and native session before proceeding.
 
+For dev and staging, the same application review and create preflight also
+check the original Bound ReadWriteOnce claim and the sole Ready custody Pod,
+including its ReplicaSet and Deployment ownership. The scheduler must place
+the renewal Job and the rolling reader replacement on the recorded node.
+A competing mount, unavailable node or changed placement blocks renewal.
+
+If the first renewal timed out waiting for the disk, keep the original
+execution, completed policy and role, failed Job, and its pending request.
+The application checkpoint admits one separately named `-rwo` Job only after
+the original Job UID and body match the failed child, Kubernetes reports
+terminal `DeadlineExceeded`, and the original init directory, successor
+registry row and local observation are all absent. A timeout alone cannot
+authorize a retry. The new GO binds that failure and the current placement.
+The child Lease protects a final check before create. Any unknown outcome
+or interrupted second attempt requires investigation. Never scale the
+reader, force detach a disk, erase a journal entry or replay the old Job.
+
 After all six gates pass, use the plan digest from the new GO. A provider
 handoff can give the parent journal a different digest. Keep that journal.
 

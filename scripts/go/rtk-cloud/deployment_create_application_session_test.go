@@ -228,7 +228,7 @@ func applicationOriginalSessionFixture(t *testing.T, env string, a *applicationS
 	pod := deploymentplan.Object{
 		"serviceAccountName": "pki-service-bootstrap", "restartPolicy": "Never",
 		"containers":     []any{deploymentplan.Object{"name": "bootstrap", "image": image.Reference, "command": []any{"/app/serviceidentity-bootstrap"}, "args": []any{"bootstrap"}, "env": environmentCreateEnv(fields), "volumeMounts": []any{deploymentplan.Object{"name": "openbao-ca", "mountPath": "/run/openbao-ca", "readOnly": true}, deploymentplan.Object{"name": "bootstrap-state", "mountPath": "/run/pki-bootstrap"}}}},
-		"initContainers": []any{deploymentplan.Object{"name": "permissions", "image": image.Reference}},
+		"initContainers": []any{deploymentplan.Object{"name": "permissions", "image": image.Reference, "volumeMounts": []any{deploymentplan.Object{"name": "bootstrap-state", "mountPath": "/run/pki-bootstrap"}}}},
 		"volumes":        []any{deploymentplan.Object{"name": "openbao-ca", "configMap": deploymentplan.Object{"name": "pki-openbao-transport-ca"}}, deploymentplan.Object{"name": "bootstrap-state", "persistentVolumeClaim": deploymentplan.Object{"claimName": r.Intent.Claim}}}}
 	obj := deploymentplan.Object{"apiVersion": "batch/v1", "kind": "Job", "metadata": deploymentplan.Object{"name": "original", "namespace": stack + "-video-cloud", "labels": deploymentplan.Object{"rtk.realtek.com/stack": stack, "app.kubernetes.io/managed-by": "rtk-cloud"}}, "spec": deploymentplan.Object{"template": deploymentplan.Object{"spec": pod}}}
 	return obj, image, fields
@@ -388,8 +388,12 @@ func TestApplicationSessionRegistryReadback(t *testing.T) {
 // Rehearse the boundary between the frozen parent journal, the original
 // credential owners and the successor. All external reads use fixture data.
 func TestApplicationSessionNativeHandoff(t *testing.T) {
-	for _, env := range []string{"dev", "staging"} {
-		t.Run(env, func(t *testing.T) {
+	for _, tc := range []struct {
+		env   string
+		retry bool
+	}{{"dev", false}, {"staging", false}, {"dev", true}, {"staging", true}} {
+		env, retry := tc.env, tc.retry
+		t.Run(env+map[bool]string{false: "-fresh", true: "-171"}[retry], func(t *testing.T) {
 			ctx := t.Context()
 			cfg, a, _, current, _ := applicationRenewalFixture(t, env)
 			e, app, b, apply := applicationResumeFixture(t, env)
@@ -484,7 +488,11 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 			if err := e.save(); err != nil {
 				t.Fatal(err)
 			}
-			stage(ctx, "service-session", []deploymentplan.Definition{{Phase: "bootstrap", Object: obj}})
+			claim := deploymentplan.Object{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": deploymentplan.Object{"namespace": ns, "name": intent.Claim}, "spec": deploymentplan.Object{"accessModes": []any{"ReadWriteOnce"}, "resources": deploymentplan.Object{"requests": deploymentplan.Object{"storage": "1Gi"}}}}
+			stage(ctx, "service-session", []deploymentplan.Definition{{Phase: "bootstrap", Object: obj}, {Phase: "bootstrap", Object: claim}, {Phase: "bootstrap", Object: deploymentplan.Object{"apiVersion": "v1", "kind": "ServiceAccount", "metadata": deploymentplan.Object{"namespace": ns, "name": "pki-service-bootstrap"}}}})
+			pvc := b.objects[deploymentplan.ID(claim)]
+			deploymentplan.Map(pvc["spec"])["volumeName"] = "pv-original"
+			pvc["status"] = deploymentplan.Object{"phase": "Bound"}
 			stage(ctx, "service-custody-reader", []deploymentplan.Definition{renderEnvironmentCreateCustodyReader(cfg, p, service)})
 			var credentials []deploymentplan.Definition
 			for _, n := range intent.Namespaces {
@@ -499,6 +507,7 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 				uids[n] = deploymentplan.String(deploymentplan.Map(b.objects[id]["metadata"])["uid"])
 			}
 			base := "deployment/create/" + parent + "/bootstrap/service/"
+			t.Setenv("RTK_RWO_DIR", filepath.Join(e.Store.Root, base, "session-renewal"))
 			obs := createServiceSessionObserved{UIDs: uids, Session: mustProviderRecoveryJSON(original)}
 			for name, body := range map[string][]byte{base + "session-intent.json": mustProviderRecoveryJSON(intent), base + "session-observed.json": mustProviderRecoveryJSON(obs), "openbao/root-token": []byte("synthetic-test-only")} {
 				if err := e.Store.write(name, body, false); err != nil {
@@ -516,13 +525,68 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 			if deploymentplan.Digest(b.writes) != originalWrites || len(e.Journal.Entries) != 168 {
 				t.Fatal("qualification wrote resources")
 			}
+			if retry {
+				old := &a.recovery
+				prior := runtime
+				prior.ServiceSessionRecovery = old
+				old.Candidate = compile(a.stage(), []deploymentplan.Definition{a.original})
+				b.failure = "after-write-bootstrap"
+				if _, err := executeOriginalKeySessionRenewal(ctx, cfg, e.Store, prior, service, func(ctx context.Context, name string, _ []deploymentplan.Definition) error {
+					return apply(ctx, name, old.Candidate)
+				}); err == nil || !b.failed {
+					t.Fatal("expected readiness failure", err)
+				}
+				id := old.Candidate.Resources[0].ID
+				obj := b.objects[id]
+				obj["status"] = applicationDeadlineStatus()
+				if len(e.Journal.Entries) != 171 || e.Journal.Entries[170].State != "pending" {
+					t.Fatal("missing pending child")
+				}
+				if cp, err := inspectCreateRecoveryCheckpoint(cfg, e.Store); err != nil || cp.Profile != applicationResumeProfile {
+					t.Fatal("pending checkpoint", err, cp.Profile)
+				}
+				a = &applicationSessionRenewal{source: a.source, pending: a.pending}
+				app.renewal = a
+				app.count = 171
+				originalWrites = deploymentplan.Digest(b.writes)
+				app.prefixSHA = deploymentplan.Digest(e.Journal.Entries)
+				syncFixture()
+				if err := a.prepare(ctx, cfg, &plan, runtime, service, app.clients, io.Discard); err != nil {
+					t.Fatal("171 admission", err)
+				}
+				if a.failed == nil || a.failed.Plan != old.Candidate.SHA256() || a.recovery.RenewedIntent.SessionID != old.RenewedIntent.SessionID || deploymentplan.ID(a.definition.Object) == id {
+					t.Fatal("invalid retry lineage")
+				}
+				for _, fault := range []string{"session", "dir", "changed-node", "timeout", "other-holder", "wrong-uid", "role", "unbound", "not-rwo", "cordoned", "foreign-reader", "not-ready", "taint", "node-uid"} {
+					t.Setenv("RTK_RWO_FAULT", fault)
+					if err := a.recheckPlacement(ctx, cfg, runtime); err == nil {
+						t.Fatalf("accepted %s", fault)
+					}
+				}
+				t.Setenv("RTK_RWO_FAULT", "")
+			}
+			keep := 168
+			if retry {
+				keep = 170
+			}
+			prefix := deploymentplan.Digest(e.Journal.Entries[:keep])
 			r := &a.recovery
 			r.Candidate = compile(a.stage(), []deploymentplan.Definition{a.definition})
+			if environmentPKIPod(r.Candidate.Resources[0].Desired)["affinity"] == nil {
+				t.Fatal("unpinned candidate")
+			}
 			app.proof = deploymentplan.Digest(r.Candidate)
 			starts := 0
 			app.execute = func(ctx context.Context, name string, child *deploymentplan.Plan) error {
 				if name != a.stage() || starts != 0 {
 					t.Fatal("unexpected signing operation", name)
+				}
+				guard, ok := ctx.Value(publicationWriteGuardKey{}).(publicationWriteGuard)
+				if !ok {
+					t.Fatal("missing Lease guard")
+				}
+				if err := guard(ctx, "create", child.Resources[0].Desired); err != nil {
+					return err
 				}
 				starts++
 				if err := apply(ctx, name, child); err != nil {
@@ -554,7 +618,7 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 					material["/run/pki-bootstrap/bootstrap.csr"] = "invalid"
 				}
 				syncFixture()
-				if err := app.apply(ctx, e, apply, activate); err == nil || starts != 0 || a.authorized != "" || len(e.Journal.Entries) != 168 || deploymentplan.Digest(b.writes) != originalWrites {
+				if err := app.apply(ctx, e, apply, activate); err == nil || starts != 0 || a.authorized != "" || len(e.Journal.Entries) != app.count || deploymentplan.Digest(b.writes) != originalWrites {
 					t.Fatal("drift accepted", drift, err)
 				}
 				original = a.source
@@ -585,8 +649,33 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 				t.Fatal("finalization missing pair proof", err)
 			}
 			var saved environmentCreateJournal
-			if err := readExecutionJSON(e.JournalPath, &saved); err != nil || len(saved.Entries) < 168 || deploymentplan.Digest(saved.Entries[:168]) != app.prefixSHA || len(original.Installed) != 8 || len(current.Installed) != 6 || len(next.CredentialUIDs) != 3 {
+			if err := readExecutionJSON(e.JournalPath, &saved); err != nil || len(saved.Entries) < keep || deploymentplan.Digest(saved.Entries[:keep]) != prefix || len(original.Installed) != 8 || len(current.Installed) != 6 || len(next.CredentialUIDs) != 3 {
 				t.Fatal("changed receipt prefix or ACK inventory", err)
+			}
+			if retry {
+				entry := saved.Entries[170]
+				receipt := jsonRawObject(entry.Receipt)
+				if entry.State != "completed" || receipt["original_failed_plan_sha256"] != a.failed.Plan || receipt["actual_qualified_forward_plan_sha256"] != r.Candidate.SHA256() {
+					t.Fatal("missing link to failed child")
+				}
+				source, err := readEnvironmentCreateStageInput(e.Store, e, entry.Phase)
+				if err != nil || source == nil {
+					t.Fatal("no failed source", err)
+				}
+				original, ok, err := readEnvironmentCreateStageProgress(e.Store, e, entry.Phase, source)
+				if err != nil || !ok || original.Accepted || original.Failed == "" || deploymentplan.Digest(original) != a.failed.Journal {
+					t.Fatal("failed child not preserved", err)
+				}
+				receipt["original_job_uid"] = "other"
+				if verifyApplicationForwardReceipt(e.Store, e, entry.Phase, source, original, receipt) == nil {
+					t.Fatal("tampered receipt accepted")
+				}
+				if applicationResumeCheckpoint(saved) {
+					t.Fatal("accepted a second replacement")
+				}
+				if err := a.recheckPlacement(ctx, cfg, runtime); err == nil {
+					t.Fatal("signed outcome reusable")
+				}
 			}
 			for id, n := range b.writes {
 				if n != 1 && id != "Deployment/"+ns+"/"+service.CustodyReader {
@@ -602,17 +691,40 @@ import base64,json,os,re,sys
 with open(os.environ["RTK_HANDOFF_DATA"]) as f: d=json.load(f)
 args=sys.argv[4:]
 cmd=" ".join(args)
-if args[0]=="get":
+fault=os.environ.get("RTK_RWO_FAULT","")
+reader=next(v for k,v in d["objects"].items() if k.startswith("Deployment/") and "pki-bootstrap-custody" in k)
+ns=reader["metadata"]["namespace"]
+def ref(kind,name,uid):return [{"kind":kind,"name":name,"uid":uid,"controller":True}]
+rsuid="aacceeff-1111-4111-8111-111111111111"
+if args[:2]==["get","pods"]:
+    pod={"kind":"Pod","apiVersion":"v1","metadata":{"uid":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","namespace":ns,"name":"custody","labels":reader["spec"]["template"]["metadata"]["labels"],"ownerReferences":ref("ReplicaSet","rs",rsuid)},"spec":{"containers":reader["spec"]["template"]["spec"]["containers"],"volumes":reader["spec"]["template"]["spec"]["volumes"],"nodeName":"moved" if fault=="changed-node" else "broker"},"status":{"phase":"Running","conditions":[{"type":"Ready","status":"True"}]}}
+    items=[pod]
+    if fault=="other-holder":items.append(dict(pod,metadata={"name":"other","uid":"99999999-9999-4999-8999-999999999999","namespace":ns}))
+    print(json.dumps({"kind":"List","apiVersion":"v1","items":items}))
+elif args[0]=="get":
     kind,name=args[1:3]
     ns=args[args.index("--namespace")+1] if "--namespace" in args else ""
     if kind.lower()=="namespace": obj={"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"uid":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"}}
     elif name=="pki-verifier-database": obj={"apiVersion":"v1","kind":"Secret","metadata":{"name":name,"namespace":ns,"uid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},"data":{"test":"dGVzdA=="}}
+    elif kind=="ReplicaSet":obj={"kind":kind,"apiVersion":"apps/v1","metadata":{"namespace":ns,"name":name,"uid":rsuid,"ownerReferences":ref("Deployment",reader["metadata"]["name"],reader["metadata"]["uid"])}}
+    elif kind=="Node":obj={"kind":kind,"apiVersion":"v1","metadata":{"name":name,"uid":"ccaaffbb-1111-4111-8111-111111111111"},"spec":{},"status":{"conditions":[{"type":"Ready","status":"True"}]}}
     else: obj=next(v for k,v in d["objects"].items() if k.lower()==(kind+"/"+ns+"/"+name).lower())
+    if kind=="Job" and fault=="wrong-uid":obj["metadata"]["uid"]=rsuid
+    if kind=="Node":
+        if fault=="cordoned":obj["spec"]["unschedulable"]=True
+        if fault=="not-ready":obj["status"]["conditions"]=[]
+        if fault=="taint":obj["spec"]["taints"]=[{"effect":"NoSchedule"}]
+        if fault=="node-uid":obj["metadata"]["uid"]=rsuid
+    if kind=="ReplicaSet" and fault=="foreign-reader":obj["metadata"]["ownerReferences"][0]["uid"]=rsuid
+    if kind=="PersistentVolumeClaim":
+        if fault=="unbound":obj["status"]["phase"]="Pending"
+        if fault=="not-rwo":obj["spec"]["accessModes"]=["ReadWriteMany"]
     if "stringData" in obj:
         obj["data"]={k:base64.b64encode(v.encode()).decode() for k,v in obj.pop("stringData").items()}
     print(json.dumps(obj))
 elif "registry-read SELECT " in cmd and "default_transaction_read_only=on" in cmd:
-    if "pki_service_client_issuances" in cmd: result=d["clients"]
+    if "NOT EXISTS" in cmd: result={"absent":fault!="session"}
+    elif "pki_service_client_issuances" in cmd: result=d["clients"]
     else:
         result=next(d[k] for k in ["old","current"] if d[k]["session_id"] in cmd)
         if "installed_subjects" in cmd and "other_active" not in cmd:
@@ -623,9 +735,20 @@ elif "registry-read SELECT " in cmd and "default_transaction_read_only=on" in cm
             result.pop("other_active",None)
             result.pop("installed_subjects",None)
     print(json.dumps(result))
+elif "printf absent" in cmd:
+    if "pod/custody" not in args:sys.exit(2)
+    if fault in ["dir","timeout"]:sys.exit(1)
+    sys.stdout.write("absent")
 elif "cat" in args: sys.stdout.write(d["material"][args[-1]])
 elif "render-openbao-policy" in args: print(json.dumps(d["policy"]))
 elif "bao policy write " in cmd: print(sys.stdin.read().split("\n",1)[1])
+elif "bao policy read " in cmd: print("test-only")
+elif "bao read -format=json auth/kubernetes/role/" in cmd and "bao write " not in cmd:
+    sid=next(f for f in os.listdir(os.environ["RTK_RWO_DIR"]) if len(f)==64)
+    with open(os.path.join(os.environ["RTK_RWO_DIR"],sid,"intent.json")) as f: session=json.load(f)["session_id"]
+    data=dict(bound_service_account_names=["pki-service-bootstrap"],bound_service_account_namespaces=[ns],token_policies=["rtk-"+d["policy"]["environment"]+"-service-bootstrap-"+session],audience="openbao",token_no_default_policy=True,token_ttl=900,token_max_ttl=900)
+    if fault=="role":data["token_ttl"]=100
+    print(json.dumps({"data":data}))
 elif "bao write auth/kubernetes/role/" in cmd:
     data={key:val.split(",") for key,val in re.findall(r"(bound_service_account_names|bound_service_account_namespaces|token_policies)=([^ ]+)",cmd)}
     data.update(audience="openbao",token_no_default_policy=True,token_ttl=900,token_max_ttl=900)

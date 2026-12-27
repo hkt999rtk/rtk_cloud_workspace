@@ -335,6 +335,10 @@ func TestApplicationResumeRendersFrozenOwners(t *testing.T) {
 			renewal.source.Session = s.BootstrapSessionID
 			renewal.recovery.Intent.SessionID = s.BootstrapSessionID
 			renewal.definition = applicationSessionDefinitionFixture(t, env, renewal)
+			renewal.mount = applicationMount{Node: "broker-a", ClaimUID: "source-claim", NodeUID: "original-node"}
+			if err := renewal.mount.pin(renewal.definition.Object); err != nil {
+				t.Fatal(err)
+			}
 			r.renewal = renewal
 			if err := r.planOwners(ctx, cfg, plan, runtime, initial, inventory, ""); err != nil {
 				t.Fatal("expired application session qualification", err)
@@ -345,6 +349,10 @@ func TestApplicationResumeRendersFrozenOwners(t *testing.T) {
 			proof = r.proof
 			if err := r.planOwners(ctx, cfg, plan, runtime, initial, inventory, ""); err != nil || r.proof != proof {
 				t.Fatal("unstable renewal", err)
+			}
+			renewal.mount.NodeUID = "replacement"
+			if err := r.planOwners(ctx, cfg, plan, runtime, initial, inventory, proof); err == nil || !strings.Contains(err.Error(), "qualified child inputs changed") {
+				t.Fatal("stale mount approval accepted", err)
 			}
 			if _, err := renewal.activate(ctx, cfg, p, runtime, nil); err == nil {
 				t.Fatal("qualification authorized the successor Job")

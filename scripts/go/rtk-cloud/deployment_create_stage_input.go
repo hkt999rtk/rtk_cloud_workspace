@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
@@ -103,6 +104,13 @@ func readEnvironmentCreateStageProgress(store secretStore, e *environmentCreateE
 		return j, false, environmentCreateBootstrapBlocker("original child journal has no recorded native lease")
 	}
 	if entry.State != "pending" {
+		if !j.Accepted && strings.HasPrefix(stage, applicationRenewalPrefix) && jsonRawObject(entry.Receipt)["schema"] == applicationForwardSchema {
+			receipt := jsonRawObject(entry.Receipt)
+			if err := verifyApplicationForwardReceipt(store, e, stage, p, j, receipt); err != nil {
+				return j, false, err
+			}
+			return j, true, nil
+		}
 		if stage == productPublicCRLStage && productCRLForwardReceiptMatches(entry.Receipt) {
 			if err := validateProductCRLForwardReceipt(store, e, p, j, entry.Receipt); err != nil {
 				return j, false, err

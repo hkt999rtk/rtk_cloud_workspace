@@ -252,6 +252,16 @@ certificate under `renew-<failed-child-sha256-prefix>/bootstrap.crt`. The origin
 custody reader consumes that certificate; verification checks unchanged key/CSR
 hashes before publishing new immutable namespace credential copies. The new
 session's actual UIDs and cleanup binding govern its consumers and finalization.
+
+At the application eight-ACK checkpoint, a verified pre-signing mount
+failure reuses the private `deployment/create/<parent>/bootstrap/service/session-renewal/<review>/intent.json`
+byte for byte. Preflight and the execution guard require absence of
+`observed.json`, the native successor session and the original initializer's
+`renew-<review-prefix>` directory on the same claim. Only a successful
+execution may produce the successor credential. The original eight ACKs
+remain bound to their old session. The six remaining owners share no
+authorization with those eight. Failed and replacement children use the
+ordinary private stage inputs and `deployment/rollback/<child>/` journals.
 The managed renewal producer writes `managed-clients-preserved.json` in that
 same review directory once its original native outcome is verified. It binds
 the original and renewed sessions, original key/CSR hashes and the issuance-row
