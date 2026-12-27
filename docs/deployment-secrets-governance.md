@@ -1580,8 +1580,14 @@ existing Secret plans. The bootstrap gate stores only a digest of the
 continuation evidence in the ordinary create qualification. Keep child inputs
 `application-initial-crls.json` and `managed-application-owners.json` in the
 same private `stage-inputs/` directory. The normal execution reader verifies
-the corresponding `deployment/rollback/<child-plan>/` evidence. No additional
-key export or credential copy is required.
+the corresponding `deployment/rollback/<child-plan>/` evidence. An expired application
+session reuses the existing private
+`deployment/create/<parent>/bootstrap/service/session-renewal/<review>/`
+intent and observation format. The bootstrap Job uses the original PVC
+key and CSR and a separate certificate path. Only the resulting temporary
+session credential is published to its recorded namespace owners. Never
+overwrite the original credential or copy key material into a review,
+application plan summary or log.
 
 ## Staged create operational records
 

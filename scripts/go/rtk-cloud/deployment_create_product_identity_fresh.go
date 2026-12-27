@@ -174,14 +174,18 @@ func executeEnvironmentCreateFreshProductIdentities(ctx context.Context, cfg dep
 	if err = verifyProductIdentityOutputs(ctx, cfg, runtime, l, installed); err != nil {
 		return err
 	}
-	closed, err := freshProductEnrollmentClosedDefinitions(store, runtime.Execution, p, installed.Ceremony)
+	var renewal *applicationSessionRenewal
+	if runtime.applicationResume != nil {
+		renewal = runtime.applicationResume.renewal
+	}
+	closed, err := freshProductEnrollmentClosedDefinitions(store, runtime.Execution, p, installed.Ceremony, renewal)
 	if err != nil {
 		return err
 	}
 	return apply(ctx, "fresh-product-enrollment-closed", closed)
 }
 
-func freshProductEnrollmentClosedDefinitions(store secretStore, e *environmentCreateExecution, p environmentCreateBootstrapPlan, s environmentCreateServiceCeremony) ([]deploymentplan.Definition, error) {
+func freshProductEnrollmentClosedDefinitions(store secretStore, e *environmentCreateExecution, p environmentCreateBootstrapPlan, s environmentCreateServiceCeremony, renewal *applicationSessionRenewal) ([]deploymentplan.Definition, error) {
 	plan, journal, err := acceptedCurrentCoreStage(store, e)
 	if err != nil {
 		return nil, err
@@ -197,7 +201,14 @@ func freshProductEnrollmentClosedDefinitions(store secretStore, e *environmentCr
 		}
 		o := deploymentplan.Clone(r.Desired)
 		deploymentplan.Map(o["metadata"])["uid"] = uid
-		if err := closeFreshProductIssuerEnrollment(o, p, s); err != nil {
+		subjects := environmentCreateServiceEnrollmentSubjects(findEnvironmentCreateDomainPolicy(p, "service"))
+		if renewal != nil {
+			if renewal.recovery.RenewedIntent.SessionID != s.BootstrapSessionID || !slices.Equal(subjects, renewal.source.Subjects) {
+				return nil, createProviderRecoveryBlock("issuer session lineage changed before enrollment closure")
+			}
+			subjects = renewal.products()
+		}
+		if err := closeQualifiedProductIssuerEnrollment(o, subjects, s); err != nil {
 			return nil, err
 		}
 		out = append(out, deploymentplan.Definition{Object: o, Phase: r.Phase})
@@ -210,6 +221,10 @@ func freshProductEnrollmentClosedDefinitions(store secretStore, e *environmentCr
 
 // Verify the original temporary authority before projecting the permanent issuer.
 func closeFreshProductIssuerEnrollment(o deploymentplan.Object, p environmentCreateBootstrapPlan, s environmentCreateServiceCeremony) error {
+	return closeQualifiedProductIssuerEnrollment(o, environmentCreateServiceEnrollmentSubjects(findEnvironmentCreateDomainPolicy(p, "service")), s)
+}
+
+func closeQualifiedProductIssuerEnrollment(o deploymentplan.Object, subjects []string, s environmentCreateServiceCeremony) error {
 	var issuer deploymentplan.Object
 	for _, raw := range certIssuerObjectList(environmentPKIPod(o)["containers"]) {
 		c := deploymentplan.Map(raw)
@@ -220,9 +235,8 @@ func closeFreshProductIssuerEnrollment(o deploymentplan.Object, p environmentCre
 			issuer = c
 		}
 	}
-	subjects := environmentCreateServiceEnrollmentSubjects(findEnvironmentCreateDomainPolicy(p, "service"))
-	if issuer == nil || mqttFoundationEnv(issuer, "CERT_ISSUER_REGISTRY_ONLY_ENABLED") != "true" || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_CALLER") != "service:deployment-bootstrap" || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SESSION_ID") != s.BootstrapSessionID || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SUBJECTS") != strings.Join(subjects, ",") || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_ROOT_SHA256") != s.Root.RootFingerprint {
-		return environmentCreateBootstrapBlocker("fresh issuer provisioning differs from its exact qualified fourteen-subject session")
+	if len(subjects) == 0 || issuer == nil || mqttFoundationEnv(issuer, "CERT_ISSUER_REGISTRY_ONLY_ENABLED") != "true" || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_CALLER") != "service:deployment-bootstrap" || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SESSION_ID") != s.BootstrapSessionID || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SUBJECTS") != strings.Join(subjects, ",") || mqttFoundationEnv(issuer, "CERT_ISSUER_SERVICE_CLIENT_ROOT_SHA256") != s.Root.RootFingerprint {
+		return environmentCreateBootstrapBlocker("fresh issuer provisioning differs from its exact qualified session")
 	}
 	issuer["env"] = environmentCreateServiceWithoutEnv(issuer["env"], "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_CALLER", "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SESSION_ID", "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SUBJECTS")
 	return nil
@@ -466,6 +480,25 @@ func bindFreshProductTargetDefinitions(ctx context.Context, cfg deploymentConfig
 	return result, e.Check(ctx)
 }
 
+func waitFreshProductInstallations(ctx context.Context, cfg deploymentConfig, runtime *environmentCreateBootstrapRuntime, s environmentCreateServiceCeremony, subjects []string) error {
+	app := runtime.applicationResume
+	if app == nil || app.renewal == nil {
+		return waitProductSessionInstallations(ctx, cfg, *runtime, s, subjects)
+	}
+	a := app.renewal
+	if !slices.Equal(subjects, a.source.Subjects) || a.recovery.RenewedIntent.SessionID != s.BootstrapSessionID {
+		return createProviderRecoveryBlock("application session changed before finalization")
+	}
+	if err := waitProductSessionInstallations(ctx, cfg, *runtime, s, a.pending); err != nil {
+		return err
+	}
+	if err := a.verifyPair(ctx, cfg, *runtime, s, true); err != nil {
+		return err
+	}
+	runtime.ServiceSessionRecovery = &a.recovery
+	return nil
+}
+
 // The outer fresh-create driver invokes this after the real complete workload
 // is accepted. It returns the final steady target for normal FULL acceptance.
 func finishEnvironmentCreateFreshProducts(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, store secretStore, operator map[string]string, e *environmentCreateExecution, c *compiledEnvironmentDeployment, apply environmentCreateBootstrapApply) (*compiledEnvironmentDeployment, error) {
@@ -528,7 +561,7 @@ func finishEnvironmentCreateFreshProducts(ctx context.Context, cfg deploymentCon
 		if subjectErr != nil {
 			return nil, subjectErr
 		}
-		if err = waitProductSessionInstallations(ctx, cfg, runtime, s, subjects); err != nil {
+		if err = waitFreshProductInstallations(ctx, cfg, &runtime, s, subjects); err != nil {
 			return nil, err
 		}
 		if err = prepareFreshExpiredBootstrapRevocation(ctx, cfg, runtime, s); err != nil {

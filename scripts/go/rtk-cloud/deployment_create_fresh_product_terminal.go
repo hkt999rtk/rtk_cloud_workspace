@@ -171,7 +171,7 @@ func verifyFreshProductTerminalOutputs(ctx context.Context, cfg deploymentConfig
 			return bad()
 		}
 	}
-	expected, err := freshProductEnrollmentClosedDefinitions(runtime.Backend.Store, runtime.Execution, l.Bootstrap, sourceInstalled.Ceremony)
+	expected, err := freshProductEnrollmentClosedDefinitions(runtime.Backend.Store, runtime.Execution, l.Bootstrap, sourceInstalled.Ceremony, nil)
 	if err != nil || len(expected) != 1 {
 		return bad()
 	}

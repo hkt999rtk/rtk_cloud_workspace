@@ -439,7 +439,7 @@ func restoreAcceptedIssuerEnrollment(ctx context.Context, cfg deploymentConfig, 
 	if err != nil {
 		return environmentCreateServiceCeremony{}, err
 	}
-	return restoreRegisteredServiceSession(ctx, cfg, store, e, b, plan, root, false, allowExpired...)
+	return restoreRegisteredServiceSession(ctx, cfg, store, e, b, plan, root, nil, allowExpired...)
 }
 
 // The completed publications prove history only. Pending products still
@@ -462,7 +462,7 @@ func verifyApplicationProductSession(cfg deploymentConfig, intent createServiceS
 	return nil
 }
 
-func restoreRegisteredServiceSession(ctx context.Context, cfg deploymentConfig, store secretStore, e *environmentCreateExecution, b environmentKubernetesBackend, plan environmentCreatePlan, root environmentCreateRegisteredIssuer, requireProductSession bool, allowExpired ...bool) (environmentCreateServiceCeremony, error) {
+func restoreRegisteredServiceSession(ctx context.Context, cfg deploymentConfig, store secretStore, e *environmentCreateExecution, b environmentKubernetesBackend, plan environmentCreatePlan, root environmentCreateRegisteredIssuer, application *createApplicationResume, allowExpired ...bool) (environmentCreateServiceCeremony, error) {
 	var service environmentCreateServiceCeremony
 	bad := func() (environmentCreateServiceCeremony, error) {
 		return service, createProviderRecoveryBlock("original CertIssuer enrollment requires its exact active Service issuer and observed session custody")
@@ -482,7 +482,7 @@ func restoreRegisteredServiceSession(ctx context.Context, cfg deploymentConfig, 
 		observed.Reader != "pki-bootstrap-custody-"+e.Journal.PlanSHA256[:12] {
 		return bad()
 	}
-	if requireProductSession {
+	if application != nil {
 		subjects, err := environmentCreatePlannedServiceSubjects(cfg, plan.Bootstrap)
 		if err != nil || !slices.Equal(subjects, intent.Subjects) {
 			return bad()
@@ -491,8 +491,13 @@ func restoreRegisteredServiceSession(ctx context.Context, cfg deploymentConfig, 
 		if err != nil {
 			return service, err
 		}
-		if err := verifyApplicationProductSession(cfg, intent, session, current, time.Now().UTC()); err != nil {
-			return service, err
+		now := time.Now().UTC()
+		if err := verifyApplicationProductSession(cfg, intent, session, current, now); err != nil {
+			pending, renewErr := applicationSessionRemainder(cfg, intent, session, current, now)
+			if renewErr != nil {
+				return service, renewErr
+			}
+			application.renewal = &applicationSessionRenewal{source: current, pending: pending}
 		}
 	}
 	intermediate, err := environmentCreateRegisteredIssuerFromMap(intermediateDocument, root.RootFingerprint)

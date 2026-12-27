@@ -209,7 +209,7 @@ func seedApplicationResumeJournal(t *testing.T, e *environmentCreateExecution) {
 		now := time.Now().UTC()
 		e.Journal.Entries = append(e.Journal.Entries, environmentCreateJournalEntry{Key: key, Phase: phase, IntentSHA256: deploymentplan.Digest(key), StartedAt: now, CompletedAt: now, State: "completed", Receipt: mustProviderRecoveryJSON(map[string]string{"id": key})})
 	}
-	for i := 0; i < 156; i++ {
+	for i := len(e.Journal.Entries); i < 156; i++ {
 		add(fmt.Sprintf("prior-%d", i), "bootstrap")
 	}
 	for _, owner := range []string{"video-cloud-api-pki", "video-cloud-api-app-pki"} {
@@ -330,6 +330,24 @@ func TestApplicationResumeRendersFrozenOwners(t *testing.T) {
 			r.clients = "changed"
 			if err := r.planOwners(ctx, cfg, plan, runtime, initial, inventory, proof); err == nil || !strings.Contains(err.Error(), "qualified child inputs changed") {
 				t.Fatal("changed client inventory accepted")
+			}
+			_, renewal, _, _, _ := applicationRenewalFixture(t, env)
+			renewal.source.Session = s.BootstrapSessionID
+			renewal.recovery.Intent.SessionID = s.BootstrapSessionID
+			renewal.definition = applicationSessionDefinitionFixture(t, env, renewal)
+			r.renewal = renewal
+			if err := r.planOwners(ctx, cfg, plan, runtime, initial, inventory, ""); err != nil {
+				t.Fatal("expired application session qualification", err)
+			}
+			if renewal.authorized != "" || renewal.recovery.Candidate == nil || r.proof == proof {
+				t.Fatal("preflight authorized mutation or omitted renewal input")
+			}
+			proof = r.proof
+			if err := r.planOwners(ctx, cfg, plan, runtime, initial, inventory, ""); err != nil || r.proof != proof {
+				t.Fatal("unstable renewal", err)
+			}
+			if _, err := renewal.activate(ctx, cfg, p, runtime, nil); err == nil {
+				t.Fatal("qualification authorized the successor Job")
 			}
 			assertRecoveryContractReadOnly(t, store, before)
 		})
@@ -535,7 +553,7 @@ func TestApplicationResumeExpiredRegistrySession(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := createBootstrapStateSnapshot(t, e.Store.Root)
-	_, err = restoreRegisteredServiceSession(t.Context(), cfg, e.Store, e, b, environmentCreatePlan{Stack: stack}, environmentCreateRegisteredIssuer{RootFingerprint: intent.RootSHA}, true, true)
+	_, err = restoreRegisteredServiceSession(t.Context(), cfg, e.Store, e, b, environmentCreatePlan{Stack: stack}, environmentCreateRegisteredIssuer{RootFingerprint: intent.RootSHA}, &createApplicationResume{}, true)
 	if err == nil || !strings.Contains(err.Error(), "original product enrollment session expired or changed") {
 		t.Fatal("did not check live session expiry", err)
 	}
