@@ -95,8 +95,25 @@ func (r *createApplicationResume) apply(ctx context.Context, e *environmentCreat
 		return err
 	}
 	if r.routed {
-		if len(e.Journal.Entries) != r.count || r.renewal == nil || applicationRoutingReview(e.Journal) != r.renewal.recovery.Review || !environmentPreflightDigest.MatchString(r.publicCRLReview) || r.renewal.authorized == "" || r.renewal.authorized != r.proof {
+		a := r.renewal
+		if a == nil {
+			return renewalBlock("missing routed session")
+		}
+		review := a.recovery.Review
+		if a.prior != nil {
+			review = a.prior.Review
+		}
+		if len(e.Journal.Entries) != r.count || applicationRoutingReview(e.Journal) != review || !environmentPreflightDigest.MatchString(r.publicCRLReview) || r.renewal.authorized == "" || r.renewal.authorized != r.proof {
 			return renewalBlock("recorded application owners require their original session and qualified public CRLs")
+		}
+		if a.prior != nil {
+			if len(activate) != 1 || activate[0] == nil || a.recovery.StaleRenewal == nil || len(a.pending) != 5 || a.recovery.Review == review {
+				return renewalBlock("missing product-only renewal qualification")
+			}
+			if err := activate[0](); err != nil {
+				return err
+			}
+			return r.check(ctx, e)
 		}
 		r.renewal.authorized = ""
 		return nil // Already accepted. Neither enrollment nor owner writes may be replayed.
@@ -321,6 +338,11 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 		if err != nil {
 			return err
 		}
+		if a := r.renewal; a != nil && a.prior != nil {
+			if err := a.prepare(ctx, cfg, plan, *original, service, r.clients, out); err != nil {
+				return err
+			}
+		}
 		original.AcceptedIssuerEnrollment = &next
 		return r.check(ctx, e)
 	}
@@ -465,6 +487,16 @@ func (r *createApplicationResume) planOwners(ctx context.Context, cfg deployment
 			runtime.Execution.owner, runtime.Execution.Journal, plan, runtime.Custody,
 			session.RenewedIntent, session.OriginalKeySHA, session.OriginalCSRSHA,
 		})
+		if a := r.renewal; a.prior != nil {
+			live, err := inventory(ctx, plan.Stack)
+			if err != nil {
+				return err
+			}
+			if err := a.qualify(ctx, cfg, plan, runtime, live); err != nil {
+				return err
+			}
+			r.proof = deploymentplan.Digest([]any{r.proof, a.prior, session.StaleRenewal, session.Review, a.mount, session.Candidate.SHA256()})
+		}
 		if expectedProof != "" && r.proof != expectedProof {
 			return renewalBlock("recorded session, App routing or public CRL proof changed")
 		}

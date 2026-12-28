@@ -627,7 +627,11 @@ func retireExpiredServiceBootstrapCopies(ctx context.Context, cfg deploymentConf
 		// native snapshots, including installed subjects, before any mutation.
 		known := r.SecondSession || len(session.Installed) == 0
 		if app := runtime.applicationResume; app != nil && app.renewal != nil {
-			if r != &app.renewal.recovery || sessionID != app.renewal.source.Session || !slices.Equal(session.Installed, app.renewal.source.Installed) || current.BootstrapSessionID != r.RenewedIntent.SessionID {
+			ancestor := app.renewal.source
+			if f := app.renewal.prior; f != nil && r.StaleRenewal != nil && sessionID == f.State.Session && sessionID == r.StaleRenewal.Cleanup.SessionID {
+				ancestor = f.State
+			}
+			if r != &app.renewal.recovery || sessionID != ancestor.Session || !slices.Equal(session.Installed, ancestor.Installed) || current.BootstrapSessionID != r.RenewedIntent.SessionID {
 				return createProviderRecoveryBlock("original session acknowledgments changed before cleanup")
 			}
 			known = true

@@ -260,7 +260,13 @@ byte for byte. Preflight and the execution guard require absence of
 `renew-<review-prefix>` directory on the same claim. Only a successful
 execution may produce the successor credential. The original eight ACKs
 remain bound to their old session. The six remaining owners share no
-authorization with those eight. Failed and replacement children use the
+authorization with those eight. After native routing, a second expiry with
+only the Factory Enroll ACK on the first successor uses a distinct
+`bootstrap/service/session-renewal/<review>/` directory under the same parent.
+Execution writes the product-only `intent.json` and `observed.json` there.
+Qualification verifies the two earlier observations, key, CSR and certificate
+copies. Their directories and ACK ownership remain unchanged. Failed and
+replacement children use the
 ordinary private stage inputs and `deployment/rollback/<child>/` journals.
 The managed renewal producer writes `managed-clients-preserved.json` in that
 same review directory once its original native outcome is verified. It binds

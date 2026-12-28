@@ -2086,7 +2086,15 @@ key and CSR. The successor accepts six installation ACKs. Factory Enroll
 uses its existing client and only acknowledges installation. Only MQTT,
 OTA, Shadow, Video Storage and WebRTC can enroll new product clients.
 Finalization requires both the unchanged eight historical ACKs and the six
-distinct successor ACKs. Do not rerun a signing Job after an uncertain
+distinct successor ACKs while that successor is active.
+
+If the first successor expires after native App routing with exactly the
+Factory Enroll ACK, dev and staging can qualify a separate five-product
+authorization. Expect "session=expired retained_acks=9 pending=5" during
+review. Keep all 180 entries and both observed credentials. Only execution
+can start the new temporary bootstrap Job. Finalization requires 8 original,
+1 Factory and 5 product ACKs on their respective sessions. A changed
+identity, conflicting session or unexpected ACK blocks this path. Do not rerun a signing Job after an uncertain
 outcome. Inspect the recorded child and native session before proceeding.
 
 For dev and staging, the same application review and create preflight also

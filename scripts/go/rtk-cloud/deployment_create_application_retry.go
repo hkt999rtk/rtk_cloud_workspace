@@ -217,6 +217,18 @@ func (a *applicationSessionRenewal) recheckPlacement(ctx context.Context, cfg de
 			return renewalBlock("failed source changed after qualification")
 		}
 	}
+	if a.prior != nil {
+		old, _, err := readManagedSessionState(ctx, cfg, runtime, a.source.Session)
+		if err != nil {
+			return err
+		}
+		if err := a.checkOriginal(old, time.Now().UTC(), true); err != nil {
+			return err
+		}
+		if err := a.verifyFactory(ctx, cfg, runtime, false, false); err != nil {
+			return err
+		}
+	}
 	return a.proveUnissued(ctx, cfg, runtime)
 }
 

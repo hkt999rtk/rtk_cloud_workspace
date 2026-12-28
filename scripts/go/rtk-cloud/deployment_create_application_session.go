@@ -18,6 +18,7 @@ import (
 const factoryACKSubject = "service:factory-enroll"
 
 type applicationSessionRenewal struct {
+	prior      *applicationFactorySession
 	pending    []string
 	source     managedSessionState
 	recovery   createServiceSessionRecovery
@@ -64,7 +65,13 @@ func (a *applicationSessionRenewal) prepare(ctx context.Context, cfg deploymentC
 	if err := preparePartialSessionCustody(ctx, cfg, e.Store, e, b, r, a.verifyInventory(clients)); err != nil {
 		return err
 	}
-	for _, stage := range []string{"service-session", "service-custody-reader", "service-credential-secrets"} {
+	// The RWO renewal already pinned the reader. Check its accepted body
+	// and keep verifying the original Deployment UID in observeMount.
+	reader := "service-custody-reader"
+	if a.prior != nil {
+		reader += "-renewal-" + a.prior.Review
+	}
+	for _, stage := range []string{"service-session", reader, "service-credential-secrets"} {
 		if _, err := verifyAcceptedStageAfterRecordedHistory(ctx, e.Store, e, b, "kubernetes/"+stage); err != nil {
 			return err
 		}
@@ -82,7 +89,15 @@ func (a *applicationSessionRenewal) prepare(ctx context.Context, cfg deploymentC
 		return err
 	}
 	r.Review = a.reviewDigest(e, source, clients)
-	r.RenewedIntent.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, r.Review, r.Intent.SessionID)
+	previous, retained := r.Intent.SessionID, len(a.source.Installed)
+	if f := a.prior; f != nil {
+		if r.Review != f.Review || r.StaleRenewal == nil || f.Review != applicationRoutingReview(e.Journal) {
+			return sessionBlock("identity", "Factory renewal no longer matches the original key, clients or journal")
+		}
+		previous, retained = f.Intent.SessionID, retained+1
+		r.Review = deploymentplan.Digest([]any{"application-product-renewal-v1", f.Review, f.Intent, f.State.Fingerprint, f.State.Expires, f.State.Installed})
+	}
+	r.RenewedIntent.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, r.Review, previous)
 	r.RenewedIntent.Subjects = slices.Clone(a.pending)
 	r.RenewedCertPath = "/run/pki-bootstrap/renew-" + r.Review[:12] + "/bootstrap.crt"
 	a.original, err = applicationSessionJob(job.Desired, e.Journal.PlanSHA256, plan.Stack, image, r)
@@ -92,7 +107,7 @@ func (a *applicationSessionRenewal) prepare(ctx context.Context, cfg deploymentC
 	if err := a.preparePlacement(ctx, cfg, runtime); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "session=expired retained_acks=%d pending=%d renewal=original-key execution_required=true\n", len(a.source.Installed), len(a.pending))
+	fmt.Fprintf(out, "session=expired retained_acks=%d pending=%d renewal=original-key execution_required=true\n", retained, len(a.pending))
 	return e.Check(ctx)
 }
 
@@ -111,7 +126,11 @@ func applicationSessionJob(source deploymentplan.Object, parent, stack string, i
 	}
 	original := strings.Split(mqttFoundationEnv(old, "PKI_BOOTSTRAP_SUBJECTS"), ",")
 	slices.Sort(original)
-	if mqttFoundationEnv(old, "PKI_BOOTSTRAP_SESSION_ID") != r.Intent.SessionID || !slices.Equal(original, r.Intent.Subjects) || mqttFoundationEnv(c, "PKI_BOOTSTRAP_CERT_PATH") != r.RenewedCertPath || len(r.RenewedIntent.Subjects) != 6 {
+	validSubjects := len(r.RenewedIntent.Subjects) == 6 && slices.Contains(r.RenewedIntent.Subjects, factoryACKSubject)
+	if r.StaleRenewal != nil {
+		validSubjects = slices.Equal(r.RenewedIntent.Subjects, []string{"service:mqtt", "service:ota", "service:shadow", "service:video-storage", "service:webrtc"})
+	}
+	if mqttFoundationEnv(old, "PKI_BOOTSTRAP_SESSION_ID") != r.Intent.SessionID || !slices.Equal(original, r.Intent.Subjects) || mqttFoundationEnv(c, "PKI_BOOTSTRAP_CERT_PATH") != r.RenewedCertPath || !validSubjects {
 		return deploymentplan.Definition{}, createProviderRecoveryBlock("original bootstrap Job does not match the recorded session")
 	}
 	c["env"] = mergeEnvironmentNamedFields(c["env"], environmentCreateEnv(map[string]string{"PKI_BOOTSTRAP_SUBJECTS": strings.Join(r.RenewedIntent.Subjects, ",")}))
@@ -329,7 +348,11 @@ func (a *applicationSessionRenewal) verifyPair(ctx context.Context, cfg deployme
 	if readExecutionJSON(path, &saved) != nil || decodeEnvironmentJSON(saved.Session, &native) != nil || saved.Cleanup.SessionID != s.BootstrapSessionID || deploymentplan.Digest(saved.Cleanup) != deploymentplan.Digest(s.CleanupBinding) || deploymentplan.Digest(saved.UIDs) != deploymentplan.Digest(s.CredentialUIDs) || native.Session != current.Session || native.Fingerprint != current.Fingerprint || !native.Expires.Equal(current.Expires) {
 		return createProviderRecoveryBlock("successor does not match its observed credential")
 	}
-	return a.checkPair(s, old, current, time.Now().UTC(), done)
+	now := time.Now().UTC()
+	if err := a.checkPair(s, old, current, now, done); err != nil {
+		return err
+	}
+	return a.verifyFactory(ctx, cfg, runtime, true, current.Status == "active" && current.Expires.After(now))
 }
 
 func (a *applicationSessionRenewal) checkPair(s environmentCreateServiceCeremony, old, current managedSessionState, now time.Time, done bool) error {
@@ -346,15 +369,18 @@ func (a *applicationSessionRenewal) checkPair(s environmentCreateServiceCeremony
 
 func (a *applicationSessionRenewal) checkSuccessor(s environmentCreateServiceCeremony, current managedSessionState, now time.Time, done bool) error {
 	bad := func() error {
-		return createProviderRecoveryBlock("successor differs from its exact pending subjects or credential")
+		return sessionBlock("identity", "successor differs from its exact pending subjects or credential")
 	}
 	intent := a.recovery.RenewedIntent
-	if s.BootstrapSessionID != intent.SessionID || s.Root.RootFingerprint != intent.RootSHA || s.Intermediate.ID != intent.IssuerID || current.OtherActive != 0 || current.Fingerprint == a.source.Fingerprint || !environmentPreflightDigest.MatchString(current.Fingerprint) || !slices.Equal(intent.Subjects, a.pending) || current.Expires.IsZero() {
+	if s.BootstrapSessionID != intent.SessionID || s.Root.RootFingerprint != intent.RootSHA || s.Intermediate.ID != intent.IssuerID || current.OtherActive != 0 || current.Fingerprint == a.source.Fingerprint || a.prior != nil && current.Fingerprint == a.prior.State.Fingerprint || !environmentPreflightDigest.MatchString(current.Fingerprint) || !slices.Equal(intent.Subjects, a.pending) || current.Expires.IsZero() {
 		return bad()
 	}
 	ack := productSessionInstallations{Session: current.Session, Issuer: current.Issuer, Root: current.Root, Subjects: current.Subjects, Installed: current.Installed, Status: current.Status, Expires: current.Expires}
 	complete, err := productInstallationsComplete(ack, s, a.pending, now)
-	if err != nil || done && !complete || !done && (!issuerEnrollmentSessionUsable(intent, current, now) || len(current.Installed) != 0) {
+	if err != nil {
+		return err
+	}
+	if done && !complete || !done && (!issuerEnrollmentSessionUsable(intent, current, now) || len(current.Installed) != 0) {
 		return bad()
 	}
 	return nil

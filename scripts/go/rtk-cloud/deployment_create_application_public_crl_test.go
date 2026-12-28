@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -121,6 +122,36 @@ func TestApplicationPublicCRLNineACKs(t *testing.T) {
 			if err != nil || len(result.source.Installed) != 8 || len(result.products()) != 5 || before != deploymentplan.Digest([]managedSessionState{old, next}) {
 				t.Fatal("original ACKs", err)
 			}
+			elapsed := next
+			elapsed.Expires = now
+			original := old
+			original.OtherActive = 0
+			for _, status := range []string{"active", "expired"} {
+				live := elapsed
+				live.Status = status
+				got, err := routedSessionPair(cfg, a.recovery.Review, deploymentplan.Digest(env), a.recovery.Intent, a.recovery.RenewedIntent, first, elapsed, original, live, now)
+				if err != nil || got.prior == nil || !slices.Equal(got.pending, a.products()) || len(got.pending) != 5 {
+					t.Fatal("second expiry", status, err)
+				}
+			}
+			assertCode := func(err error, code string) {
+				t.Helper()
+				b, ok := err.(*deploymentplan.Blocker)
+				if !ok || b.ID != "deployment.create.bootstrap.renewal."+code {
+					t.Fatal("expected", code, err)
+				}
+			}
+			service := environmentCreateServiceCeremony{BootstrapSessionID: elapsed.Session, Root: environmentCreateRegisteredIssuer{RootFingerprint: elapsed.Root}, Intermediate: environmentCreateRegisteredIssuer{ID: elapsed.Issuer}}
+			assertCode(a.checkSuccessor(service, elapsed, now, false), "expired")
+			wrong := elapsed
+			wrong.Issuer = "foreign"
+			assertCode(a.checkSuccessor(service, wrong, now, false), "identity")
+			_, err = routedSessionPair(cfg, a.recovery.Review, deploymentplan.Digest(env), a.recovery.Intent, a.recovery.RenewedIntent, first, elapsed, original, wrong, now)
+			assertCode(err, "identity")
+			wrong = elapsed
+			wrong.Installed = nil
+			_, err = routedSessionPair(cfg, a.recovery.Review, deploymentplan.Digest(env), a.recovery.Intent, a.recovery.RenewedIntent, first, elapsed, original, wrong, now)
+			assertCode(err, "acks")
 			for _, mode := range []string{"old-ack", "foreign-ack", "expired", "concurrent", "fingerprint", "wrong-root", "duplicated", "missing", "old-issuer"} {
 				x, y := old, next
 				switch mode {

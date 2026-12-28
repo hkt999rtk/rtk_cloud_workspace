@@ -3813,10 +3813,16 @@ the caches. A missing or changed selection blocks execution.
 
 Following an accepted RWO renewal, application owners and native routing
 proof, the next step is public cache initialization. Resume verifies the
-original eight installations, the Factory Enroll ACK on the sole active
-successor, the same key and CSR, both certificates and the accepted children.
-It preserves the failed Job and its forward receipt. An expired or ambiguous
-successor stops this continuation without starting another signing Job.
+original eight installations, the Factory Enroll ACK on the first successor,
+the same key and CSR, both certificates and the accepted children. It preserves
+the failed Job and its forward receipt. An active successor is reused. If that
+successor has also expired, the routed checkpoint permits one product-only
+authorization on the original key. Its deterministic review binds the first
+review, session intent, fingerprint, expiration and Factory ACK. Admission
+also binds the placement and qualified Job. Execution checks both historical
+sessions and proves the new target unissued under the write fence. Ambiguous
+issuance or identity drift blocks execution. Finalization checks all three
+sessions before retiring expired bootstrap copies.
 
 Before rendering a new remaining issuer stage, a completed renewed session uses
 its supported immutable `pki-bootstrap-cleanup-binding-<session-prefix>` projection.
