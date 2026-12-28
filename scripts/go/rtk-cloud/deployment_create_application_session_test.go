@@ -389,13 +389,22 @@ func TestApplicationSessionRegistryReadback(t *testing.T) {
 // credential owners and the successor. All external reads use fixture data.
 func TestApplicationSessionNativeHandoff(t *testing.T) {
 	for _, tc := range []struct {
-		env   string
-		retry bool
-	}{{"dev", false}, {"staging", false}, {"dev", true}, {"staging", true}} {
+		env          string
+		retry, twice bool
+	}{{"dev", false, false}, {"staging", false, false}, {"dev", true, false}, {"staging", true, false}, {"dev", true, true}, {"staging", true, true}} {
 		env, retry := tc.env, tc.retry
-		t.Run(env+map[bool]string{false: "-fresh", true: "-171"}[retry], func(t *testing.T) {
+		name := env + map[bool]string{false: "-fresh", true: "-171"}[retry]
+		if tc.twice {
+			name = env + "-180"
+		}
+		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			cfg, a, _, current, _ := applicationRenewalFixture(t, env)
+			var admissionPlan environmentCreateBootstrapPlan
+			if tc.twice {
+				_, admissionPlan, _, _ = createServiceRecipeFixture(t, env)
+				cfg.Values["PKI_STATE_KV_MOUNT"], cfg.Values["PKI_STATE_LEASE_DURATION"] = "identities", "30s"
+			}
 			e, app, b, apply := applicationResumeFixture(t, env)
 			service, core, rows, now, ca, signer := managedSessionClientFixtureWithCA(t)
 			if !validateManagedSessionClients(rows, service, core, now) || len(rows) != 11 {
@@ -457,8 +466,9 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 			t.Setenv("RTK_HANDOFF_DATA", fixture)
 			deploymentRuntimeTestKubectl(t, applicationSessionKubectlFixture)
 			original := a.source
+			var factory managedSessionState
 			syncFixture := func() {
-				data := map[string]any{"objects": b.objects, "old": original, "current": current, "clients": rows, "material": material, "policy": environmentCreateOpenBaoIssuerPolicies{Environment: env, IssuerID: intent.IssuerID, ServiceClientSignerPolicy: "test-only"}}
+				data := map[string]any{"objects": b.objects, "old": original, "factory": factory, "current": current, "clients": rows, "material": material, "policy": environmentCreateOpenBaoIssuerPolicies{Environment: env, IssuerID: intent.IssuerID, ServiceClientSignerPolicy: "test-only"}}
 				if err := os.WriteFile(fixture, mustProviderRecoveryJSON(data), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -594,6 +604,9 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 				}
 				current.Session = r.RenewedIntent.SessionID
 				original.Status, original.OtherActive = "expired", 1
+				if a.prior != nil {
+					factory.Status, factory.OtherActive = "expired", 1
+				}
 				material[r.RenewedCertPath] = newPEM
 				syncFixture()
 				return nil
@@ -678,6 +691,118 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 				if starts != 1 || before != deploymentplan.Digest(b.writes) || resumed.check(ctx, e) != nil {
 					t.Fatal("replayed signing or configuration")
 				}
+				if tc.twice {
+					// Model the same custody at a later checkpoint, without sleeps.
+					original.OtherActive = 0
+					current.Expires = now.Add(-30 * time.Second)
+					material[r.RenewedCertPath] = leaf(&current, 102)
+					for _, n := range intent.Namespaces {
+						obj := b.objects["Secret/"+n+"/"+next.BootstrapCredentialSecret]
+						if fields := deploymentplan.Map(obj["stringData"]); fields != nil {
+							fields["tls.crt"] = material[r.RenewedCertPath]
+						} else if fields := deploymentplan.Map(obj["data"]); fields != nil {
+							fields["tls.crt"] = base64.StdEncoding.EncodeToString([]byte(material[r.RenewedCertPath]))
+						} else {
+							t.Fatal("missing test Secret data", n)
+						}
+
+					}
+					path := filepath.Join(e.Store.Root, base, "session-renewal", review, "observed.json")
+					var recorded createServiceSessionObserved
+					if err := readExecutionJSON(path, &recorded); err != nil {
+						t.Fatal(err)
+					}
+					factory = current
+					current.Installed = nil
+					recorded.Session = mustProviderRecoveryJSON(current)
+					if err := os.WriteFile(path, mustProviderRecoveryJSON(recorded), 0600); err != nil {
+						t.Fatal(err)
+					}
+					current = factory
+					syncFixture()
+					if _, err := restore(); err != nil {
+						t.Fatal("expired Factory credential", err)
+					}
+					previous := r
+					app, a = resumed, resumed.renewal
+					app.execute = runtime.applicationResume.execute
+					runtime.applicationResume = app
+					r = &a.recovery
+					if err := a.prepare(ctx, cfg, &plan, runtime, priorService, app.clients, io.Discard); err != nil {
+						t.Fatal("180 admission", err)
+					}
+					want := []string{"service:mqtt", "service:ota", "service:shadow", "service:video-storage", "service:webrtc"}
+					if a.prior == nil || !slices.Equal(a.pending, want) || !slices.Equal(r.RenewedIntent.Subjects, want) || r.Review == review || r.OriginalKeySHA != previous.OriginalKeySHA || r.OriginalCSRSHA != previous.OriginalCSRSHA || r.RenewedIntent.SessionID == factory.Session || r.RenewedCertPath == previous.RenewedCertPath || before != deploymentplan.Digest(b.writes) {
+						t.Fatal("product renewal lineage")
+					}
+					plan.ConfigurationSHA256 = deploymentplan.Digest(cfg)
+					plan.Bootstrap = admissionPlan
+					app.publicCRLReview = deploymentplan.Digest("public-crls")
+					app.routingSHA = deploymentplan.Digest("routing")
+					app.crls = &applicationCRLs{digests: map[string]string{"service": deploymentplan.Digest("crl")}}
+					admit := func(proof string) error {
+						return app.planOwners(ctx, cfg, &plan, runtime, nil, func(context.Context, string) ([]deploymentplan.Object, error) { return nil, nil }, proof)
+					}
+					if err := admit(""); err != nil {
+						t.Fatal("product admission", err)
+					}
+					proof := app.proof
+					if a.authorized != "" || r.Candidate == nil || len(e.Journal.Entries) != 180 || deploymentplan.Digest(b.writes) != before {
+						t.Fatal("admission mutated checkpoint")
+					}
+					if err := admit(deploymentplan.Digest("old GO")); err == nil {
+						t.Fatal("stale proof accepted")
+					}
+					if err := admit(proof); err != nil {
+						t.Fatal("proof readback", err)
+					}
+					container := deploymentplan.Map(certIssuerObjectList(environmentPKIPod(r.Candidate.Resources[0].Desired)["containers"])[0])
+					if mqttFoundationEnv(container, "PKI_BOOTSTRAP_SUBJECTS") != strings.Join(want, ",") {
+						t.Fatal("overbroad signing job")
+					}
+					current = managedSessionState{Session: r.RenewedIntent.SessionID, Subjects: a.pending, Status: "active", Expires: now.Add(time.Hour)}
+					newPEM = leaf(&current, 103)
+					starts = 0
+					for _, fault := range []string{"lost-factory", "session", "dir", "key", "csr", "lost-original"} {
+						t.Setenv("RTK_RWO_FAULT", fault)
+						switch fault {
+						case "lost-factory":
+							factory.Installed = nil
+						case "key":
+							material["/run/pki-bootstrap/bootstrap.key"] = "changed"
+						case "csr":
+							material["/run/pki-bootstrap/bootstrap.csr"] = "changed"
+						case "lost-original":
+							original.Installed = nil
+						}
+						syncFixture()
+						a.authorized = app.proof
+						if err := app.apply(ctx, e, apply, activate); err == nil || starts != 0 || a.authorized != "" || len(e.Journal.Entries) != 180 || before != deploymentplan.Digest(b.writes) {
+							t.Fatal("accepted drift", fault, err)
+						}
+						original.Installed = a.source.Installed
+						factory = a.prior.State
+						material["/run/pki-bootstrap/bootstrap.key"] = keyPEM
+						material["/run/pki-bootstrap/bootstrap.csr"] = csrPEM
+					}
+					t.Setenv("RTK_RWO_FAULT", "")
+					syncFixture()
+					a.authorized = app.proof
+					if err := app.apply(ctx, e, apply, activate); err != nil {
+						t.Fatal("product activation", err)
+					}
+					if err := app.apply(ctx, e, apply, activate); err == nil || starts != 1 {
+						t.Fatal("repeated product authorization")
+					}
+					keep, prefix = 180, app.prefixSHA
+					current.Installed = slices.Clone(want)
+					factory.Installed = nil
+					syncFixture()
+					if err := waitFreshProductInstallations(ctx, cfg, &runtime, next, intent.Subjects); err == nil || runtime.ServiceSessionRecovery != nil {
+						t.Fatal("lost Factory ACK allowed cleanup")
+					}
+					factory.Installed = []string{factoryACKSubject}
+				}
 			}
 			current.Installed = slices.Clone(a.pending)
 			syncFixture()
@@ -695,10 +820,14 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 				t.Fatal("finalization missing pair proof", err)
 			}
 			var saved environmentCreateJournal
-			if err := readExecutionJSON(e.JournalPath, &saved); err != nil || len(saved.Entries) < keep || deploymentplan.Digest(saved.Entries[:keep]) != prefix || len(original.Installed) != 8 || len(current.Installed) != 6 || len(next.CredentialUIDs) != 3 {
+			if err := readExecutionJSON(e.JournalPath, &saved); err != nil || len(saved.Entries) < keep || deploymentplan.Digest(saved.Entries[:keep]) != prefix || len(original.Installed) != 8 || len(current.Installed) != len(a.pending) || len(current.Installed)+len(factory.Installed) != 6 || len(next.CredentialUIDs) != 3 {
 				t.Fatal("changed receipt prefix or ACK inventory", err)
 			}
-			if retry {
+			if tc.twice {
+				if a.failed != nil || !slices.Equal(factory.Installed, []string{factoryACKSubject}) || a.recheckPlacement(ctx, cfg, runtime) == nil {
+					t.Fatal("reused Factory job or product authorization")
+				}
+			} else if retry {
 				entry := saved.Entries[170]
 				receipt := jsonRawObject(entry.Receipt)
 				if entry.State != "completed" || receipt["original_failed_plan_sha256"] != a.failed.Plan || receipt["actual_qualified_forward_plan_sha256"] != r.Candidate.SHA256() {
@@ -747,8 +876,13 @@ if args[:2]==["get","pods"]:
     items=[pod]
     if fault=="other-holder":items.append(dict(pod,metadata={"name":"other","uid":"99999999-9999-4999-8999-999999999999","namespace":ns}))
     print(json.dumps({"kind":"List","apiVersion":"v1","items":items}))
+elif args[0]=="create" and "--dry-run=server" in args:
+    job=json.load(sys.stdin)
+    assert job["kind"]=="Job"
+    print(json.dumps(job))
 elif args[0]=="get":
     kind,name=args[1:3]
+    if kind.lower()=="job" and not any(k.endswith("/"+name) for k in d["objects"]):sys.exit(0)
     ns=args[args.index("--namespace")+1] if "--namespace" in args else ""
     if kind.lower()=="namespace": obj={"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"uid":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"}}
     elif name=="pki-verifier-database": obj={"apiVersion":"v1","kind":"Secret","metadata":{"name":name,"namespace":ns,"uid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},"data":{"test":"dGVzdA=="}}
@@ -772,7 +906,7 @@ elif "registry-read SELECT " in cmd and "default_transaction_read_only=on" in cm
     if "NOT EXISTS" in cmd: result={"absent":fault!="session"}
     elif "pki_service_client_issuances" in cmd: result=d["clients"]
     else:
-        result=next(d[k] for k in ["old","current"] if d[k]["session_id"] in cmd)
+        result=next(d[k] for k in ["old","current","factory"] if d.get(k,{}).get("session_id") and d[k]["session_id"] in cmd)
         if "installed_subjects" in cmd and "other_active" not in cmd:
             result["installed"]=result.pop("installed_subjects")
             result.pop("other_active",None)

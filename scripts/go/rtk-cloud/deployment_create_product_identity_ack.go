@@ -23,8 +23,8 @@ func productInstallationsComplete(ack productSessionInstallations, s environment
 	slices.Sort(installed)
 	// Complete native ACK facts remain valid after clock expiry; the native
 	// finalizer owns the expiry transition. This grants no enrollment lifetime.
-	if ack.Session != s.BootstrapSessionID || ack.Issuer != s.Intermediate.ID || ack.Root != s.Root.RootFingerprint || !slices.Equal(ack.Subjects, expected) || ack.Status != "active" && ack.Status != "sealed" && ack.Status != "expired" || ack.Status == "active" && ack.Expires.IsZero() || (!ack.Expires.After(now) || ack.Status == "expired") && !slices.Equal(installed, expected) || len(expected) == 0 {
-		return false, environmentCreateBootstrapBlocker("product installation ACK belongs to another session, issuer, expiry or subject policy")
+	if ack.Session != s.BootstrapSessionID || ack.Issuer != s.Intermediate.ID || ack.Root != s.Root.RootFingerprint || !slices.Equal(ack.Subjects, expected) || ack.Status != "active" && ack.Status != "sealed" && ack.Status != "expired" || ack.Status == "active" && ack.Expires.IsZero() || len(expected) == 0 {
+		return false, sessionBlock("identity", "product installation ACK has a different session, issuer, root or subject policy, or invalid session state")
 	}
 	for i, subject := range expected {
 		if subject == "service:deployment-bootstrap" || i > 0 && subject == expected[i-1] {
@@ -39,7 +39,11 @@ func productInstallationsComplete(ack productSessionInstallations, s environment
 	if ack.Status == "sealed" && !slices.Equal(installed, expected) {
 		return false, environmentCreateBootstrapBlocker("sealed product session has incomplete native workload ACKs")
 	}
-	return slices.Equal(installed, expected), nil
+	complete := slices.Equal(installed, expected)
+	if !complete && (!ack.Expires.After(now) || ack.Status == "expired") {
+		return false, sessionBlock("expired", "product session expired with incomplete installation ACKs")
+	}
+	return complete, nil
 }
 
 func waitProductSessionInstallations(ctx context.Context, cfg deploymentConfig, runtime environmentCreateBootstrapRuntime, s environmentCreateServiceCeremony, subjects []string) error {
