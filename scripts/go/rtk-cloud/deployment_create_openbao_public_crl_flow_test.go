@@ -36,8 +36,11 @@ func exerciseOpenBaoPublicCRLProducer(t *testing.T, env string, application bool
 		t.Fatal(err)
 	}
 	operator := map[string]string{"LINODE_TOKEN": "isolated-native-stage-operator"}
-	_, p, recipeRuntime, service := createServiceRecipeFixture(t, env)
+	_, p, _, recipeRuntime, service, roots, intermediates, _ := createApplicationFinalizeFixture(t, env)
 	store := makeIsolatedTestSecretStore(t, env)
+	if application {
+		setupRoutedBootstrap(t, &cfg, store, &p, operator)
+	}
 	for key, value := range operator {
 		if err := store.write("operator/env/"+key, []byte(value), false); err != nil {
 			t.Fatal(err)
@@ -69,6 +72,15 @@ func exerciseOpenBaoPublicCRLProducer(t *testing.T, env string, application bool
 	image := environmentReleaseImage{Reference: fmt.Sprintf("ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api@sha256:%x", sha256.Sum256(manifest)), SourceRevision: strings.Repeat("b", 40)}
 	if application {
 		parent.Release.Images["LKE_VIDEO_CLOUD_IMAGE"] = image
+		p.Image, p.Images["LKE_VIDEO_CLOUD_IMAGE"] = image.Reference, image.Reference
+		for _, d := range recipeRuntime.InitialListeners {
+			if d.Object["kind"] == "Deployment" {
+				mqttFoundationPrimary(d.Object)["image"] = p.Image
+			}
+		}
+		for i := range p.ProductIdentities {
+			p.ProductIdentities[i].PolicySHA256 = deploymentplan.Digest(findEnvironmentCreateDomainPolicy(p, "service"))
+		}
 	}
 	parent.Bootstrap = p
 	parent.ConfigurationSHA256 = deploymentplan.Digest(cfg)
@@ -102,10 +114,7 @@ func exerciseOpenBaoPublicCRLProducer(t *testing.T, env string, application bool
 		t.Fatal(err)
 	}
 	defer e.Close()
-	root, intermediate := service.Root, service.Intermediate
-	root.Domain, intermediate.Domain = "openbao_tls", "openbao_tls"
-	root.Document, intermediate.Document = deploymentplan.Clone(root.Document), deploymentplan.Clone(intermediate.Document)
-	root.Document["trust_domain"], intermediate.Document["trust_domain"] = "openbao_tls", "openbao_tls"
+	root, intermediate := roots["openbao_tls"], intermediates["openbao_tls"]
 	core, err := renderEnvironmentCreateManagedServiceDefinitions(t.Context(), cfg, parent.Bootstrap, recipeRuntime, service)
 	if err != nil {
 		t.Fatal(err)
@@ -123,6 +132,9 @@ func exerciseOpenBaoPublicCRLProducer(t *testing.T, env string, application bool
 	for i, ns := range lkeNamespaces(environmentCreateProviderValues(cfg)) {
 		body := deploymentplan.Object{"apiVersion": "v1", "kind": "Namespace", "metadata": deploymentplan.Object{"name": ns.Name, "uid": fmt.Sprintf("%08d-1111-4111-8111-111111111111", i+1), "labels": deploymentplan.Object{"kubernetes.io/metadata.name": ns.Name}}}
 		objects[deploymentplan.ID(body)] = body
+	}
+	if application {
+		seedRoutingOwners(objects, p)
 	}
 	native, dir, _ := unifiedSessionNativeBackend(t, store, objects, nil)
 	native.RolloutTimeout = time.Second
@@ -222,7 +234,7 @@ func exerciseOpenBaoPublicCRLProducer(t *testing.T, env string, application bool
 	if err := os.WriteFile(meta, manifest, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(docker, []byte("#!/bin/sh\nif test \"$1\" = info; then printf '[{\"Name\":\"buildx\",\"Path\":\"/isolated/docker-buildx\"}]'; else cat \"$RTK_PUBLIC_CRL_OCI\"; fi\n"), 0700); err != nil {
+	if err := os.WriteFile(docker, []byte("#!/bin/sh\nif test \"$1\" = run; then exec \"$RTK_BOOTSTRAP_CAPABILITY_DIRECTORY/docker\" \"$@\"; elif test \"$1\" = info; then printf '[{\"Name\":\"buildx\",\"Path\":\"/isolated/docker-buildx\"}]'; else cat \"$RTK_PUBLIC_CRL_OCI\"; fi\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("RTK_PUBLIC_CRL_OCI", meta)
@@ -240,7 +252,20 @@ func exerciseOpenBaoPublicCRLProducer(t *testing.T, env string, application bool
 	}, command: command}
 	runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: e.Journal.PlanSHA256, Backend: native, Custody: binding}
 	if application {
-		exerciseApplicationPublicCRLReadback(t, capture, a, cfg, &parent, runtime, service, core, reads)
+		runtime.InitialListeners = recipeRuntime.InitialListeners
+		runtime.TransportCAPEM, runtime.TransportRootSHA256 = recipeRuntime.TransportCAPEM, recipeRuntime.TransportRootSHA256
+		runtime.TransportTrustConfigMap, runtime.TransportSecrets = recipeRuntime.TransportTrustConfigMap, recipeRuntime.TransportSecrets
+		roots["service"], intermediates["service"] = service.Root, service.Intermediate
+		seedApplicationResumeJournal(t, e)
+		renewal := seedApplicationRenewalStages(t, e, false)
+		err := publishEnvironmentCreateAppRouting(t.Context(), cfg, p, runtime, func(_ context.Context, stage string, defs []deploymentplan.Definition) error {
+			runStage(stage, defs)
+			return nil
+		})
+		if err != nil {
+			t.Fatal("routing producer", err)
+		}
+		exerciseApplicationPublicCRLReadback(t, capture, a, cfg, &parent, runtime, service, core, reads, operator, roots, intermediates, renewal)
 		return
 	}
 	flag := filepath.Join(dir, "fail-ready")

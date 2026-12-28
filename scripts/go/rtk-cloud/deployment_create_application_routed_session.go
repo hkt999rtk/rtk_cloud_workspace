@@ -43,9 +43,6 @@ func (r *createApplicationResume) restoreRoutedSession(ctx context.Context, cfg 
 	if review == "" {
 		return bad()
 	}
-	if err := r.verifyRouting(ctx, runtime); err != nil {
-		return empty, err
-	}
 	stage := applicationRenewalPrefix + review
 	source, err := readEnvironmentCreateStageInput(e.Store, e, stage)
 	if err != nil || source == nil {
