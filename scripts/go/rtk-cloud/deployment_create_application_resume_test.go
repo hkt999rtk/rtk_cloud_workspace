@@ -324,22 +324,22 @@ func TestApplicationResumeRendersFrozenOwners(t *testing.T) {
 				t.Fatal("unstable qualification", err)
 			}
 			r.crls.digests[s.Root.ID] = deploymentplan.Digest("new-crl")
-			if err := r.admitOwners(ctx, cfg, plan, runtime, initial, inventory, proof); err == nil || !strings.Contains(err.Error(), "qualified child inputs changed") {
+			if err := r.admitOwners(ctx, cfg, plan, runtime, initial, inventory, proof, verifyApplicationPublications); err == nil || !strings.Contains(err.Error(), "qualified child inputs changed") {
 				t.Fatal("stale CRL admitted", err)
 			}
 			r.crls.digests[s.Root.ID] = deploymentplan.Digest("test-crl")
 			// The fake history omits enrollment. A compiled plan alone
 			// must never qualify, including on the first preflight.
-			if err := r.admitOwners(ctx, cfg, plan, runtime, initial, inventory, ""); err == nil || !strings.Contains(err.Error(), "boundary=enrollment") {
+			if err := r.admitOwners(ctx, cfg, plan, runtime, initial, inventory, "", verifyApplicationPublications); err == nil || !strings.Contains(err.Error(), "boundary=enrollment") {
 				t.Fatal("preflight omitted the original enrollment check", err)
 			}
 			// With the exact proof we must still reject the missing native
 			// enrollment, even after the recipes and input digest matched.
-			if err := r.admitOwners(ctx, cfg, plan, runtime, initial, inventory, proof); err == nil || !strings.Contains(err.Error(), "boundary=enrollment") {
+			if err := r.admitOwners(ctx, cfg, plan, runtime, initial, inventory, proof, verifyApplicationPublications); err == nil || !strings.Contains(err.Error(), "boundary=enrollment") {
 				t.Fatal("execution omitted the original enrollment check", err)
 			}
 			r.clients = "changed"
-			if err := r.admitOwners(ctx, cfg, plan, runtime, initial, inventory, proof); err == nil || !strings.Contains(err.Error(), "qualified child inputs changed") {
+			if err := r.admitOwners(ctx, cfg, plan, runtime, initial, inventory, proof, verifyApplicationPublications); err == nil || !strings.Contains(err.Error(), "qualified child inputs changed") {
 				t.Fatal("changed client inventory accepted")
 			}
 			_, renewal, _, _, _ := applicationRenewalFixture(t, env)
@@ -362,7 +362,7 @@ func TestApplicationResumeRendersFrozenOwners(t *testing.T) {
 				t.Fatal("unstable renewal", err)
 			}
 			renewal.mount.NodeUID = "replacement"
-			if err := r.admitOwners(ctx, cfg, plan, runtime, initial, inventory, proof); err == nil || !strings.Contains(err.Error(), "qualified child inputs changed") {
+			if err := r.admitOwners(ctx, cfg, plan, runtime, initial, inventory, proof, verifyApplicationPublications); err == nil || !strings.Contains(err.Error(), "qualified child inputs changed") {
 				t.Fatal("stale mount approval accepted", err)
 			}
 			if _, err := renewal.activate(ctx, cfg, p, runtime, nil); err == nil {

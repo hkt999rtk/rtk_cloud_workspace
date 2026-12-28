@@ -56,84 +56,7 @@ func TestBootstrapCapabilityExecutionContractChecksImmutableImagesBeforeAllocati
 					t.Fatal(err)
 				}
 			}
-			bin := t.TempDir()
-			log := filepath.Join(bin, "calls")
-			features := []string{"deployment-bootstrap-finalize-v1", "first-trust-v1", "create-service-enrollment-v1", "registry-only-issuance-v1", "fresh-bootstrap-trust-v1", "mqtt-bundle-bootstrap-v1", "owned-server-export-v1", "managed-callback-export-v1", "managed-test-lab-callback-v1", "service-registration-bootstrap-ack-v1"}
-			if strings.HasPrefix(mode, "kv-") && mode != "kv-missing-inspection" {
-				features = append(features, "committed-identity-inspection-v1", "committed-identity-batch-admission-v1")
-				if mode != "kv-missing-public-crl" {
-					features = append(features, "committed-public-crl-maintenance-v1")
-				}
-				if mode != "kv-missing-initial-crl" {
-					features = append(features, "initial-service-crl-custody-v1")
-				}
-				if mode != "kv-missing-app-crl" && mode != "kv-recovery-no-app-crl" {
-					features = append(features, "initial-public-crl-custody-v2")
-				}
-				if mode != "kv-missing-openbao-crl" && mode != "kv-recovery-no-app-crl" {
-					features = append(features, "initial-openbao-public-crl-custody-v1")
-				}
-			}
-			for _, service := range []string{"rtk-account-manager", "pkimanagement", "certissuer", "api", "logingester", "pkibroker", "serviceidentity-bootstrap", "emqxpkihost", "mqttfoundation", "shadowworker", "otaservice", "videostorage", "webrtcservice", "cloudlogger"} {
-				name := service
-				if (mode == "kv-management-export-supported" || mode == "kv-management-final-export-missing") && service == "pkimanagement" {
-					features = append(features, "public-registration-crl-bundle-v1")
-				}
-				if service == "rtk-account-manager" {
-					name = "account-manager"
-				}
-				body := mustProviderRecoveryJSON(map[string]any{"schema": "rtk-cloud.deployment-capabilities/v1", "service": name, "features": features})
-				if service == "rtk-account-manager" {
-					switch mode {
-					case "wrong-service":
-						body = mustProviderRecoveryJSON(map[string]any{"schema": "rtk-cloud.deployment-capabilities/v1", "service": "foreign-service", "features": features})
-					case "missing-feature":
-						body = mustProviderRecoveryJSON(map[string]any{"schema": "rtk-cloud.deployment-capabilities/v1", "service": name, "features": []string{}})
-					case "malformed":
-						body = []byte("invalid capability metadata")
-					case "oversized":
-						body = []byte(strings.Repeat("x", 17<<10))
-					}
-				}
-				if err := os.WriteFile(filepath.Join(bin, service+".json"), body, 0600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			script := `#!/bin/sh
-set -eu
-printf '%s\n' "$*" >> "$RTK_BOOTSTRAP_CAPABILITY_CALLS"
-entrypoint=
-while [ "$#" -gt 0 ]; do
-  if [ "$1" = --entrypoint ]; then shift; entrypoint="$1"; shift; image="$1"; break; fi
-  shift
-done
-if [ "$entrypoint" = /bin/sh ]; then
-  test "$RTK_BOOTSTRAP_CAPABILITY_MODE" != missing-binary
-  exit
-fi
-if [ "$entrypoint" = /app/pkimanagement ] && [ "${image##*@sha256:}" = eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee ]; then
- if [ "$RTK_BOOTSTRAP_CAPABILITY_MODE" = kv-management-final-export-supported ]; then
-  printf '%s\n' '{"schema":"rtk-cloud.deployment-capabilities/v1","service":"pkimanagement","features":["public-registration-crl-bundle-v1"]}'
- else
-  printf '%s\n' '{"schema":"rtk-cloud.deployment-capabilities/v1","service":"pkimanagement","features":[]}'
- fi
- exit
-fi
-case "$image" in
-  *ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff)
-    printf '%s\n' '{"schema":"rtk-cloud.deployment-capabilities/v1","service":"serviceidentity-bootstrap","features":["owned-server-export-v1"]}'
-    exit;;
-esac
-test "$RTK_BOOTSTRAP_CAPABILITY_MODE" != command-failed
-cat "$RTK_BOOTSTRAP_CAPABILITY_DIRECTORY/${entrypoint##*/}.json"
-`
-			if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0700); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-			t.Setenv("RTK_BOOTSTRAP_CAPABILITY_DIRECTORY", bin)
-			t.Setenv("RTK_BOOTSTRAP_CAPABILITY_CALLS", log)
-			t.Setenv("RTK_BOOTSTRAP_CAPABILITY_MODE", mode)
+			log := installBootstrapCapabilityFixture(t, mode)
 			switch mode {
 			case "wrong-environment":
 				plan.Environment = "staging"
@@ -191,4 +114,87 @@ cat "$RTK_BOOTSTRAP_CAPABILITY_DIRECTORY/${entrypoint##*/}.json"
 			}
 		})
 	}
+}
+
+func installBootstrapCapabilityFixture(t *testing.T, mode string) string {
+	t.Helper()
+	bin := t.TempDir()
+	log := filepath.Join(bin, "calls")
+	features := []string{"deployment-bootstrap-finalize-v1", "first-trust-v1", "create-service-enrollment-v1", "registry-only-issuance-v1", "fresh-bootstrap-trust-v1", "mqtt-bundle-bootstrap-v1", "owned-server-export-v1", "managed-callback-export-v1", "managed-test-lab-callback-v1", "service-registration-bootstrap-ack-v1"}
+	if strings.HasPrefix(mode, "kv-") && mode != "kv-missing-inspection" {
+		features = append(features, "committed-identity-inspection-v1", "committed-identity-batch-admission-v1")
+		if mode != "kv-missing-public-crl" {
+			features = append(features, "committed-public-crl-maintenance-v1")
+		}
+		if mode != "kv-missing-initial-crl" {
+			features = append(features, "initial-service-crl-custody-v1")
+		}
+		if mode != "kv-missing-app-crl" && mode != "kv-recovery-no-app-crl" {
+			features = append(features, "initial-public-crl-custody-v2")
+		}
+		if mode != "kv-missing-openbao-crl" && mode != "kv-recovery-no-app-crl" {
+			features = append(features, "initial-openbao-public-crl-custody-v1")
+		}
+	}
+	for _, service := range []string{"rtk-account-manager", "pkimanagement", "certissuer", "api", "logingester", "pkibroker", "serviceidentity-bootstrap", "emqxpkihost", "mqttfoundation", "shadowworker", "otaservice", "videostorage", "webrtcservice", "cloudlogger"} {
+		name := service
+		if (mode == "kv-management-export-supported" || mode == "kv-management-final-export-missing") && service == "pkimanagement" {
+			features = append(features, "public-registration-crl-bundle-v1")
+		}
+		if service == "rtk-account-manager" {
+			name = "account-manager"
+		}
+		body := mustProviderRecoveryJSON(map[string]any{"schema": "rtk-cloud.deployment-capabilities/v1", "service": name, "features": features})
+		if service == "rtk-account-manager" {
+			switch mode {
+			case "wrong-service":
+				body = mustProviderRecoveryJSON(map[string]any{"schema": "rtk-cloud.deployment-capabilities/v1", "service": "foreign-service", "features": features})
+			case "missing-feature":
+				body = mustProviderRecoveryJSON(map[string]any{"schema": "rtk-cloud.deployment-capabilities/v1", "service": name, "features": []string{}})
+			case "malformed":
+				body = []byte("invalid capability metadata")
+			case "oversized":
+				body = []byte(strings.Repeat("x", 17<<10))
+			}
+		}
+		if err := os.WriteFile(filepath.Join(bin, service+".json"), body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$RTK_BOOTSTRAP_CAPABILITY_CALLS"
+entrypoint=
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = --entrypoint ]; then shift; entrypoint="$1"; shift; image="$1"; break; fi
+  shift
+done
+if [ "$entrypoint" = /bin/sh ]; then
+  test "$RTK_BOOTSTRAP_CAPABILITY_MODE" != missing-binary
+  exit
+fi
+if [ "$entrypoint" = /app/pkimanagement ] && [ "${image##*@sha256:}" = eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee ]; then
+ if [ "$RTK_BOOTSTRAP_CAPABILITY_MODE" = kv-management-final-export-supported ]; then
+  printf '%s\n' '{"schema":"rtk-cloud.deployment-capabilities/v1","service":"pkimanagement","features":["public-registration-crl-bundle-v1"]}'
+ else
+  printf '%s\n' '{"schema":"rtk-cloud.deployment-capabilities/v1","service":"pkimanagement","features":[]}'
+ fi
+ exit
+fi
+case "$image" in
+  *ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff)
+    printf '%s\n' '{"schema":"rtk-cloud.deployment-capabilities/v1","service":"serviceidentity-bootstrap","features":["owned-server-export-v1"]}'
+    exit;;
+esac
+test "$RTK_BOOTSTRAP_CAPABILITY_MODE" != command-failed
+cat "$RTK_BOOTSTRAP_CAPABILITY_DIRECTORY/${entrypoint##*/}.json"
+`
+	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(script), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("RTK_BOOTSTRAP_CAPABILITY_DIRECTORY", bin)
+	t.Setenv("RTK_BOOTSTRAP_CAPABILITY_CALLS", log)
+	t.Setenv("RTK_BOOTSTRAP_CAPABILITY_MODE", mode)
+	return log
 }

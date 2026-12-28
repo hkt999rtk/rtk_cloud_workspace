@@ -10,7 +10,7 @@ import (
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
-func seedApplicationRouting(t *testing.T, e *environmentCreateExecution) *applicationSessionRenewal {
+func seedApplicationRenewalStages(t *testing.T, e *environmentCreateExecution, syntheticRoute bool) *applicationSessionRenewal {
 	t.Helper()
 	env := e.Journal.Environment
 	_, a, _, _, _ := applicationRenewalFixture(t, env)
@@ -52,8 +52,11 @@ func seedApplicationRouting(t *testing.T, e *environmentCreateExecution) *applic
 	role("pki-controller", cleanup)
 	stage("application-initial-crls")
 	stage("managed-application-owners")
-	stage("native-app-routing-profile")
-	add("native-app-routing-profile-proof", "bootstrap", deploymentplan.Object{"environment": env})
+	if syntheticRoute {
+		stage("native-app-routing-profile")
+		add("native-app-routing-profile-proof", "bootstrap", deploymentplan.Object{"environment": env})
+	}
+
 	if err := e.save(); err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +67,7 @@ func TestApplicationPublicCRLRouting(t *testing.T) {
 	for _, env := range []string{"dev", "staging"} {
 		t.Run(env, func(t *testing.T) {
 			e, r, _, _ := applicationResumeFixture(t, env)
-			a := seedApplicationRouting(t, e)
+			a := seedApplicationRenewalStages(t, e, true)
 			j := e.Journal
 			if len(j.Entries) != 180 || applicationRoutingReview(j) != a.recovery.Review {
 				t.Fatal("routing checkpoint not selected")
@@ -148,12 +151,10 @@ func TestApplicationPublicCRLNineACKs(t *testing.T) {
 	}
 }
 
-func exerciseApplicationPublicCRLReadback(t *testing.T, capture context.Context, admitted *environmentCreateArtifact, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, service environmentCreateServiceCeremony, core []deploymentplan.Definition, reads openBaoPublicCRLObservations) {
+func exerciseApplicationPublicCRLReadback(t *testing.T, capture context.Context, admitted *environmentCreateArtifact, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, service environmentCreateServiceCeremony, core []deploymentplan.Definition, reads openBaoPublicCRLObservations, operator map[string]string, roots, intermediates map[string]environmentCreateRegisteredIssuer, renewal *applicationSessionRenewal) {
 	t.Helper()
 	e := runtime.Execution
-	seedApplicationResumeJournal(t, e)
-	renewal := seedApplicationRouting(t, e)
-	if applicationRoutingReview(e.Journal) == "" {
+	if len(e.Journal.Entries) != 180 || applicationRoutingReview(e.Journal) == "" {
 		t.Fatal("missing checkpoint")
 	}
 	app := &createApplicationResume{count: 180, prefixSHA: deploymentplan.Digest(e.Journal.Entries), routed: true}
@@ -177,17 +178,15 @@ func exerciseApplicationPublicCRLReadback(t *testing.T, capture context.Context,
 	if err := app.bindPublicCRLs(t.Context(), cfg, plan, runtime, service, core, true, reads); err == nil {
 		t.Fatal("missing release gate publication")
 	}
-	if err := bind(true); err != nil {
-		t.Fatal("preflight", err)
-	}
-	review := app.publicCRLReview
-	if err := app.planOwners(t.Context(), cfg, plan, runtime, nil, nil, ""); err != nil {
-		t.Fatal(err)
-	}
 	gen, err := invalidateEnvironmentPreflightProofWithToken(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	app, checkResume := exerciseRoutedBootstrap(t, capture, cfg, plan, runtime, service, reads, operator, roots, intermediates, renewal, app.crls)
+	runtime.applicationResume = app
+	service.BootstrapSessionID = renewal.recovery.RenewedIntent.SessionID
+	service.BootstrapCredentialSecret = "service-bootstrap-" + service.BootstrapSessionID
+	review := app.publicCRLReview
 	artifact, err := publishOpenBaoFirstQualification(t.Context(), cfg, gen, admitted.Plan, plan.OperatorSHA256, admitted.Qualification, admitted.ReleaseProofs, app.proof)
 	if err != nil {
 		t.Fatal("bootstrap GO readback", err)
@@ -198,14 +197,15 @@ func exerciseApplicationPublicCRLReadback(t *testing.T, capture context.Context,
 			expected = gate.EvidenceSHA256
 		}
 	}
-	if expected == "" || expected != app.proof {
+	if artifact.Qualification.Decision != "GO" || len(artifact.Qualification.Gates) != 6 || expected == "" || expected != app.proof {
 		t.Fatal("lost bootstrap qualification")
 	}
+	checkResume(expected)
 	if err := bind(false); err != nil || app.publicCRLReview != review {
 		t.Fatal("reopened selected qualification", err)
 	}
 	q, ref, err := readSelectedOpenBaoPublicCRL(e.Store, e)
-	if err != nil || q == nil || ref != review || q.SourcePlanSHA != "" || len(q.SourceJournal.Entries) != 180 {
+	if err != nil || q == nil || ref != review || q.SourcePlanSHA != "" || len(q.SourceJournal.Entries) != 180 || deploymentplan.Digest(q.SourceJournal) != before {
 		t.Fatal("requires a future failed issuer or lost original receipts", err)
 	}
 	jobs := 0
@@ -231,6 +231,14 @@ func exerciseApplicationPublicCRLReadback(t *testing.T, capture context.Context,
 	}
 	if err := app.planOwners(t.Context(), cfg, plan, runtime, nil, nil, expected); err != nil {
 		t.Fatal(err)
+	}
+	for _, field := range []*string{&app.routingSHA, &app.renewal.recovery.OriginalKeySHA, &app.renewal.recovery.OriginalCSRSHA} {
+		original := *field
+		*field = deploymentplan.Digest("changed")
+		if err := app.planOwners(t.Context(), cfg, plan, runtime, nil, nil, expected); err == nil {
+			t.Fatal("GO accepted changed routing or key custody")
+		}
+		*field = original
 	}
 	app.publicCRLReview = deploymentplan.Digest("foreign")
 	if err := app.planOwners(t.Context(), cfg, plan, runtime, nil, nil, expected); err == nil {

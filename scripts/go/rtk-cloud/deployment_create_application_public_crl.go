@@ -82,10 +82,11 @@ func (r *createApplicationResume) verifyRouting(ctx context.Context, runtime env
 	if err != nil || !environmentPreflightDigest.MatchString(sha) {
 		return renewalBlock("original application routing proof or owners changed")
 	}
+	r.routingSHA = sha
 	return nil
 }
 
-func (r *createApplicationResume) qualifyPublicCRLs(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, s environmentCreateServiceCeremony, expectedProof string) error {
+func (r *createApplicationResume) qualifyPublicCRLs(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, s environmentCreateServiceCeremony, expectedProof string, reads ...openBaoPublicCRLObservations) error {
 	// Only the public issuer purposes and the deterministic Job name are
 	// needed before enrollment. Never mint a credential to render them.
 	if a := r.renewal; a != nil {
@@ -96,7 +97,7 @@ func (r *createApplicationResume) qualifyPublicCRLs(ctx context.Context, cfg dep
 	if err != nil {
 		return err
 	}
-	return r.bindPublicCRLs(ctx, cfg, plan, runtime, s, core, expectedProof == "")
+	return r.bindPublicCRLs(ctx, cfg, plan, runtime, s, core, expectedProof == "", reads...)
 }
 
 func (r *createApplicationResume) bindPublicCRLs(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, s environmentCreateServiceCeremony, core []deploymentplan.Definition, preflight bool, reads ...openBaoPublicCRLObservations) error {

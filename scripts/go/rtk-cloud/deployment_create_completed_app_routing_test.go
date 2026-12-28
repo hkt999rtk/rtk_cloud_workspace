@@ -30,11 +30,7 @@ func newCompletedAppRoutingFixture(t *testing.T) *completedAppRoutingFixture {
 	e.originalPlanSHA = deploymentplan.Digest(p)
 	f.e, f.parent = e, p
 	state := f.read(t)
-	ns := p.Stack + "-video-cloud"
-	service := environmentAppInternalServiceDependencies(map[string]string{"CLOUD_STACK_NAME": p.Stack})[0].Object
-	deploymentplan.Map(service["metadata"])["uid"] = "22222222-2222-4222-8222-222222222222"
-	listener := deploymentplan.Object{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": deploymentplan.Object{"name": "video-cloud-api-app-pki", "namespace": ns, "uid": "33333333-3333-4333-8333-333333333333", "labels": deploymentplan.Object{"rtk.realtek.com/stack": p.Stack}}, "spec": deploymentplan.Object{"template": deploymentplan.Object{"spec": deploymentplan.Object{"containers": []any{deploymentplan.Object{"name": "video-cloud-api-app-pki", "image": p.Bootstrap.Image}}}}}}
-	state.Objects[deploymentplan.ID(service)], state.Objects[deploymentplan.ID(listener)] = service, listener
+	seedRoutingOwners(state.Objects, p.Bootstrap)
 	f.save(t, state)
 	raw, err := readBoundedEnvironmentFile(f.store.KubeconfigPath(), true)
 	if err != nil {

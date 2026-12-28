@@ -65,6 +65,7 @@ type applicationResumeExecutor func(context.Context, string, *deploymentplan.Pla
 
 type createApplicationResume struct {
 	routed               bool
+	routingSHA           string // Exact routing.json bytes verified against the native owners and original receipt.
 	publicCRLReview      string
 	crls                 *applicationCRLs
 	renewal              *applicationSessionRenewal
@@ -158,7 +159,7 @@ func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *envir
 		fmt.Fprintf(out, "provider=retained resources=%d\n", len(parent.Provider.Resources))
 		runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: e.Journal.PlanSHA256, Backend: b}
 		r := &createApplicationResume{}
-		return r.history(ctx, cfg, parent, &runtime, out)
+		return r.verifyHistory(ctx, cfg, parent, &runtime, out, r.historyReader(ctx, cfg, parent, &runtime))
 	})
 }
 
@@ -197,22 +198,22 @@ func applicationResumeBackend(cfg deploymentConfig, e *environmentCreateExecutio
 
 // Read-only dependencies cannot apply a child, renew a session, or publish GO.
 type applicationHistoryReader struct {
-	registry     func() error
-	custody      func() (*environmentCustodyBinding, error)
-	publications func(environmentCreateServiceCeremony) error
-	stage        func(string) error
-	clients      func(environmentCreateServiceCeremony, []string) (string, error)
-	session      func(environmentCreateRegisteredIssuer, bool) (environmentCreateServiceCeremony, error)
+	routedSession func(environmentCreateServiceCeremony) (environmentCreateServiceCeremony, error)
+	registry      func() error
+	custody       func() (*environmentCustodyBinding, error)
+	publications  func(environmentCreateServiceCeremony) error
+	stage         func(string) error
+	clients       func(environmentCreateServiceCeremony, []string) (string, error)
+	session       func(environmentCreateRegisteredIssuer, bool) (environmentCreateServiceCeremony, error)
 }
 
-func (r *createApplicationResume) history(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, original *environmentCreateBootstrapRuntime, out io.Writer) error {
-
+func (r *createApplicationResume) historyReader(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, original *environmentCreateBootstrapRuntime) applicationHistoryReader {
 	e, b := original.Execution, original.Backend
-	if e == nil {
-		return createProviderRecoveryBlock("missing application execution")
-	}
 	store := e.Store
-	read := applicationHistoryReader{
+	return applicationHistoryReader{
+		routedSession: func(s environmentCreateServiceCeremony) (environmentCreateServiceCeremony, error) {
+			return r.restoreRoutedSession(ctx, cfg, plan, *original, s)
+		},
 		registry: func() error {
 			p := &createFoundationRecoveryPlan{Plan: *plan, Materials: r.materials}
 			if err := verifyPublishedApplicationRegistry(ctx, cfg, store, e, b, p, r.roots, r.intermediates); err != nil {
@@ -256,12 +257,12 @@ func (r *createApplicationResume) history(ctx context.Context, cfg deploymentCon
 			return restoreRegisteredServiceSession(ctx, cfg, store, e, b, *plan, root, application, true)
 		},
 	}
-	return r.verifyHistory(ctx, cfg, plan, original, out, read)
 }
 
 // Verify the original outputs before testing whether the session still
 // permits outstanding product enrollment. An expired session cannot be used.
 func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, original *environmentCreateBootstrapRuntime, out io.Writer, read applicationHistoryReader) error {
+	r.routingSHA, r.proof, r.publicCRLReview = "", "", ""
 	e := original.Execution
 	if e == nil || !applicationRecoveryCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || plan.Environment != cfg.Environment || plan.Stack != e.Journal.Stack || original.ExecutionSHA256 != e.Journal.PlanSHA256 || original.Backend.Store != e.Store || cfg.Values["PKI_STATE_BACKEND"] != "openbao" || !plan.OpenBaoFirst || e.Check(ctx) != nil {
 		return createProviderRecoveryBlock("application continuation requires both original completed server publications")
@@ -313,7 +314,10 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 	}
 
 	if r.routed {
-		next, err := r.restoreRoutedSession(ctx, cfg, plan, *original, service)
+		if err := r.verifyRouting(ctx, *original); err != nil {
+			return err
+		}
+		next, err := read.routedSession(service)
 		if err != nil {
 			return err
 		}
@@ -357,7 +361,29 @@ func verifyApplicationPublications(ctx context.Context, cfg deploymentConfig, bo
 // Reconstruct consumers from the published authorities. This path has no
 // provider, issuer ceremony, enrollment, export or retirement executor.
 func (r *createApplicationResume) prepare(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, operator map[string]string, original *environmentCreateBootstrapRuntime, expectedProof string) error {
-	if err := r.history(ctx, cfg, plan, original, io.Discard); err != nil {
+	if original.Execution == nil {
+		return createProviderRecoveryBlock("missing application execution")
+	}
+	return r.prepareWithReaders(ctx, cfg, plan, operator, original, expectedProof, applicationBootstrapReaders{
+		history: r.historyReader(ctx, cfg, plan, original),
+		registered: func(s environmentCreateServiceCeremony) (environmentCreateBootstrapRuntime, error) {
+			e := original.Execution
+			return prepareRegisteredIssuerRuntime(ctx, cfg, e.Store, e, original.Backend, operator, *plan, nil, func(*environmentCreatePKIClient) (environmentCreateServiceCeremony, error) { return s, nil })
+		},
+		inspect: verifyApplicationPublications,
+	})
+}
+
+type applicationBootstrapReaders struct {
+	history    applicationHistoryReader
+	registered func(environmentCreateServiceCeremony) (environmentCreateBootstrapRuntime, error)
+	inspect    applicationPublicationCheck
+	crl        []openBaoPublicCRLObservations
+}
+type applicationPublicationCheck func(context.Context, deploymentConfig, environmentCreateBootstrapPlan, environmentCreateBootstrapRuntime, environmentCreateServiceCeremony, bool) error
+
+func (r *createApplicationResume) prepareWithReaders(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, operator map[string]string, original *environmentCreateBootstrapRuntime, expectedProof string, read applicationBootstrapReaders) error {
+	if err := r.verifyHistory(ctx, cfg, plan, original, io.Discard, read.history); err != nil {
 		return err
 	}
 	e, b := original.Execution, original.Backend
@@ -367,13 +393,13 @@ func (r *createApplicationResume) prepare(ctx context.Context, cfg deploymentCon
 		for _, domain := range managedPKIDomains {
 			publications["pki/"+domain+"/issuer.json"] = r.materials["accepted-service-core-managed-published-"+domain]
 		}
-		if err := qualifyEnvironmentCreateBootstrapCapabilitiesWithMode(ctx, cfg, plan.Bootstrap, store, operator, publications, "", true, r.roots["service"].ID, r.roots["mqtt"].ID, r.roots["openbao_tls"].ID, r.roots["app"].ID); err != nil {
+		if err := qualifyEnvironmentCreateBootstrapCapabilitiesWithMode(ctx, cfg, plan.Bootstrap, store, operator, publications, r.routingSHA, true, r.roots["service"].ID, r.roots["mqtt"].ID, r.roots["openbao_tls"].ID, r.roots["app"].ID); err != nil {
 			return err
 		}
 	}
 
 	s := *original.AcceptedIssuerEnrollment
-	runtime, err := prepareRegisteredIssuerRuntime(ctx, cfg, store, e, b, operator, *plan, nil, func(*environmentCreatePKIClient) (environmentCreateServiceCeremony, error) { return s, nil })
+	runtime, err := read.registered(s)
 	if err != nil {
 		return err
 	}
@@ -383,7 +409,7 @@ func (r *createApplicationResume) prepare(ctx context.Context, cfg deploymentCon
 		return err
 	}
 	ctx = withEnvironmentCreateBootstrapRuntime(ctx, runtime)
-	if err := r.qualifyPublicCRLs(ctx, cfg, plan, runtime, s, expectedProof); err != nil {
+	if err := r.qualifyPublicCRLs(ctx, cfg, plan, runtime, s, expectedProof, read.crl...); err != nil {
 		return err
 	}
 	var apps []deploymentplan.Definition
@@ -393,7 +419,7 @@ func (r *createApplicationResume) prepare(ctx context.Context, cfg deploymentCon
 			return err
 		}
 	}
-	if err := r.admitOwners(ctx, cfg, plan, runtime, apps, b.Inventory, expectedProof); err != nil {
+	if err := r.admitOwners(ctx, cfg, plan, runtime, apps, b.Inventory, expectedProof, read.inspect); err != nil {
 		return err
 	}
 	*original = runtime
@@ -402,18 +428,25 @@ func (r *createApplicationResume) prepare(ctx context.Context, cfg deploymentCon
 
 // Full preflight and deployment run the same read-only native inspections.
 // The scoped journal review stops in history and never creates a Job.
-func (r *createApplicationResume) admitOwners(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, initial []deploymentplan.Definition, inventory func(context.Context, string) ([]deploymentplan.Object, error), expectedProof string) error {
+func (r *createApplicationResume) admitOwners(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, initial []deploymentplan.Definition, inventory func(context.Context, string) ([]deploymentplan.Object, error), expectedProof string, inspect applicationPublicationCheck) error {
 	if r.renewal != nil {
 		r.renewal.authorized = ""
 	}
 	if err := r.planOwners(ctx, cfg, plan, runtime, initial, inventory, expectedProof); err != nil {
 		return err
 	}
-	if err := verifyApplicationPublications(ctx, cfg, plan.Bootstrap, runtime, *runtime.AcceptedIssuerEnrollment, true); err != nil {
+	if err := inspect(ctx, cfg, plan.Bootstrap, runtime, *runtime.AcceptedIssuerEnrollment, true); err != nil {
 		return err
 	}
 	if err := r.check(ctx, runtime.Execution); err != nil {
 		return err
+	}
+	if r.routed {
+		// Native inspection can outlast the initial lineage check. Pin the same
+		// file through admission, including the read-only deployment check.
+		if err := verifyCreateBootstrapPublishedFile(runtime.Execution.Store, "pki/app/routing.json", r.routingSHA); err != nil {
+			return err
+		}
 	}
 	if r.renewal != nil && expectedProof != "" {
 		r.renewal.authorized = expectedProof
@@ -423,17 +456,17 @@ func (r *createApplicationResume) admitOwners(ctx context.Context, cfg deploymen
 
 func (r *createApplicationResume) planOwners(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, runtime environmentCreateBootstrapRuntime, initial []deploymentplan.Definition, inventory func(context.Context, string) ([]deploymentplan.Object, error), expectedProof string) error {
 	if r.routed {
-		if r.renewal == nil || r.crls == nil || !environmentPreflightDigest.MatchString(r.publicCRLReview) {
-			return renewalBlock("missing routed session or OpenBao public CRL qualification")
+		if r.renewal == nil || r.crls == nil || !environmentPreflightDigest.MatchString(r.routingSHA) || !environmentPreflightDigest.MatchString(r.publicCRLReview) {
+			return renewalBlock("missing routed session, App routing digest or OpenBao public CRL qualification")
 		}
 		session := &r.renewal.recovery
 		r.proof = deploymentplan.Digest([]any{
-			applicationResumeProfile, r.clients, r.publicCRLReview, r.crls.digests,
+			applicationResumeProfile, r.clients, r.routingSHA, r.publicCRLReview, r.crls.digests,
 			runtime.Execution.owner, runtime.Execution.Journal, plan, runtime.Custody,
 			session.RenewedIntent, session.OriginalKeySHA, session.OriginalCSRSHA,
 		})
 		if expectedProof != "" && r.proof != expectedProof {
-			return renewalBlock("recorded session or public CRL proof changed")
+			return renewalBlock("recorded session, App routing or public CRL proof changed")
 		}
 		return r.check(ctx, runtime.Execution)
 	}
