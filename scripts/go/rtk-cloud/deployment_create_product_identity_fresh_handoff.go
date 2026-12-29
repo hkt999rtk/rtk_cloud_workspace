@@ -38,6 +38,9 @@ func remainingFreshProductIssuerDefinitions(ctx context.Context, cfg deploymentC
 	if err == nil && runtime.applicationResume != nil && runtime.applicationResume.renewal != nil {
 		err = runtime.applicationResume.renewal.routeCore(core)
 	}
+	if err == nil {
+		err = validateCreateAppIssuer(p, intermediates["app"].Reference, core)
+	}
 	return core, err
 }
 

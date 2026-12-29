@@ -8,6 +8,7 @@ alarm 12;
 my $path = $ENV{APP_CERT_ISSUER_SOCKET} or die "CertIssuer socket is unset\n";
 my $host = $ENV{APP_CERT_ISSUER_BASE_URL} or die "CertIssuer origin is unset\n";
 $host =~ s{^https://}{} or die "CertIssuer origin must use HTTPS\n";
+die "CERTISSUER_CONFIG_INVALID\n" if @ARGV && ($host ne $ARGV[0] || $path ne '/run/account-pki/private/controller.sock');
 $host =~ s{/.*$}{};
 my $socket = IO::Socket::UNIX->new(Type => SOCK_STREAM, Peer => $path)
   or die "CertIssuer socket is unavailable\n";

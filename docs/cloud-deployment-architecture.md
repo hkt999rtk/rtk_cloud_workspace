@@ -3811,6 +3811,21 @@ parent and binds the review digest to the bootstrap evidence. Execution
 checks that selection before application writes and again before publishing
 the caches. A missing or changed selection blocks execution.
 
+Create separates final App issuer configuration from runtime authentication.
+Dev and staging share the Bootstrap check for the internal CertIssuer DNS
+name, Account Manager Service identity, enabled App issuance, exact caller
+policy and OpenBao provider and role. Before registration the mount remains
+unbound. When the active intermediate exists, qualification and execution
+check the same final Deployment after session routing, including the
+registered App mount and direct client authentication. An enrollment-only
+issuer is expected to deny App issuance.
+
+The completed `managed-complete-issuer` receipt gates a non-issuing check
+through the Account Manager private socket with its managed mTLS identity.
+The checker uses the selected execution's frozen Kubernetes identity and
+requires HTTP 400 with `user_id_required` before continuing. This internal
+check cannot satisfy public endpoint and anonymous-denial qualification.
+
 Following an accepted RWO renewal, application owners and native routing
 proof, the next step is public cache initialization. Resume verifies the
 original eight installations, the Factory Enroll ACK on the first successor,

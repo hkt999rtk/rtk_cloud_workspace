@@ -123,29 +123,37 @@ if ($mode eq 'response') {
     fail('RESPONSE_INVALID', 'CertIssuer returned an invalid HTTP response')
         unless $raw =~ /\AHTTP\/1\.[01] ([0-9]{3})[^\r\n]*\r?\n/;
     my $status = 0 + $1;
-    fail('AUTH_REJECTED', "CertIssuer rejected authorization (HTTP $status)") if $status == 401 || $status == 403;
-    fail('UPSTREAM_UNAVAILABLE', "CertIssuer service is unavailable (HTTP $status)") if $status >= 500;
     my ($headers, $body) = split /\r?\n\r?\n/, $raw, 2;
-    fail('RESPONSE_INVALID', 'CertIssuer HTTP response has no complete header/body boundary') unless defined $body;
+    fail('RESPONSE_INVALID', "HTTP $status CertIssuer HTTP response has no complete header/body boundary") unless defined $body;
     # Go HTTP servers may stream a small JSON error using chunked encoding.
     if ($headers =~ /^Transfer-Encoding:\s*chunked\s*\r?$/im) {
         my $decoded = '';
         while (1) {
-            fail('RESPONSE_INVALID', 'CertIssuer returned invalid HTTP chunks')
+            fail('RESPONSE_INVALID', "HTTP $status CertIssuer returned invalid HTTP chunks")
                 unless $body =~ s/\A([0-9a-fA-F]+)(?:;[^\r\n]*)?\r?\n//;
             my $size = hex $1;
             last if $size == 0;
-            fail('RESPONSE_INVALID', 'CertIssuer returned a truncated HTTP chunk') if length($body) < $size;
+            fail('RESPONSE_INVALID', "HTTP $status CertIssuer returned a truncated HTTP chunk") if length($body) < $size;
             $decoded .= substr($body, 0, $size, '');
-            fail('RESPONSE_INVALID', 'CertIssuer returned invalid HTTP chunks') unless $body =~ s/\A\r?\n//;
+            fail('RESPONSE_INVALID', "HTTP $status CertIssuer returned invalid HTTP chunks") unless $body =~ s/\A\r?\n//;
         }
         $body = $decoded;
     }
+    # Never forward arbitrary response messages or command stderr.
     my $payload = eval { decode_json($body) };
-    fail('RESPONSE_JSON_INVALID', 'CertIssuer response body is not a JSON object') if $@ || ref($payload) ne 'HASH';
-    my $code = ref($payload->{error}) eq 'HASH' ? $payload->{error}{code} : undef;
-    fail('VALIDATION_CONTRACT_MISMATCH', "expected HTTP 400 with user_id_required; received HTTP $status with a different validation result")
-        unless $status == 400 && defined($code) && !ref($code) && $code eq 'user_id_required';
+    my $json = !$@ && ref($payload) eq 'HASH';
+    my $code = $json && ref($payload->{error}) eq 'HASH' ? $payload->{error}{code} : undef;
+    $code = undef unless defined($code) && !ref($code) && $code =~ /\A[A-Za-z][A-Za-z0-9_.-]{0,63}\z/;
+    my $detail = "HTTP $status" . (defined($code) ? " code=$code" : "");
+    fail('APP_ROUTE_DISABLED', "HTTP $status code=registry_only_issuance_route_denied")
+        if $status == 403 && $body =~ /\Aregistry-only issuance route denied\r?\n?\z/;
+    fail('MANAGEMENT_ROUTE_DENIED', "HTTP $status code=management_route_denied")
+        if $status == 403 && $body =~ /\Amanagement route denied\r?\n?\z/;
+    fail('AUTH_REJECTED', $detail) if $status == 401 || $status == 403;
+    fail('UPSTREAM_UNAVAILABLE', $detail) if $status >= 500;
+    fail('RESPONSE_JSON_INVALID', "$detail expected a JSON object") unless $json;
+    fail('VALIDATION_CONTRACT_MISMATCH', "$detail expected HTTP 400 with user_id_required")
+        unless $status == 400 && defined($code) && $code eq 'user_id_required';
     print $transport eq 'socket'
         ? "PASS: managed CertIssuer socket request reached authenticated request validation\n"
         : "PASS: CertIssuer verified TLS endpoint authorized the Account Manager mTLS identity and reached request validation\n";

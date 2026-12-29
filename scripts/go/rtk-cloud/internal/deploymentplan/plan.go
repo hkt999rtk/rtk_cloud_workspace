@@ -58,6 +58,7 @@ type Definition struct {
 type Blocker struct {
 	ID, Resource, Cause, Next string
 	Code                      string `json:"-"`
+	HTTPStatus                int    `json:"-"`
 }
 
 func (b *Blocker) Error() string {

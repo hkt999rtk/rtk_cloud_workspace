@@ -195,7 +195,7 @@ func (f certIssuerManagedFixture) env(overrides map[string]string, baseOnly bool
 		"RTK_TEST_OPENSSL_LOG": f.opensslLog, "RTK_TEST_OPENSSL_PID": f.pidFile,
 		"RTK_TEST_BASE_ONLY":    filepath.Join(f.root, "base-only"),
 		"RTK_CLOUD_CONFIG_ROOT": filepath.Join(f.root, "config"), "RTK_CLOUD_KUBECONFIG": "",
-		"RTK_CLOUD_LKE_KUBECONFIG": "", "KUBECONFIG": "",
+		"RTK_CLOUD_LKE_KUBECONFIG": "", "KUBECONFIG": "", "RTK_CLOUD_KUBECTL": filepath.Join(f.root, "bin", "kubectl"),
 	} {
 		values[key] = val
 	}
@@ -622,13 +622,17 @@ func TestCertIssuerPublicManagedProbeSelectsOriginalOwnerInEveryEnvironment(t *t
 				}()
 			}
 			f.prepareMain(t, environment)
-			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			// Match the checker deadline and let the shell clean up on cancellation.
+			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
 			args := []string{filepath.Join(f.workspace, "scripts", "check-certissuer-app-mtls.sh"), environment}
 			if tc.mode != "socket-only" {
 				args = append(args, "--public-host", "issuer.example.test")
 			}
 			cmd := exec.CommandContext(ctx, "bash", args...)
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
+			cmd.WaitDelay = time.Second
 			cmd.Env = f.env(env, false)
 			out, err := cmd.CombinedOutput()
 			f.assertScratchClean(t, environment)

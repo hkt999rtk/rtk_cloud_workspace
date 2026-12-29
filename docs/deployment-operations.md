@@ -2010,6 +2010,22 @@ Full deployment qualification and acceptance remain separate.
 
 ### Continue create after both API serving Secrets
 
+Create preflight checks the final App PKI policy during Bootstrap. With
+registered issuers it also checks the rendered CertIssuer Deployment against
+the original App signing mount. A GO at this point does not claim that the
+enrollment-only issuer already serves the App route.
+
+After the journal records completion of `managed-complete-issuer`, Create
+uses the original Account Manager socket to send an empty JSON object to
+`POST /v1/certificates/app/issue`. Only HTTP 400 with `user_id_required`
+passes. This verifies authenticated request validation without a CSR or
+issuance. A failure stops subsequent bootstrap steps. Inspect
+`deployment.create.bootstrap.app-mtls` and the recorded HTTP status.
+`APP_ROUTE_DISABLED` identifies the registry-only route denial.
+`AUTH_REJECTED` indicates a different authentication or authorization
+failure. Check the selected issuer rollout and original identity before
+continuing. Do not replace the identity or replay accepted stages.
+
 Dev and staging use the same create entry points. Keep the original execution
 fence and parent journal. To review only the original checkpoint, run
 

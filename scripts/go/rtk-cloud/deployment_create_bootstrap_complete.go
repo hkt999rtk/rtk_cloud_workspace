@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -301,6 +302,11 @@ func completeEnvironmentCreateAfterApplicationOwners(ctx context.Context, cfg de
 				return empty, err
 			}
 		}
+	}
+	// Every path above has applied the final issuer or verified its completed
+	// stage. The enrollment issuer intentionally rejects App requests.
+	if err := verifyCreateAppMTLS(ctx, cfg, runtime); err != nil {
+		return empty, err
 	}
 	for _, domain := range managedPKIDomains {
 		policy := findEnvironmentCreateDomainPolicy(p, domain)
@@ -602,7 +608,9 @@ func configureEnvironmentCreateFinalIssuer(p environmentCreateBootstrapPlan, roo
 			if len(p.ProductIdentities) == 0 {
 				container["env"] = environmentCreateServiceWithoutEnv(container["env"], "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_CALLER", "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SUBJECTS", "CERT_ISSUER_SERVICE_CLIENT_BOOTSTRAP_SESSION_ID")
 			}
-			settings = map[string]string{"CERT_ISSUER_CREATE_SERVICE_ENROLLMENT_ONLY": "false", "CERT_ISSUER_REGISTRY_ONLY_ENABLED": "true", "CERT_ISSUER_SERVICE_CLIENT_PROVISIONER_CN_PATTERN": "^$", "CERT_ISSUER_PRODUCT_PKI_ENABLED": "true", "CERT_ISSUER_APP_PKI_ENABLED": "true", "CERT_ISSUER_SIGNER_PROVIDER": "openbao", "CERT_ISSUER_OPENBAO_PKI_MOUNT": intermediates["service"].Reference, "CERT_ISSUER_APP_SIGNER_PROVIDER": "openbao", "CERT_ISSUER_APP_OPENBAO_PKI_MOUNT": intermediates["app"].Reference, "CERT_ISSUER_APP_OPENBAO_PKI_ROLE": "app", "CERT_ISSUER_FACTORY_CLIENT_CN_PATTERN": "^service:factory-enroll$", "CERT_ISSUER_APP_CLIENT_CN_PATTERN": "^service:account-manager$", "CERT_ISSUER_SERVICE_CLIENT_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_SERVICE_CLIENT_ISSUER_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_SERVICE_CLIENT_VERIFY_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_SERVER_PKI_DOMAIN": "service", "CERT_ISSUER_SERVER_PKI_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_SERVER_PKI_ISSUER_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_SERVER_PKI_VERIFY_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_GATEWAY_CLIENT_CN_PATTERN": "^(?:" + strings.Join(gatewaySubjects, "|") + ")$", "CERT_ISSUER_GATEWAY_DNS_NAMES": strings.Join(servicePolicy.ServerDNSNames, ","), "CERT_ISSUER_MQTT_SERVER_PKI_ROOT_SHA256": roots["mqtt"].RootFingerprint, "CERT_ISSUER_MQTT_SERVER_CLIENT_CN_PATTERN": "^service:emqx-pki$", "CERT_ISSUER_MQTT_SERVER_DNS_NAMES": strings.Join(findEnvironmentCreateDomainPolicy(p, "mqtt").ServerDNSNames, ","), "CERT_ISSUER_OPENBAO_HOST_PKI_ROOT_SHA256": roots["openbao_tls"].RootFingerprint, "CERT_ISSUER_OPENBAO_HOST_PKI_VERIFY_ROOT_SHA256": roots["openbao_tls"].RootFingerprint, "CERT_ISSUER_OPENBAO_HOST_CLIENT_CN_PATTERN": "^service:openbao$", "CERT_ISSUER_OPENBAO_HOST_DNS_NAMES": strings.Join(findEnvironmentCreateDomainPolicy(p, "openbao_tls").ServerDNSNames, ",")}
+			settings = map[string]string{"CERT_ISSUER_CREATE_SERVICE_ENROLLMENT_ONLY": "false", "CERT_ISSUER_REGISTRY_ONLY_ENABLED": "true", "CERT_ISSUER_SERVICE_CLIENT_PROVISIONER_CN_PATTERN": "^$", "CERT_ISSUER_PRODUCT_PKI_ENABLED": "true", "CERT_ISSUER_SIGNER_PROVIDER": "openbao", "CERT_ISSUER_OPENBAO_PKI_MOUNT": intermediates["service"].Reference, "CERT_ISSUER_FACTORY_CLIENT_CN_PATTERN": "^service:factory-enroll$", "CERT_ISSUER_SERVICE_CLIENT_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_SERVICE_CLIENT_ISSUER_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_SERVICE_CLIENT_VERIFY_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_SERVER_PKI_DOMAIN": "service", "CERT_ISSUER_SERVER_PKI_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_SERVER_PKI_ISSUER_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_SERVER_PKI_VERIFY_ROOT_SHA256": roots["service"].RootFingerprint, "CERT_ISSUER_GATEWAY_CLIENT_CN_PATTERN": "^(?:" + strings.Join(gatewaySubjects, "|") + ")$", "CERT_ISSUER_GATEWAY_DNS_NAMES": strings.Join(servicePolicy.ServerDNSNames, ","), "CERT_ISSUER_MQTT_SERVER_PKI_ROOT_SHA256": roots["mqtt"].RootFingerprint, "CERT_ISSUER_MQTT_SERVER_CLIENT_CN_PATTERN": "^service:emqx-pki$", "CERT_ISSUER_MQTT_SERVER_DNS_NAMES": strings.Join(findEnvironmentCreateDomainPolicy(p, "mqtt").ServerDNSNames, ","), "CERT_ISSUER_OPENBAO_HOST_PKI_ROOT_SHA256": roots["openbao_tls"].RootFingerprint, "CERT_ISSUER_OPENBAO_HOST_PKI_VERIFY_ROOT_SHA256": roots["openbao_tls"].RootFingerprint, "CERT_ISSUER_OPENBAO_HOST_CLIENT_CN_PATTERN": "^service:openbao$", "CERT_ISSUER_OPENBAO_HOST_DNS_NAMES": strings.Join(findEnvironmentCreateDomainPolicy(p, "openbao_tls").ServerDNSNames, ",")}
+			maps.Copy(settings, createAppIssuerSettings())
+			settings["CERT_ISSUER_APP_OPENBAO_PKI_MOUNT"] = intermediates["app"].Reference
 		}
 		container["env"] = mergeEnvironmentNamedFields(container["env"], environmentCreateEnv(settings))
 		if name == "pki-controller" {

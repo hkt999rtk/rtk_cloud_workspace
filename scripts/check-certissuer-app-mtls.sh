@@ -5,8 +5,11 @@ umask 077
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENVIRONMENT="${1:-staging}"
 PUBLIC_HOST=""
-if (( $# > 1 )); then
-  [[ $# == 3 && "$2" == --public-host ]] || { printf 'FAIL [CONFIG_INVALID]: expected ENVIRONMENT [--public-host HOST]\n' >&2; exit 1; }
+MANAGED=false
+if [[ $# == 2 && "$2" == --managed ]]; then
+  MANAGED=true
+elif (( $# > 1 )); then
+  [[ $# == 3 && "$2" == --public-host ]] || { printf 'FAIL [CONFIG_INVALID]: expected ENVIRONMENT [--managed | --public-host HOST]\n' >&2; exit 1; }
   PUBLIC_HOST="$3"
   [[ "$PUBLIC_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*[a-zA-Z0-9]$ ]] || { printf 'FAIL [CONFIG_INVALID]: invalid public hostname\n' >&2; exit 1; }
 fi
@@ -18,7 +21,8 @@ fail() { printf 'FAIL [%s]: %s\n' "$1" "$2" >&2; exit 1; }
 [[ "$TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] && ((TIMEOUT_SECONDS <= 300)) || fail CONFIG_INVALID 'probe timeout must be between 1 and 300 seconds'
 ENV_FILE="$ROOT/cloud_env/$ENVIRONMENT/environment.env"
 [[ -f "$ENV_FILE" && -f "$ROOT/cloud_env/$ENVIRONMENT/deployment.env" ]] || fail ENVIRONMENT_MISSING "deployment environment does not exist: $ENVIRONMENT"
-command -v kubectl >/dev/null || fail TOOL_MISSING 'kubectl is required'
+KUBECTL="${RTK_CLOUD_KUBECTL:-kubectl}"
+command -v "$KUBECTL" >/dev/null || fail TOOL_MISSING 'kubectl is required'
 command -v perl >/dev/null || fail TOOL_MISSING 'Perl with JSON::PP is required'
 perl -MJSON::PP -e 1 2>/dev/null || fail TOOL_MISSING 'Perl JSON::PP is required'
 [[ -f "$HELPER" && -f "$ROOT/scripts/check-certissuer-app-socket.pl" && -f "$ROOT/scripts/check-certissuer-app-managed.pl" ]] || fail TOOL_MISSING 'CertIssuer probe helper is missing'
@@ -35,7 +39,7 @@ trap 'rm -rf "$TMP"' EXIT
 run_probe() {
   local stage="$1" status
   shift
-  if RESULT="$(perl "$HELPER" bounded "$TIMEOUT_SECONDS" kubectl --kubeconfig "$KUBECONFIG_PATH" \
+  if RESULT="$(perl "$HELPER" bounded "$TIMEOUT_SECONDS" "$KUBECTL" --kubeconfig "$KUBECONFIG_PATH" \
     --request-timeout="${TIMEOUT_SECONDS}s" -n "$ACCOUNT_NAMESPACE" "$@" 2>"$TMP/stderr")"; then
     return 0
   else
@@ -53,7 +57,11 @@ SOCKET="$RESULT"
 # The public request must connect directly to its explicit public origin. The
 # managed socket may target an internal issuer and cannot qualify that route.
 ANONYMOUS_CONTAINER=app
-if [[ -n "$SOCKET" && -n "$PUBLIC_HOST" ]]; then
+if [[ "$MANAGED" == true ]]; then
+  [[ "$SOCKET" == /run/account-pki/private/controller.sock ]] || fail CONFIG_INVALID 'original Account Manager socket required'
+  MODE=socket
+  run_probe socket exec -i "$POD" -c app -- perl - "certissuer.$STACK-video-cloud.svc:18445" <"$ROOT/scripts/check-certissuer-app-socket.pl"
+elif [[ -n "$SOCKET" && -n "$PUBLIC_HOST" ]]; then
   MODE=tls
   ANONYMOUS_CONTAINER=pkimanagement
   run_probe managed-tls exec -i "$POD" -c pkimanagement -- perl - "$PUBLIC_HOST" "$SOCKET" "$ENVIRONMENT" \
