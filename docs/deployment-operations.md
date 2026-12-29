@@ -4953,21 +4953,64 @@ firmware release, provision the approved staging Ed25519 public key map in
 `VIDEO_CLOUD_OTA_TRUSTED_MANIFEST_KEYS_JSON`. An empty map rejects release
 finalization. Do not import a dev signing key.
 
-After accepted creation and consumer ACK verification, use the durable
-reviewed CLI outside the SecretStore and staging's pinned helper image and
-revision. Install only for the new generation on the designated macOS host.
+For both dev and staging, install the independent 15-minute watchdog on
+the designated logged-in Mac before fresh Create qualification. Use a
+durable reviewed CLI outside the SecretStore. Select just one environment.
+An already installed agent must point at the updated CLI. Verify the
+selected label and a recent environment-bound heartbeat. The installer
+does not replace an existing plist.
+
+```bash
+"$CLI" deployment crl-schedule install-watch --environment staging
+launchctl print "gui/$(id -u)/com.rtk-cloud.crl-watch.staging"
+```
+
+Fresh qualification and admission check the agent before allocation.
+During Create the independent watch follows the original execution owner
+even while the CLI is stopped. Before Device activation the agent must
+observe that plan. The controller in the selected release must emit
+`device_crl_scan` results. At READY the controller receives the original
+Device ID and certificate fingerprint. Only ACTIVE permits renewal. The
+next stage requires a current successful scan and independently verified
+signed CRL. A stale scan, wrong identity, unavailable registry or remaining
+lifetime of 24 hours or less warrants investigation. Check the latest
+incident and worker log before considering a same-issuer recovery.
+Never replay bootstrap or replace the release of an interrupted generation.
+For an older unpinned release at the original application recovery
+checkpoint, use the generation-bound bridge only after inspecting the
+original journal and matching the Controller UID and image. The independent
+watchdog cannot repair a CRL. Use the original workspace and exact published
+helper digest and revision for the selected environment.
+
+```sh
+"$CLI" deployment renew-crls --environment "$ENV" --workspace "$WORKSPACE" \
+  --create-device-plan "$CREATE_PLAN_SHA256" --execute --recover \
+  --confirm "video-cloud-$ENV" --image "$IMAGE" --helper-revision "$REVISION" --timeout 6m
+```
+
+Check the signed result and both native ACKs. Register the same arguments
+as the private user LaunchAgent `com.rtk-cloud.crl-create-device.<env>`
+at 15-minute intervals with RunAtLoad and umask 077. Use the durable CLI
+and public identifiers only. Verify a second tick keeps the same CRL when
+more than 24 hours remain. The watchdog checks the loaded label and alerts
+after 45 minutes without a successful tick, or immediately on invalid
+authority, CRL, or missing acknowledgments. Both agents require a running
+logged-in operator session. Never re-enable a retired generation's agent.
+Remove the bridge from launchd when leaving the supported checkpoint and
+verify the native controller takes over. The bridge refuses subsequent
+generations and refuses to replace a workload or repair its permissions.
+
+After accepted creation and consumer ACK verification, use staging's
+pinned helper image and revision to enable the hourly maintenance runner.
+The independent agent switches to normal scheduler checks when Create
+ends. Missing normal scheduler or Doctor evidence will alert until the
+first successful tick. Verify the initial Root digests or completed
+journals and the daily Doctor report.
 
 ```bash
 "$CLI" deployment pki-doctor --environment staging --workspace "$WORKSPACE"
 "$CLI" deployment crl-schedule install --environment staging --use-installed-binary \
   --confirm video-cloud-staging --workspace "$WORKSPACE" --image "$IMAGE" --helper-revision "$REVISION"
-```
-
-Wait for the first successful tick and inspect the staging schedule result,
-initial Root digests or completed journals and daily Doctor report. Then run
-
-```bash
-"$CLI" deployment crl-schedule install-watch --environment staging
 "$CLI" deployment crl-schedule watch --environment staging
 ```
 

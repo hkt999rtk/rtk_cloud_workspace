@@ -77,11 +77,13 @@ type watchedIssuer struct {
 }
 
 type watchReport struct {
-	Checked  time.Time `json:"checked_at"`
-	Issues   []string  `json:"issues"`
-	Roots    int       `json:"roots"`
-	Earliest time.Time `json:"earliest_expiry"`
-	Notified time.Time `json:"last_notified,omitempty"`
+	WatchEnvironment string    `json:"watch_environment,omitempty"`
+	CreatePlan       string    `json:"create_plan,omitempty"`
+	Checked          time.Time `json:"checked_at"`
+	Issues           []string  `json:"issues"`
+	Roots            int       `json:"roots"`
+	Earliest         time.Time `json:"earliest_expiry"`
+	Notified         time.Time `json:"last_notified,omitempty"`
 }
 
 func checkWatch(store secretStore, now time.Time, loaded bool, raw []byte) watchReport {
@@ -184,13 +186,14 @@ func crlScheduleIdle(store secretStore, now time.Time, raw []byte) bool {
 }
 
 func publishWatch(store secretStore, r watchReport, send func(string) error) error {
+	r.WatchEnvironment = store.Environment
 	var prior watchReport
 	_ = maintenanceRead(store, watchPath, &prior)
 	r.Notified = prior.Notified
 	if !slices.Equal(prior.Issues, r.Issues) || len(r.Issues) > 0 && (r.Checked.Sub(prior.Notified) >= time.Hour || prior.Notified.After(r.Checked)) {
 		msg := strings.Join(r.Issues, ", ")
 		if msg == "" {
-			msg = "已恢復正常，四組 Root CRL 與續期排程檢查通過。"
+			msg = "本次 CRL 監控檢查已恢復正常。"
 		}
 		if err := send(msg); err != nil {
 			r.Notified = time.Time{}
@@ -240,12 +243,21 @@ func runCRLWatch(action, environment string, command func(context.Context, strin
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	loaded := command(ctx, "/bin/launchctl", "print", gui+"/com.rtk-cloud.crl."+environment).Run() == nil
-	var raw []byte
 	cfg := deploymentConfig{Environment: environment, Values: map[string]string{"CLOUD_STACK_NAME": "video-cloud-" + environment}}
-	if runtime, e := openCRLMaintenanceRuntime(cfg, 45*time.Second); e == nil {
-		raw, _ = runtime.watchRegistry(ctx)
+	runtime, _ := openCRLMaintenanceRuntime(cfg, 45*time.Second)
+	var report watchReport
+	if e, err := createWatchOwner(store); err != nil {
+		report = watchReport{Checked: time.Now().UTC(), Issues: []string{"create-owner-invalid"}}
+	} else if e != nil {
+		report = createDeviceWatch(ctx, e, runtime, time.Now().UTC())
+	} else {
+		var raw []byte
+		if runtime != nil {
+			raw, _ = runtime.watchRegistry(ctx)
+		}
+		report = checkWatch(store, time.Now().UTC(), loaded, raw)
 	}
-	return publishWatch(store, checkWatch(store, time.Now().UTC(), loaded, raw), func(msg string) error {
+	return publishWatch(store, report, func(msg string) error {
 		alert, stop := context.WithTimeout(context.Background(), 10*time.Second)
 		defer stop()
 		// Only locally defined issue codes may reach the notification.

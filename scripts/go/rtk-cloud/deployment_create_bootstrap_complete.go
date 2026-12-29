@@ -169,6 +169,12 @@ func completeEnvironmentCreateBootstrap(ctx context.Context, cfg deploymentConfi
 		device = r.AppTrustRecovery.Device
 		applications, err = configureEnvironmentCreateDeviceConsumers(cfg, p, r.AppTrustRecovery.DeviceReady, applications)
 	} else {
+		earlyDevice := supportsPKIMaintenance(cfg.Environment)
+		if earlyDevice {
+			if err := requireCreateDeviceWatch(ctx, runtime.Execution); err != nil {
+				return empty, err
+			}
+		}
 		device, err = executeEnvironmentCreateDeviceRoot(ctx, cfg, p, store, operator, runtime, apply, func(root environmentCreateRegisteredIssuer) error {
 			updated, err := configureEnvironmentCreateDeviceConsumers(cfg, p, root, applications)
 			if err != nil {
@@ -176,13 +182,51 @@ func completeEnvironmentCreateBootstrap(ctx context.Context, cfg deploymentConfi
 			}
 			applications = updated
 			if r := runtime.ServiceSessionRecovery; r != nil && r.DeviceTrustRecovery != nil {
-				return executeDeviceTrustForward(ctx, runtime, apply)
+				err = executeDeviceTrustForward(ctx, runtime, apply)
+			} else {
+				err = apply(ctx, "device-root-trust", environmentCreateApplicationDefinitionsFor(applications, "video-cloud-api-pki", "mqtt-pki"))
 			}
-			return apply(ctx, "device-root-trust", environmentCreateApplicationDefinitionsFor(applications, "video-cloud-api-pki", "mqtt-pki"))
+			if err != nil || !earlyDevice {
+				return err
+			}
+			// Arm the minute loop while the Root is still READY. The native
+			// fixed-trust worker cannot rotate it until the ACTIVE transition.
+			runtime.InitialListeners, err = pinCreateDeviceController(cfg, p, root, runtime.InitialListeners)
+			if err != nil {
+				return err
+			}
+			prepared, err := renderEnvironmentCreatePreparedOpenBaoConsumers(ctx, cfg, p, runtime, service, roots["openbao_tls"], intermediates["openbao_tls"])
+			if err != nil {
+				return err
+			}
+			for _, d := range prepared {
+				if deploymentplan.ID(d.Object) == "Deployment/"+p.Stack+"-video-cloud/pki-controller" && createDeviceControllerMatches(d.Object, root) {
+					d.Dependencies = nil
+					return apply(ctx, "device-crl-controller", []deploymentplan.Definition{d})
+				}
+			}
+			return environmentCreateBootstrapBlocker("prepared controller lost Device CRL identity")
 		})
 	}
 	if err != nil {
 		return empty, err
+	}
+	if supportsPKIMaintenance(cfg.Environment) {
+		// Carry pins forward on recovery without replaying any accepted stage.
+		runtime.InitialListeners, err = pinCreateDeviceController(cfg, p, device, runtime.InitialListeners)
+		if err != nil {
+			return empty, err
+		}
+		recovery := runtime.ServiceSessionRecovery
+		early := createOpenBaoACKCompletionEntry(runtime.Execution.Journal, "kubernetes/device-crl-controller")
+		if early != nil || recovery == nil || recovery.AppTrustRecovery == nil {
+			if early == nil || early.State != "completed" || early.CompletedAt.IsZero() || len(early.Receipt) == 0 {
+				return empty, environmentCreateBootstrapBlocker("missing accepted Device CRL controller stage")
+			}
+			if err := waitCreateDeviceScan(ctx, &maintenanceRuntime{cfg: cfg, store: store, backend: runtime.Backend}, device); err != nil {
+				return empty, err
+			}
+		}
 	}
 	roots["device"] = device
 	var appRoot, appIntermediate environmentCreateRegisteredIssuer
@@ -535,7 +579,7 @@ func configureEnvironmentCreateFinalIssuer(p environmentCreateBootstrapPlan, roo
 		container := deploymentplan.Map(certIssuerObjectList(environmentPKIPod(object)["containers"])[0])
 		settings := map[string]string{"PKI_DEVICE_ROOT_ID": roots["device"].ID, "PKI_DEVICE_ROOT_SHA256": roots["device"].RootFingerprint, "PKI_FIXED_DEVICE_ROOT_TRUST": "false", "PKI_APP_CRL_WORKER_ENABLED": "true", "PKI_SERVER_CRL_DOMAIN": "service,mqtt,openbao_tls"}
 		if name == "pki-controller" {
-			settings["PKI_FIXED_DEVICE_ROOT_TRUST"] = "true"
+			maps.Copy(settings, deviceControllerPins(roots["device"]))
 		}
 		if name == "certissuer" {
 			pod := environmentPKIPod(object)

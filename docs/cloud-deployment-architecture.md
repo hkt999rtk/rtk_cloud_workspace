@@ -3559,7 +3559,31 @@ watchdogs check the exit code and completion time (26 hours maximum).
 Older installations without a Doctor result contract keep their existing checks.
 A failed diagnostic cannot replay CRL maintenance or change its exit status.
 
-### Independent dev CRL alerts
+### Independent dev and staging CRL alerts
+
+During an incomplete Create, the watchdog reads the private execution
+owner and original journal without taking the deployment lock. It binds
+the canonical kubeconfig digest to the provider receipt and the public
+`deployment/create/<plan>/bootstrap/device/root-active.json` to the
+original Device receipt. It checks the single current controller rollout,
+pinned identity, latest scan within five minutes and a signed registry CRL
+with more than 24 hours remaining. The independent agent cannot sign.
+The native controller starts with fixed trust before activation. Its
+one-minute scan renews only the pinned ACTIVE Device Root at 24 hours
+remaining. A missing predecessor blocks the fixed worker. The early
+`device-crl-controller` stage is additive for new ceremonies. Historical
+Create stages and deployment ACKs are never rewritten by these checks.
+During legacy application recovery only, an unpinned Controller can use
+a separate generation-bound Device renewal agent. It authenticates the
+original accepted transport plan, Controller UID and image, custody owners
+and both Device consumers. Under the original Create fence and Kubernetes
+Lease, it reuses the published helper with the original projected OpenBao
+identity and only the pinned active transport CA. It verifies publication,
+installation and both ACKs before recording
+`deployment/crl/watch/device-tick.json`. Healthy ticks only read current
+state and update the heartbeat. The independent watchdog checks that
+heartbeat against the current registry, Controller and loaded agent.
+After Create completes the regular scheduler and Doctor checks apply.
 
 For dev and staging the separate macOS agent `com.rtk-cloud.crl-watch.<environment>` runs a
 permanently installed binary every 15 minutes and at load. It consults

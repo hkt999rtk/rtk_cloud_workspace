@@ -84,7 +84,11 @@ func (r *maintenanceRuntime) recoverOnline(ctx context.Context, inventory crlMai
 					return err
 				}
 			}
-			helper, err = newCRLMaintenanceOnlineHelper(ctx, r.cfg, r.kubeconfig, r.image)
+			if r.device != nil {
+				helper, err = newCRLMaintenanceHelperWithManifest(ctx, r.cfg, r.kubeconfig, r.image, r.device.manifest)
+			} else {
+				helper, err = newCRLMaintenanceOnlineHelper(ctx, r.cfg, r.kubeconfig, r.image)
+			}
 			if err != nil {
 				return err
 			}
@@ -94,7 +98,11 @@ func (r *maintenanceRuntime) recoverOnline(ctx context.Context, inventory crlMai
 		if err := maintenanceWrite(r.store, path, evidence); err != nil {
 			return err
 		}
-		if _, err := helper.Run(ctx, args, nil); err != nil {
+		var public map[string][]byte
+		if r.device != nil {
+			public = map[string][]byte{"transport.pem": []byte(r.device.CA.Certificate)}
+		}
+		if _, err := helper.Run(ctx, args, public); err != nil {
 			return fmt.Errorf("online CRL %s qualification: %w", issuer.ID, err)
 		}
 		if err := r.lease.Check(ctx); err != nil {
