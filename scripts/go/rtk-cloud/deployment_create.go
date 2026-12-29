@@ -182,6 +182,11 @@ func qualifyEnvironmentCreatePlanForCheckpoint(ctx context.Context, cfg deployme
 			if err := qualifyCreateAppPKI(cfg, plan.Bootstrap); err != nil {
 				return err
 			}
+			if original == nil {
+				if err := checkCreateWatchAgent(ctx, store, createWatchLoaded); err != nil {
+					return err
+				}
+			}
 			if original != nil && original.applicationResume != nil {
 				if err := original.applicationResume.prepare(ctx, cfg, plan, operator, original, ""); err != nil {
 					return err
@@ -276,6 +281,9 @@ func runUnifiedFreshEnvironmentDeployment(ctx context.Context, cfg deploymentCon
 		if err := runEnvironmentProgress(ctx, out, "deployment.create.target", func(ctx context.Context) error {
 			return checkEnvironmentCreateAbsence(ctx, cfg, store)
 		}); err != nil {
+			return emitEnvironmentCreateFailure(out, diagnostics, o, report, err)
+		}
+		if err := checkCreateWatchAgent(ctx, store, createWatchLoaded); err != nil {
 			return emitEnvironmentCreateFailure(out, diagnostics, o, report, err)
 		}
 		admitted := time.Now().UTC()

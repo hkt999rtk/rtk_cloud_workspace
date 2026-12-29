@@ -112,7 +112,8 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	image := fs.String("image", "", "optional exact formal CI helper image digest")
 	helperRevision := fs.String("helper-revision", "", "pinned native helper source commit, independent of checkout updates")
 	timeout := fs.Duration("timeout", 15*time.Minute, "one bounded caller deadline for inspection, recovery and verification")
-	fs.Bool("status", false, "read-only current inventory and renewal status (default)")
+	devicePlan := fs.String("create-device-plan", "", "maintain only the original Device Root at a legacy Create checkpoint")
+	status := fs.Bool("status", false, "read-only current inventory and renewal status (default)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -121,6 +122,15 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	}
 	if fs.NArg() != 0 || (*environment != "dev" && *environment != "staging" && *environment != "prod") {
 		return errors.New("--environment dev|staging|prod is required; positional arguments are not accepted")
+	}
+	var deviceSelected bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "create-device-plan" {
+			deviceSelected = true
+		}
+	})
+	if deviceSelected && (*status || *scheduled || !supportsPKIMaintenance(*environment) || !environmentPreflightDigest.MatchString(*devicePlan) || !*execute || !*recoverExpired || *resumePublished != "" || *verifyInstalled || !crlScheduleImage.MatchString(*image) || !deploymentUpgradeSHA.MatchString(*helperRevision)) {
+		return errors.New("Create Device maintenance requires an explicit dev or staging plan and pinned recovery")
 	}
 	if *timeout <= 0 {
 		return errors.New("--timeout must be positive")
@@ -147,6 +157,11 @@ func runCRLMaintenanceCLI(parent context.Context, args []string, out, diagnostic
 	r, err := openCRLMaintenanceRuntime(cfg, *timeout)
 	if err != nil {
 		return err
+	}
+	if *devicePlan != "" {
+		ctx, stop := context.WithTimeout(parent, *timeout)
+		defer stop()
+		return r.runDeviceTick(ctx, *devicePlan, *image, *helperRevision, out, diagnostics)
 	}
 	if *scheduled {
 		ctx, stop := context.WithTimeout(parent, *timeout)
@@ -312,6 +327,9 @@ func runConfiguredCRLMaintenance(parent context.Context, r *maintenanceRuntime, 
 		return err
 	}
 	r.ensureImage = func(ctx context.Context) (string, error) { return maintenanceImage(ctx, cfg, image, helperRevision) }
+	if r.device != nil {
+		return r.renewDevice(ctx)
+	}
 	options := crlMaintenanceOptions{Environment: cfg.Environment, Execute: execute, Recover: recoverExpired, ResumePublished: r.resumePublished, RenewBefore: r.renewBefore, ClusterSHA: environmentPreflightBytesSHA256(backend.KubeconfigContent), Now: time.Now}
 	deps := crlMaintenanceDependencies{Observe: func(ctx context.Context) (inventory crlMaintenanceInventory, result error) {
 		result = runEnvironmentProgress(ctx, diagnostics, "deployment.crl.inspect", func(ctx context.Context) error {

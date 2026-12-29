@@ -14,6 +14,9 @@ func (r *maintenanceRuntime) acquireMaintenanceExecution(ctx context.Context, pl
 	if err := r.bindMaintenanceCreate(); err != nil {
 		return err
 	}
+	if r.device != nil && (r.createExecution == nil || r.createExecution.Journal.PlanSHA256 != r.device.Plan || !legacyDeviceCheckpoint(r.createExecution)) {
+		return errors.New("original Device maintenance checkpoint changed")
+	}
 	if e := r.createExecution; e != nil {
 		plan.CreateParentSHA256 = e.Journal.PlanSHA256
 		if err := checkCreateRootCRLLeaseAvailable(ctx, e, r.backend, plan); err != nil {

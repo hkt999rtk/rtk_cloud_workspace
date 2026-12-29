@@ -14,6 +14,7 @@ import (
 )
 
 type maintenanceRuntime struct {
+	device              *deviceBridge
 	cfg                 deploymentConfig
 	store               secretStore
 	backend             environmentKubernetesBackend
@@ -59,6 +60,9 @@ func (r *maintenanceRuntime) observe(ctx context.Context) (crlMaintenanceInvento
 	}
 	known := map[string]environmentCreateRegisteredIssuer{}
 	for _, doc := range docs {
+		if r.device != nil && (doc["trust_domain"] != "device" || doc["kind"] != "root") {
+			continue
+		}
 		issuer, err := environmentCreateRegisteredIssuerFromMap(doc, deploymentplan.String(doc["certificate_fingerprint_sha256"]))
 		if err != nil {
 			return out, err
@@ -117,6 +121,9 @@ func (r *maintenanceRuntime) observe(ctx context.Context) (crlMaintenanceInvento
 			for _, ev := range certIssuerObjectList(c["env"]) {
 				e := deploymentplan.Map(ev)
 				setting := deploymentplan.String(e["name"])
+				if r.device != nil && !deviceManifest(r.cfg, ns, meta, container, setting) {
+					continue
+				}
 				if !strings.HasSuffix(setting, "_CRL_MANIFEST") {
 					if value := deploymentplan.String(e["value"]); strings.HasPrefix(value, "/") && (strings.HasSuffix(setting, "_CRL") || strings.HasSuffix(setting, "_CRL_BUNDLE")) {
 						projection, err := r.publicProjection(ctx, pod, c, value, known)
@@ -299,7 +306,7 @@ func (r *maintenanceRuntime) install(ctx context.Context, c crlMaintenanceConsum
 		return installFailure(err)
 	}
 	if !access.Writable {
-		if r.pendingApplicationCreate() {
+		if r.device != nil || r.pendingApplicationCreate() {
 			return maintenanceCRLConsumerFailure(c, "writer repair would change a journal-owned workload", "CRL_CREATE_WRITER_REPAIR_BLOCKED", nil)
 		}
 		repair, err := r.qualifyWriterRepair(ctx, c, access)
@@ -426,7 +433,7 @@ func (r *maintenanceRuntime) converge(ctx context.Context, inventory crlMaintena
 	if len(inventory.Consumers) == 0 {
 		return errors.New("no actual native CRL consumers discovered")
 	}
-	if !r.verifyInstalled {
+	if !r.verifyInstalled && r.device == nil {
 		// Independent local roots break the provider transport-expiry cycle first.
 		// KV readers wait for native online recovery and local provider installation.
 		// Online issuers remain under their original provider; never mint keys here.
