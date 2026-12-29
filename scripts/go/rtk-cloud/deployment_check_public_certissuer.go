@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -98,16 +99,41 @@ func validateRequiredCertIssuerPublicIngress(stack, host string, port int, ingre
 	return nil
 }
 
-var deploymentCertIssuerProbeCode = regexp.MustCompile(`FAIL \[([A-Z_]+)\]`)
+var deploymentCertIssuerProbeCode = regexp.MustCompile(`(?m)^FAIL \[([A-Z][A-Z0-9_]{0,63})\]: (?:(HTTP ([1-5][0-9]{2})(?: code=[a-zA-Z][a-zA-Z0-9_.-]{0,63})?)(?:[ \r\n]|$))?`)
 var deploymentCertIssuerProbeTimeoutStage = regexp.MustCompile(`(?m)^FAIL \[PROBE_TIMEOUT\]: (pod-list|socket-detection|managed-tls|socket|tls|anonymous) probe exceeded its time limit\r?$`)
 
 // The probe uses the AM Pod's original identity, including the managed owner
 // when the app uses a private socket. It connects to the explicit public origin;
 // keys stay in the Pod and both calls are incomplete, non-issuing requests.
 func runDeploymentCertIssuerPublicProbe(ctx context.Context, workspace, environment, configRoot, kubeconfig, host string) error {
+	if host == "" {
+		return errors.New("public CertIssuer host is required")
+	}
+	_, err := runDeploymentCertIssuerProbe(ctx, workspace, environment, configRoot, kubeconfig, host)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+
+// Only Create uses an empty host to require the managed internal socket.
+// A public request must additionally prove anonymous denial.
+func runDeploymentCertIssuerProbe(ctx context.Context, workspace, environment, configRoot, kubeconfig, host string) (int, *deploymentRuntimeError) {
+	args := []string{filepath.Join(workspace, "scripts", "check-certissuer-app-mtls.sh"), environment}
+	label, code := "public CertIssuer", "CERTISSUER_PUBLIC_PROBE_FAILED"
+	pass := "PASS: public CertIssuer mTLS validation and anonymous TLS denial verified"
+	detail := "public CertIssuer authenticated mTLS and anonymous-denial qualification failed"
+	if host == "" {
+		args = append(args, "--managed")
+		label, code = "managed CertIssuer", "CERTISSUER_MANAGED_PROBE_FAILED"
+		pass = "PASS: managed CertIssuer socket request reached authenticated request validation"
+		detail = "Account Manager to CertIssuer managed mTLS validation failed"
+	} else {
+		args = append(args, "--public-host", host)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "bash", filepath.Join(workspace, "scripts", "check-certissuer-app-mtls.sh"), environment, "--public-host", host)
+	cmd := exec.CommandContext(ctx, "bash", args...)
 	cmd.Env = append(os.Environ(), "RTK_CLOUD_CONFIG_ROOT="+configRoot, "RTK_CLOUD_KUBECONFIG="+kubeconfig, "RTK_CERTISSUER_CHECK_TIMEOUT_SECONDS=20")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM) }
@@ -115,22 +141,25 @@ func runDeploymentCertIssuerPublicProbe(ctx context.Context, workspace, environm
 	raw, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() != nil {
-			return &deploymentRuntimeError{"CHECK_TIMEOUT", "public CertIssuer probe exceeded its deadline or was cancelled"}
+			return 0, &deploymentRuntimeError{"CHECK_TIMEOUT", label + " probe exceeded its deadline or was cancelled"}
 		}
-		code := "CERTISSUER_PUBLIC_PROBE_FAILED"
-		if match := deploymentCertIssuerProbeCode.FindSubmatch(raw); len(match) == 2 {
+		status := 0
+		if match := deploymentCertIssuerProbeCode.FindSubmatch(raw); len(match) == 4 {
 			code = string(match[1])
+			if len(match[2]) > 0 {
+				detail += " " + string(match[2])
+				status, _ = strconv.Atoi(string(match[3]))
+			}
 		}
-		detail := "public CertIssuer authenticated mTLS and anonymous-denial qualification failed"
 		if code == "PROBE_TIMEOUT" {
 			if match := deploymentCertIssuerProbeTimeoutStage.FindSubmatch(raw); len(match) == 2 {
 				detail += " at " + string(match[1])
 			}
 		}
-		return &deploymentRuntimeError{code, detail}
+		return status, &deploymentRuntimeError{code, detail}
 	}
-	if !regexp.MustCompile(`(?m)^PASS: public CertIssuer mTLS validation and anonymous TLS denial verified$`).Match(raw) {
-		return errors.New("public CertIssuer probe returned no complete qualification result")
+	if !regexp.MustCompile(`(?m)^` + regexp.QuoteMeta(pass) + `$`).Match(raw) {
+		return 0, &deploymentRuntimeError{code, label + " probe returned no complete qualification result"}
 	}
-	return nil
+	return 0, nil
 }

@@ -179,6 +179,9 @@ func qualifyEnvironmentCreatePlanForCheckpoint(ctx context.Context, cfg deployme
 			return qualifyEnvironmentCreateProviders(ctx, cfg, plan.Provider, operator)
 		}},
 		{"deployment.create.bootstrap", func(ctx context.Context) error {
+			if err := qualifyCreateAppPKI(cfg, plan.Bootstrap); err != nil {
+				return err
+			}
 			if original != nil && original.applicationResume != nil {
 				if err := original.applicationResume.prepare(ctx, cfg, plan, operator, original, ""); err != nil {
 					return err
@@ -370,6 +373,7 @@ func emitEnvironmentCreateFailure(out, diagnostics io.Writer, o unifiedDeploymen
 	if errors.As(err, &blocker) {
 		row.ID, row.Cause, row.Next = blocker.ID, blocker.Cause, blocker.Next
 		row.Resource = safeDeploymentDiagnosticResource(blocker.Resource)
+		row.HTTPStatus = blocker.HTTPStatus
 	}
 	var native *environmentCreateProviderHTTPError
 	if errors.As(err, &native) {

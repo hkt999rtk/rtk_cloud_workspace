@@ -3,6 +3,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+# Recovery can pin RTK_CLOUD_WORKSPACE to an older release. Use the probe
+# shipped with this checker, independently of the immutable release inputs.
+export RTK_CLOUD_DEPLOY_CHECKER_ROOT="$ROOT"
 
 # Compiler output only: environment data remains in the environment SecretStore.
 # Execute the native CLI because go run converts its exit code 2 into 1.
