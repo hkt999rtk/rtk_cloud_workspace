@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
@@ -18,6 +19,8 @@ import (
 const deviceTickPath = "deployment/crl/watch/device-tick.json"
 
 type deviceTick struct {
+	Origin                                              deviceOrigin
+	Native                                              bool
 	Environment, Plan, UID, Issuer, Pin, Digest, Number string
 	Checked, NextUpdate                                 time.Time
 }
@@ -27,43 +30,81 @@ type deviceBridge struct {
 	CA          environmentCreateRegisteredIssuer
 }
 
-func legacyDeviceCheckpoint(e *environmentCreateExecution) bool {
-	if e == nil || !e.Journal.CompletedAt.IsZero() || !applicationRecoveryCheckpoint(e.Journal) {
-		return false
-	}
-	for _, x := range e.Journal.Entries {
-		if x.Key == "kubernetes/device-crl-controller" {
-			return false
-		}
-	}
-	return true
-}
-
-// Only the frozen, unpinned controller at the accepted transport checkpoint
-// may use this bridge. A later or partially pinned controller is never adopted.
+// A continuation can legitimately change the transport. Only follow an
+// accepted successor of the original UID, never an inferred live template.
 func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmentCreateExecution, image string) (deploymentplan.Object, error) {
 	const stage = "kubernetes/transport-managed-hosts"
+	id := "Deployment/" + e.Journal.Stack + "-video-cloud/pki-controller"
+	bad := errors.New("device-controller-ownership-or-configuration-changed")
 	p, j, err := managedTransportPostAcceptedStage(e.Store, e, stage)
 	if err != nil {
 		return nil, err
 	}
-	id := "Deployment/" + e.Journal.Stack + "-video-cloud/pki-controller"
+	uid := j.Owners[id]
+	if uid == "" {
+		return nil, bad
+	}
 	d, err := r.read(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+	if deploymentplan.ID(d) != id || deploymentplan.Map(d["metadata"])["uid"] != uid {
+		return nil, bad
+	}
+	// A pinned controller is observation-only. The caller verifies its exact
+	// identity, last successful scan, signed CRL and both ACKs before standing by.
+	root, err := originalDeviceRoot(e, r)
+	if err != nil {
+		return nil, err
+	}
+	native := createDeviceControllerMatches(d, root)
+	if !native && !legacyDeviceControllerMatches(d, e.Journal.Environment, image) {
+		return nil, bad
+	}
+	for i := len(e.Journal.Entries) - 1; i >= 0; i-- {
+		x := e.Journal.Entries[i]
+		if x.Key == stage {
+			break
+		}
+		if !strings.HasPrefix(x.Key, "kubernetes/") || x.State != "completed" {
+			continue
+		}
+		owners := deploymentplan.Map(jsonRawObject(x.Receipt)["owners"])
+		if _, ok := owners[id]; !ok {
+			continue
+		}
+		p, j, err = managedTransportPostAcceptedStage(e.Store, e, x.Key)
+		if err != nil || j.Owners[id] != uid {
+			return nil, bad
+		}
+		break
+	}
 	for _, v := range p.Resources {
-		if v.ID == id && j.Owners[id] != "" && deploymentplan.Map(d["metadata"])["uid"] == j.Owners[id] && deploymentplan.Matches(v.Desired, d) && legacyDeviceControllerMatches(d, e.Journal.Environment, image) {
+		if v.ID != id {
+			continue
+		}
+		desired := v.Desired
+		if native {
+			// Only add the three verified pins to an accepted recipe. A valid
+			// digest in the live Pod alone does not identify an admitted image.
+			desired = deploymentplan.Clone(desired)
+			c := managedNamedField(environmentPKIPod(desired)["containers"], "pki-controller")
+			if c == nil || !crlScheduleImage.MatchString(deploymentplan.String(c["image"])) {
+				return nil, bad
+			}
+			c["env"] = mergeEnvironmentNamedFields(c["env"], environmentCreateEnv(deviceControllerPins(root)))
+		}
+		if deploymentplan.Matches(desired, d) {
 			return d, nil
 		}
 	}
-	return nil, errors.New("device-controller-ownership-or-configuration-changed")
+	return nil, bad
 }
 
 func legacyDeviceControllerMatches(d deploymentplan.Object, env, image string) bool {
 	spec := environmentPKIPod(d)
 	c := managedNamedField(spec["containers"], "pki-controller")
-	if spec["serviceAccountName"] != "pki-controller" || len(certIssuerObjectList(spec["containers"])) != 1 || mqttFoundationEnv(c, "PKI_ENVIRONMENT") != env || image != "" && c["image"] != image || deploymentplan.Map(d["metadata"])["deletionTimestamp"] != nil || deploymentplan.Map(d["spec"])["replicas"] != float64(1) || deploymentplan.Map(d["spec"])["paused"] == true || !retainedSnapshotReady(d) {
+	if c["envFrom"] != nil || spec["serviceAccountName"] != "pki-controller" || len(certIssuerObjectList(spec["containers"])) != 1 || mqttFoundationEnv(c, "PKI_ENVIRONMENT") != env || image != "" && c["image"] != image || deploymentplan.Map(d["metadata"])["deletionTimestamp"] != nil || deploymentplan.Map(d["spec"])["replicas"] != float64(1) || deploymentplan.Map(d["spec"])["paused"] == true || !retainedSnapshotReady(d) {
 		return false
 	}
 	for _, v := range certIssuerObjectList(c["env"]) {
@@ -106,12 +147,25 @@ func (r *maintenanceRuntime) deviceACKs(ctx context.Context, c createRootCRLReco
 	return err == nil && slices.Contains(a[c.IssuerID], "video-cloud-api") && slices.Contains(a[c.IssuerID], "pkibroker")
 }
 
+func deviceAgent(env string) string {
+	return fmt.Sprintf("gui/%d/com.rtk-cloud.crl-create-device.%s", os.Getuid(), env)
+}
 func (r *maintenanceRuntime) checkDeviceTick(ctx context.Context, e *environmentCreateExecution, root environmentCreateRegisteredIssuer, c createRootCRLRecord, t deviceTick, now time.Time) error {
 	d, err := r.deviceController(ctx, e, "")
 	if err != nil {
 		return errors.New("device-original-controller-unverified")
 	}
-	if !t.matches(e, root, d, c) || t.Checked.After(now) || now.Sub(t.Checked) >= 45*time.Minute || !createWatchLoaded(ctx, fmt.Sprintf("gui/%d/com.rtk-cloud.crl-create-device.%s", os.Getuid(), r.cfg.Environment)) {
+	if createDeviceControllerMatches(d, root) {
+		if t.UID != deploymentplan.Map(d["metadata"])["uid"] || t.Issuer != root.ID || t.Pin != root.RootFingerprint || t.Environment != root.Environment {
+			return errors.New("device-native-owner-changed")
+		}
+		return r.nativeDeviceReady(ctx, d, root, c, now)
+	}
+	loaded := r.agentLoaded
+	if loaded == nil {
+		loaded = createWatchLoaded
+	}
+	if t.Native || !t.matches(e, root, d, c) || t.Checked.After(now) || now.Sub(t.Checked) >= 45*time.Minute || !loaded(ctx, deviceAgent(r.cfg.Environment)) {
 		return errors.New("device-renewal-missing-failed-or-stale")
 	}
 	if !r.deviceACKs(ctx, c) {
@@ -125,9 +179,9 @@ func (t deviceTick) matches(e *environmentCreateExecution, root environmentCreat
 }
 
 func (r *maintenanceRuntime) runDeviceTick(ctx context.Context, plan, image, revision string, out, diagnostics io.Writer) error {
-	e, err := createWatchOwner(r.store)
-	if err != nil || !legacyDeviceCheckpoint(e) || e.Journal.PlanSHA256 != plan {
-		return errors.New("original legacy Device checkpoint required")
+	e, err := r.deviceOwner(plan)
+	if err != nil {
+		return err
 	}
 	root, err := originalDeviceRoot(e, r)
 	if err != nil {
@@ -137,10 +191,33 @@ func (r *maintenanceRuntime) runDeviceTick(ctx context.Context, plan, image, rev
 	if err != nil {
 		return err
 	}
-	var tick deviceTick
-	c, issues := readDeviceCRL(ctx, r, root, time.Now().UTC())
-	if len(issues) != 0 || maintenanceRead(r.store, deviceTickPath, &tick) != nil || !tick.matches(e, root, d, c) || !r.deviceACKs(ctx, c) {
-		b := &deviceBridge{deviceTick: deviceTick{Environment: root.Environment, Plan: plan, Issuer: root.ID, Pin: root.RootFingerprint, UID: deploymentplan.String(deploymentplan.Map(d["metadata"])["uid"])}, Image: image, Spec: deploymentplan.Digest(d["spec"])}
+	var prior deviceTick
+	have := maintenanceRead(r.store, deviceTickPath, &prior) == nil && prior.Plan == plan
+	uid := deploymentplan.String(deploymentplan.Map(d["metadata"])["uid"])
+	origin := devicePrefix(e, len(e.Journal.Entries))
+	if have {
+		if prior.Environment != root.Environment || prior.UID != uid || prior.Issuer != root.ID || prior.Pin != root.RootFingerprint {
+			return errors.New("Device heartbeat identity changed")
+		}
+		if prior.Origin != (deviceOrigin{}) {
+			if !prior.Origin.valid(e) {
+				return errors.New("Device journal prefix changed")
+			}
+			if applicationRoutingReview(e.Journal) == "" {
+				origin = prior.Origin
+			}
+		}
+	}
+	now := time.Now().UTC()
+	c, issues := readDeviceCRL(ctx, r, root, now)
+	tick := deviceTick{Environment: root.Environment, Plan: plan, Issuer: root.ID, Pin: root.RootFingerprint, UID: uid, Origin: origin, Digest: c.Digest, Number: c.Number, NextUpdate: c.NextUpdate}
+	if createDeviceControllerMatches(d, root) {
+		if err := r.nativeDeviceReady(ctx, d, root, c, now); err != nil {
+			return err
+		}
+		tick.Native = true
+	} else if len(issues) != 0 || !r.deviceACKs(ctx, c) || !have || !prior.matches(e, root, d, c) {
+		b := &deviceBridge{deviceTick: tick, Image: image, Spec: deploymentplan.Digest(d["spec"])}
 		r.device = b
 		if err := runConfiguredCRLMaintenance(ctx, r, true, true, image, revision, 0, out, diagnostics); err != nil {
 			return err
@@ -161,7 +238,22 @@ func (r *maintenanceRuntime) runDeviceTick(ctx context.Context, plan, image, rev
 
 func (r *maintenanceRuntime) renewDevice(ctx context.Context) error {
 	b, e := r.device, r.createExecution
-	if e == nil || r.lease == nil || e.Check(ctx) != nil || e.Journal.PlanSHA256 != b.Plan || !legacyDeviceCheckpoint(e) {
+	if r.lease == nil || r.lease.Check(ctx) != nil {
+		return errors.New("original Device maintenance owner required")
+	}
+	if e == nil {
+		var err error
+		e, err = archivedDeviceOwner(r.store, b.deviceTick)
+		if err != nil {
+			return err
+		}
+		if err = r.checkMaintenanceCustody(ctx); err != nil {
+			return err
+		}
+	} else if e.Check(ctx) != nil {
+		return errors.New("original Device maintenance owner required")
+	}
+	if e.Journal.PlanSHA256 != b.Plan || !legacyDeviceCheckpoint(e) || !b.Origin.valid(e) {
 		return errors.New("original Device maintenance owner required")
 	}
 	root, err := originalDeviceRoot(e, r)
@@ -169,7 +261,7 @@ func (r *maintenanceRuntime) renewDevice(ctx context.Context) error {
 		return errors.New("original Device issuer changed")
 	}
 	d, err := r.deviceController(ctx, e, b.Image)
-	if err != nil || !b.sameController(d) {
+	if err != nil || !b.sameController(d) || !legacyDeviceControllerMatches(d, e.Journal.Environment, b.Image) {
 		return errors.New("original Device controller changed")
 	}
 	var doc map[string]any
@@ -183,8 +275,10 @@ func (r *maintenanceRuntime) renewDevice(ctx context.Context) error {
 	if err = b.checkTransport(d); err != nil {
 		return err
 	}
-	if _, err := readInitializedCreateCustodyBinding(r.cfg, r.store, b.Plan, e); err != nil {
-		return err
+	if r.createExecution != nil {
+		if _, err := readInitializedCreateCustodyBinding(r.cfg, r.store, b.Plan, e); err != nil {
+			return err
+		}
 	}
 	inv, err := r.observe(ctx)
 	if err != nil {
@@ -227,7 +321,9 @@ func (b *deviceBridge) checkTransport(d deploymentplan.Object) error {
 	c := managedNamedField(environmentPKIPod(d)["containers"], "pki-controller")
 	block, rest := pem.Decode([]byte(ca.Certificate))
 	bad := errors.New("original active OpenBao TLS anchor required")
-	if ca.Environment != b.Environment || ca.Domain != "openbao_tls" || ca.Kind != "root" || ca.Status != "active" || block == nil || block.Type != "CERTIFICATE" || len(rest) > 0 || mqttFoundationEnv(c, "OPENBAO_SERVER_BUNDLE_ROOT_SHA256") != ca.RootFingerprint || mqttFoundationEnv(c, "PKI_STATE_OPENBAO_SERVER_PKI_ROOT_SHA256") != ca.RootFingerprint || mqttFoundationEnv(c, "OPENBAO_SERVER_PKI_ROOT_SHA256") != "" {
+	bundle, pin := mqttFoundationEnv(c, "OPENBAO_SERVER_BUNDLE_ROOT_SHA256"), mqttFoundationEnv(c, "OPENBAO_SERVER_PKI_ROOT_SHA256")
+	anchored := bundle == ca.RootFingerprint && pin == "" || bundle == "" && pin == ca.RootFingerprint
+	if !anchored || ca.Environment != b.Environment || ca.Domain != "openbao_tls" || ca.Kind != "root" || ca.Status != "active" || block == nil || block.Type != "CERTIFICATE" || len(rest) > 0 || mqttFoundationEnv(c, "PKI_STATE_OPENBAO_SERVER_PKI_ROOT_SHA256") != ca.RootFingerprint {
 		return bad
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)

@@ -14,6 +14,7 @@ import (
 )
 
 type maintenanceRuntime struct {
+	agentLoaded         func(context.Context, string) bool
 	device              *deviceBridge
 	cfg                 deploymentConfig
 	store               secretStore

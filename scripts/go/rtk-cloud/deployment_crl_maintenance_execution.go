@@ -14,8 +14,18 @@ func (r *maintenanceRuntime) acquireMaintenanceExecution(ctx context.Context, pl
 	if err := r.bindMaintenanceCreate(); err != nil {
 		return err
 	}
-	if r.device != nil && (r.createExecution == nil || r.createExecution.Journal.PlanSHA256 != r.device.Plan || !legacyDeviceCheckpoint(r.createExecution)) {
-		return errors.New("original Device maintenance checkpoint changed")
+	if b := r.device; b != nil {
+		e := r.createExecution
+		if e == nil {
+			var err error
+			e, err = archivedDeviceOwner(r.store, b.deviceTick)
+			if err != nil {
+				return err
+			}
+		}
+		if e.Journal.PlanSHA256 != b.Plan || !legacyDeviceCheckpoint(e) || !b.Origin.valid(e) {
+			return errors.New("original Device maintenance checkpoint changed")
+		}
 	}
 	if e := r.createExecution; e != nil {
 		plan.CreateParentSHA256 = e.Journal.PlanSHA256

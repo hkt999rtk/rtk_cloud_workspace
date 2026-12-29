@@ -4996,9 +4996,21 @@ more than 24 hours remain. The watchdog checks the loaded label and alerts
 after 45 minutes without a successful tick, or immediately on invalid
 authority, CRL, or missing acknowledgments. Both agents require a running
 logged-in operator session. Never re-enable a retired generation's agent.
-Remove the bridge from launchd when leaving the supported checkpoint and
-verify the native controller takes over. The bridge refuses subsequent
-generations and refuses to replace a workload or repair its permissions.
+Before continuing a legacy routed Create, use the same updated durable
+CLI for both agents. Allow the bridge to record the frozen owner and journal
+prefix in `deployment/crl/watch/device-tick.json`. Verify the watchdog reports
+that same prefix as `device_origin_sha256` with no issues. Older heartbeats
+must be refreshed at the original checkpoint. Never edit a heartbeat.
+
+Keep both agents loaded while the journal advances and after archival. The
+bridge refuses other generations and cannot replace a workload or repair
+its permissions. It stops writing when the Controller is pinned to avoid
+competing with a native writer. Investigate missing or failed scans promptly.
+Only retire the temporary agent once the same Controller UID and Root have
+a current successful scan, a verified signed CRL with over 24 hours remaining,
+both ACKs, a fresh `Native: true` tick and a healthy independent watch. An
+older Release without scan reporting must retain the bridge. Keep the
+independent watch installed throughout.
 
 After accepted creation and consumer ACK verification, use staging's
 pinned helper image and revision to enable the hourly maintenance runner.
