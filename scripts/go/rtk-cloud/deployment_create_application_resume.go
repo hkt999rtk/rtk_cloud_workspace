@@ -386,6 +386,13 @@ func (r *createApplicationResume) prepare(ctx context.Context, cfg deploymentCon
 	if original.Execution == nil {
 		return createProviderRecoveryBlock("missing application execution")
 	}
+	if original.Execution.Journal.Environment == cfg.Environment {
+		if err := requireDeviceContinuity(ctx, original.Execution, createWatchLoaded); err != nil {
+			r.routingSHA, r.proof, r.publicCRLReview = "", "", ""
+			r.renewal = nil
+			return err
+		}
+	}
 	return r.prepareWithReaders(ctx, cfg, plan, operator, original, expectedProof, applicationBootstrapReaders{
 		history: r.historyReader(ctx, cfg, plan, original),
 		registered: func(s environmentCreateServiceCeremony) (environmentCreateBootstrapRuntime, error) {

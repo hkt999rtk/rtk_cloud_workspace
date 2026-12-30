@@ -3573,7 +3573,7 @@ one-minute scan renews only the pinned ACTIVE Device Root at 24 hours
 remaining. A missing predecessor blocks the fixed worker. The early
 `device-crl-controller` stage is additive for new ceremonies. Historical
 Create stages and deployment ACKs are never rewritten by these checks.
-During legacy application recovery only, an unpinned Controller can use
+During legacy application recovery, an unpinned Controller can use
 a separate generation-bound Device renewal agent. It authenticates the
 original accepted transport plan, Controller UID and image, custody owners
 and both Device consumers. Under the original Create fence and Kubernetes
@@ -3583,7 +3583,22 @@ installation and both ACKs before recording
 `deployment/crl/watch/device-tick.json`. Healthy ticks only read current
 state and update the heartbeat. The independent watchdog checks that
 heartbeat against the current registry, Controller and loaded agent.
-After Create completes the regular scheduler and Doctor checks apply.
+A verified heartbeat binds the exact owner, original journal path and
+immutable application prefix. Later stages may append receipts and Lease
+history. The bridge accepts Controller changes only from accepted same-UID
+stages, without changing the original Release. At the routed checkpoint
+qualification and execution require the independent observer to report the
+same prefix before continuing.
+
+After completion the agent follows that journal's archived owner only.
+Writes require the normal maintenance Lease, matching live custody generation
+and original bootstrap bindings. The independent Device check continues
+alongside the regular scheduler and Doctor checks. A pinned Controller is
+observed without invoking the helper. Handoff requires a ready rollout,
+matching Root pins, a fresh successful scan, current signed CRL with over
+24 hours remaining and both ACKs. An incomplete takeover raises an alert.
+Leave the temporary agent loaded until takeover has been independently
+verified.
 
 For dev and staging the separate macOS agent `com.rtk-cloud.crl-watch.<environment>` runs a
 permanently installed binary every 15 minutes and at load. It consults

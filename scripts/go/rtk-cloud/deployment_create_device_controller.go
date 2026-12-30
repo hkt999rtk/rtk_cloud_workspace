@@ -138,7 +138,10 @@ func observeCreateDeviceWatch(ctx context.Context, e *environmentCreateExecution
 
 func createWatchFresh(e *environmentCreateExecution, now time.Time) bool {
 	var report watchReport
-	return maintenanceRead(e.Store, watchPath, &report) == nil && report.WatchEnvironment == e.Store.Environment && report.CreatePlan == e.Journal.PlanSHA256 && len(report.Issues) == 0 && !report.Checked.Before(e.Journal.AdmittedAt) && !report.Checked.After(now) && now.Sub(report.Checked) < 30*time.Minute
+	return maintenanceRead(e.Store, watchPath, &report) == nil && freshCreateWatch(e, report, now)
+}
+func freshCreateWatch(e *environmentCreateExecution, report watchReport, now time.Time) bool {
+	return report.WatchEnvironment == e.Store.Environment && report.CreatePlan == e.Journal.PlanSHA256 && len(report.Issues) == 0 && !report.Checked.Before(e.Journal.AdmittedAt) && !report.Checked.After(now) && now.Sub(report.Checked) < 30*time.Minute
 }
 
 func waitCreateDeviceScan(ctx context.Context, r *maintenanceRuntime, root environmentCreateRegisteredIssuer) error {

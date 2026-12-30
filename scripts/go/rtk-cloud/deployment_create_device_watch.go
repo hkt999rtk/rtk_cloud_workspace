@@ -24,12 +24,18 @@ func createWatchOwner(store secretStore) (*environmentCreateExecution, error) {
 	if err != nil {
 		return nil, err
 	}
+	e, err := readDeviceOwner(store, owner)
+	if err != nil || !e.Journal.CompletedAt.IsZero() {
+		return nil, err
+	}
+	return e, nil
+}
+
+func readDeviceOwner(store secretStore, owner environmentCreateOwner) (*environmentCreateExecution, error) {
 	invalid := func() (*environmentCreateExecution, error) { return nil, fmt.Errorf("invalid Create watchdog owner") }
 	if owner.Environment != store.Environment || owner.Stack != "video-cloud-"+store.Environment ||
 		!environmentPreflightDigest.MatchString(owner.PlanSHA256) || !environmentPreflightDigest.MatchString(owner.OwnerToken) ||
-		filepath.Clean(owner.Journal) != owner.Journal || filepath.Base(owner.Journal) != "journal.json" ||
-		filepath.Dir(filepath.Dir(owner.Journal)) != filepath.Join("deployment/create/executions", owner.PlanSHA256) ||
-		!strings.HasPrefix(filepath.Base(filepath.Dir(owner.Journal)), "execution-") {
+		!validDeviceJournalPath(owner.Journal, owner.PlanSHA256) {
 		return invalid()
 	}
 	e := &environmentCreateExecution{Store: store, owner: owner, JournalPath: filepath.Join(store.Root, owner.Journal)}
@@ -38,9 +44,6 @@ func createWatchOwner(store secretStore) (*environmentCreateExecution, error) {
 		e.Journal.Schema != environmentCreateJournalSchema || e.Journal.OwnerToken != owner.OwnerToken || e.Journal.PlanSHA256 != owner.PlanSHA256 ||
 		e.Journal.Environment != owner.Environment || e.Journal.Stack != owner.Stack {
 		return invalid()
-	}
-	if !e.Journal.CompletedAt.IsZero() {
-		return nil, nil
 	}
 	return e, nil
 }
@@ -80,9 +83,16 @@ func createDeviceWatch(ctx context.Context, e *environmentCreateExecution, r *ma
 		report.Earliest = current.NextUpdate
 	}
 	var tick deviceTick
-	if maintenanceRead(e.Store, deviceTickPath, &tick) == nil && tick.Plan == e.Journal.PlanSHA256 && legacyDeviceCheckpoint(e) {
+	if maintenanceRead(e.Store, deviceTickPath, &tick) == nil && tick.Plan == e.Journal.PlanSHA256 {
+		if !legacyDeviceCheckpoint(e) {
+			return fail("device-original-checkpoint-changed")
+		}
+		report.DeviceOrigin = tick.Origin.Prefix
 		if err := r.checkDeviceTick(ctx, e, root, current, tick, now); err != nil {
 			return fail(err.Error())
+		}
+		if tick.Digest == current.Digest && tick.Number == current.Number && tick.NextUpdate.Equal(current.NextUpdate) {
+			report.DeviceEvidence = tick.evidence()
 		}
 	} else {
 		report.Issues = append(report.Issues, inspectCreateDeviceController(ctx, r, root, now)...)
@@ -116,11 +126,17 @@ func originalDeviceRoot(e *environmentCreateExecution, r *maintenanceRuntime) (e
 // A positive scan and a signed current registry CRL are independent evidence.
 // Never ask the provider to sign, rotate a key or manufacture an ACK here.
 func inspectCreateDeviceController(ctx context.Context, r *maintenanceRuntime, root environmentCreateRegisteredIssuer, now time.Time) []string {
+	d, err := r.read(ctx, "Deployment/"+r.cfg.Values["CLOUD_STACK_NAME"]+"-video-cloud/pki-controller")
+	if err != nil {
+		return []string{"device-controller-pins-missing-or-changed"}
+	}
+	return inspectDeviceScan(ctx, r, d, root, now)
+}
+
+func inspectDeviceScan(ctx context.Context, r *maintenanceRuntime, d deploymentplan.Object, root environmentCreateRegisteredIssuer, now time.Time) []string {
 	issues := []string{}
 	ns := r.cfg.Values["CLOUD_STACK_NAME"] + "-video-cloud"
-	id := "Deployment/" + ns + "/pki-controller"
-	d, err := r.read(ctx, id)
-	if err != nil || deploymentplan.ID(d) != id || !createDeviceControllerMatches(d, root) {
+	if deploymentplan.ID(d) != "Deployment/"+ns+"/pki-controller" || !createDeviceControllerMatches(d, root) {
 		issues = append(issues, "device-controller-pins-missing-or-changed")
 	} else if environmentPKIPod(d)["serviceAccountName"] != "pki-controller" || deploymentplan.Map(d["metadata"])["deletionTimestamp"] != nil ||
 		deploymentplan.Map(d["spec"])["replicas"] != float64(1) || deploymentplan.Map(d["spec"])["paused"] == true || !retainedSnapshotReady(d) {

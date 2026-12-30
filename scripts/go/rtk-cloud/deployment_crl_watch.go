@@ -54,6 +54,9 @@ func (r *maintenanceRuntime) checkMaintenanceCustody(ctx context.Context) error 
 	if err != nil {
 		return err
 	}
+	if r.device != nil && generation != r.device.Plan {
+		return errors.New("Device maintenance custody generation changed")
+	}
 	binding, err := readEnvironmentCustodyBootstrapBinding(r.cfg, r.store, generation, r.createExecution)
 	if err != nil || binding == nil || len(binding.Owners) == 0 {
 		return errors.New("CRL maintenance requires the original live OpenBao generation and bootstrap binding")
@@ -77,6 +80,8 @@ type watchedIssuer struct {
 }
 
 type watchReport struct {
+	DeviceEvidence   string    `json:"device_evidence_sha256,omitempty"`
+	DeviceOrigin     string    `json:"device_origin_sha256,omitempty"`
 	WatchEnvironment string    `json:"watch_environment,omitempty"`
 	CreatePlan       string    `json:"create_plan,omitempty"`
 	Checked          time.Time `json:"checked_at"`
@@ -256,6 +261,7 @@ func runCRLWatch(action, environment string, command func(context.Context, strin
 			raw, _ = runtime.watchRegistry(ctx)
 		}
 		report = checkWatch(store, time.Now().UTC(), loaded, raw)
+		watchArchivedDevice(ctx, store, runtime, &report)
 	}
 	return publishWatch(store, report, func(msg string) error {
 		alert, stop := context.WithTimeout(context.Background(), 10*time.Second)

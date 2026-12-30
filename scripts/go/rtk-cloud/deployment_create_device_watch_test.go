@@ -349,6 +349,34 @@ func TestCreateDeviceBridge(t *testing.T) {
 			if !r.deviceACKs(t.Context(), record) {
 				t.Fatal("missing real ACKs")
 			}
+			t.Run("continued", func(t *testing.T) {
+				j := e.Journal
+				j.Entries = slices.Clone(j.Entries)
+				save := func() {
+					t.Helper()
+					if err := maintenanceWrite(e.Store, e.owner.Journal, j); err != nil {
+						t.Fatal(err)
+					}
+				}
+				defer func() { j = e.Journal; save() }()
+				original := deploymentplan.Digest(j.Entries)
+				entry := j.Entries[len(j.Entries)-1]
+				entry.Key = "openbao-policy-product-only"
+				j.Entries = append(j.Entries, entry)
+				save()
+				if err := r.runDeviceTick(t.Context(), tick.Plan, image, "", io.Discard, io.Discard); err != nil || r.device != nil {
+					t.Fatal("bridge lost after routing", err)
+				}
+				after, err := createWatchOwner(e.Store)
+				if err != nil || after == nil || len(after.Journal.Entries) != 181 || deploymentplan.Digest(after.Journal.Entries[:180]) != original {
+					t.Fatal("changed original prefix", err)
+				}
+				j.Entries[4].IntentSHA256 = deploymentplan.Digest("drift")
+				save()
+				if r.runDeviceTick(t.Context(), tick.Plan, image, "", io.Discard, io.Discard) == nil {
+					t.Fatal("accepted changed prefix")
+				}
+			})
 			r.device = &deviceBridge{}
 			r.lease = &onlineRuntimeTestLease{failAt: 1}
 			if err := r.confirmDeviceRenewal(t.Context(), root, record); err == nil || r.device.Digest != "" {
@@ -370,6 +398,7 @@ func TestCreateDeviceBridge(t *testing.T) {
 			}
 			// The locked path must re-check the owner, issuer and TLS pins,
 			// even if the first, lock-free observation was valid.
+			b.Origin = devicePrefix(e, len(e.Journal.Entries))
 			r.device = &b
 			if err := r.renewDevice(t.Context()); err == nil {
 				t.Fatal("missing original owner accepted")
@@ -450,6 +479,7 @@ func TestCreateDeviceBridge(t *testing.T) {
 				t.Fatal(report)
 			}
 			r.readOverride = func(context.Context, string) (deploymentplan.Object, error) { return d, nil }
+			healthy := record
 			record.Digest = sha
 			if tick.matches(owner, root, d, record) {
 				t.Fatal("stale digest accepted")
@@ -474,6 +504,7 @@ func TestCreateDeviceBridge(t *testing.T) {
 					t.Fatal("foreign selector", app)
 				}
 			}
+			t.Run("handoff", func(t *testing.T) { testDeviceHandoff(t, e, cfg, root, healthy, d, image, sha) })
 		})
 	}
 }
