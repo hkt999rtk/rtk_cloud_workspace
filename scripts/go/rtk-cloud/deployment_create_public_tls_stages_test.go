@@ -181,6 +181,9 @@ func TestCreatePublicTLSRealProtocolProgressResumesThroughSemanticReader(t *test
 				t.Fatal("complete genuine protocol was not consumed", err)
 			}
 			entriesBefore := deploymentplan.Digest(e.Journal.Entries)
+			if err := verifyApplicationTLS(t.Context(), e, p); err != nil || deploymentplan.Digest(e.Journal.Entries) != entriesBefore {
+				t.Fatal("application recovery did not consume original public TLS receipt", err)
+			}
 			leasesBefore := append([]deploymentplan.LeaseOwner(nil), e.Journal.KubernetesLeases...)
 			if err = executeEnvironmentPublicTLSWithOps(t.Context(), cfg, store, e, p, apply, ops); err != nil || deploymentplan.Digest(e.Journal.Entries) != entriesBefore || len(e.Journal.KubernetesLeases) < len(leasesBefore) || deploymentplan.Digest(e.Journal.KubernetesLeases[:len(leasesBefore)]) != deploymentplan.Digest(leasesBefore) || server.orders != 1 || server.finalizes != 1 || b.writes[p.SecretID] != 1 {
 				t.Fatal("completed certificate or original child was replayed", err)

@@ -795,6 +795,34 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 						t.Fatal("repeated product authorization")
 					}
 					keep, prefix = 180, app.prefixSHA
+					// Cross the actual second activation with a new recovery object. Only
+					// downstream publication receipts are synthetic. The three Secrets,
+					// accepted reader and native session rows come from the handoff above.
+					seedApplicationProductPublications(t, e)
+					resumed = &createApplicationResume{routed: true, products: completedApplicationProducts(e.Journal), count: 217, prefixSHA: deploymentplan.Digest(e.Journal.Entries), clients: app.clients}
+					if resumed.products == nil {
+						t.Fatal("product checkpoint did not recognize original session grants")
+					}
+					nativeWrites := deploymentplan.Digest(b.writes)
+					snapshot := deploymentplan.Digest(e.Journal)
+					syncFixture()
+					inherited, err := restore()
+					if err != nil {
+						t.Fatal("217 restore", err)
+					}
+					if deploymentplan.Digest(inherited) != deploymentplan.Digest(next) || resumed.renewal.recovery.Candidate != nil || resumed.renewal.recovery.OriginalKeySHA != r.OriginalKeySHA || resumed.renewal.recovery.OriginalCSRSHA != r.OriginalCSRSHA || !slices.Equal(resumed.renewal.pending, want) {
+						t.Fatal("lost original product credential")
+					}
+					if _, err := bindApplicationProductReader(e, inherited, resumed.renewal); err != nil {
+						t.Fatal("217 reader", err)
+					}
+					if starts != 1 || nativeWrites != deploymentplan.Digest(b.writes) || snapshot != deploymentplan.Digest(e.Journal) {
+						t.Fatal("217 replayed signing or configuration")
+					}
+					runtime.applicationResume = resumed
+					a = resumed.renewal
+					r = &a.recovery
+					next = inherited
 					current.Installed = slices.Clone(want)
 					factory.Installed = nil
 					syncFixture()

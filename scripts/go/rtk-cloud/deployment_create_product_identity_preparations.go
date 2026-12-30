@@ -41,6 +41,14 @@ func productPreparationDefinitions(cfg deploymentConfig, store secretStore, e *e
 			}
 		}
 	}
+	var readerStage, custodySHA string
+	if isFresh {
+		var err error
+		readerStage, custodySHA, err = productReaderBinding(e, l, originalInstalled.Ceremony)
+		if err != nil {
+			return nil, err
+		}
+	}
 	stages := []string{"service-custody-reader"}
 	for _, output := range l.Outputs {
 		stages = append(stages, "enroll-"+strings.TrimPrefix(output.Subject, "service:"))
@@ -48,7 +56,7 @@ func productPreparationDefinitions(cfg deploymentConfig, store secretStore, e *e
 	seen := map[string]bool{}
 	var definitions []deploymentplan.Definition
 	for _, stage := range stages {
-		pinnedCustody := isFresh && stage == "service-custody-reader" && l.FreshResume != nil
+		pinnedCustody := isFresh && stage == "service-custody-reader" && custodySHA != ""
 		recipe, err := productStageDefinitions(context.Background(), cfg, l, originalInstalled.Ceremony, stage)
 		if err != nil {
 			return nil, err
@@ -62,14 +70,11 @@ func productPreparationDefinitions(cfg deploymentConfig, store secretStore, e *e
 			full = productSessionRenewalStage(l, renewal.Source, "custody")
 		}
 		if isFresh && stage == "service-custody-reader" {
-			full = stage
-			if pinnedCustody {
-				full = l.FreshResume.CustodyStage
-			}
+			full = readerStage
 		}
 		p, j, err := acceptedCreateStage(store, e, "kubernetes/"+full)
 		if err == nil && pinnedCustody {
-			if p.SHA256() != l.FreshResume.CustodyPlanSHA256 || full != "service-custody-reader-renewal-"+l.FreshResume.SessionReviewSHA256 {
+			if p.SHA256() != custodySHA {
 				return bad()
 			}
 			recipe = nil

@@ -533,9 +533,16 @@ func executeEnvironmentCreateAfterProvider(ctx context.Context, cfg deploymentCo
 
 func executeEnvironmentCreateWithRuntime(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, receipts map[string]environmentCreateProviderReceipt, store secretStore, operator map[string]string, execution *environmentCreateExecution, out io.Writer, runtime environmentCreateBootstrapRuntime, apply environmentCreateBootstrapApply) error {
 	bootstrapCtx := withEnvironmentCreateBootstrapRuntime(ctx, runtime)
-	bindings, err := executeEnvironmentCreateBootstrap(bootstrapCtx, cfg, plan.Bootstrap, plan.Release, store, operator, apply)
+	resumeProducts, err := consumeApplicationProducts(ctx, execution, runtime)
 	if err != nil {
 		return err
+	}
+	var bindings environmentIdentityBindings
+	if !resumeProducts {
+		bindings, err = executeEnvironmentCreateBootstrap(bootstrapCtx, cfg, plan.Bootstrap, plan.Release, store, operator, apply)
+		if err != nil {
+			return err
+		}
 	}
 	ctx, err = managedLateContextAfterFinalization(ctx, runtime)
 	if err != nil {
@@ -543,8 +550,10 @@ func executeEnvironmentCreateWithRuntime(ctx context.Context, cfg deploymentConf
 	}
 	bootstrapCtx = withEnvironmentCreateBootstrapRuntime(ctx, runtime)
 	if plan.PublicTLS != nil {
-		if err := executeEnvironmentCreatePublicTLS(bootstrapCtx, cfg, plan, store, execution, apply); err != nil {
-			return err
+		if !resumeProducts {
+			if err := executeEnvironmentCreatePublicTLS(bootstrapCtx, cfg, plan, store, execution, apply); err != nil {
+				return err
+			}
 		}
 		live, err := runtime.Backend.Inventory(bootstrapCtx, cfg.Values["CLOUD_STACK_NAME"])
 		if err != nil {

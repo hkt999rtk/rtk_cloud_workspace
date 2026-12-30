@@ -116,6 +116,7 @@ type environmentCreateProductIdentityLifecycle struct {
 	Bootstrap                               environmentCreateBootstrapPlan
 	StorageClass, TransportCAPEM            string
 	RootCustodySHA256                       string
+	ApplicationSession                      *applicationProductBinding            `json:",omitempty"`
 	FreshResume                             *environmentFreshProductResumeBinding `json:",omitempty"`
 	source                                  environmentCreateJournal
 	runtime                                 environmentCreateBootstrapRuntime

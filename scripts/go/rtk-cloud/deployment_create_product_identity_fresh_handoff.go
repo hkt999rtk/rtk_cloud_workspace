@@ -143,6 +143,15 @@ func freshProductFinalizerRuntime(ctx context.Context, cfg deploymentConfig, l *
 	if exists && (original.Execution != e || original.ExecutionSHA256 != e.Journal.PlanSHA256 || original.Backend.Store != e.Store) {
 		return bad()
 	}
+	if l.ApplicationSession != nil || exists && original.applicationResume != nil && original.applicationResume.products != nil {
+		if !exists || original.applicationResume == nil || original.applicationResume.renewal == nil || l.FreshResume != nil {
+			return bad()
+		}
+		binding, err := bindApplicationProductReader(e, s, original.applicationResume.renewal)
+		if err != nil || binding == nil || l.ApplicationSession != nil && *binding != *l.ApplicationSession {
+			return bad()
+		}
+	}
 	if l.FreshResume != nil {
 		r := original.ServiceSessionRecovery
 		if !exists || r == nil || !r.Renewal || !r.SecondSession || r.qualifiedPlan == nil || r.RenewedIntent.SessionID != s.BootstrapSessionID {

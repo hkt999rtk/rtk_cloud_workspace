@@ -60,6 +60,9 @@ func (r *createApplicationResume) restoreRoutedSession(ctx context.Context, cfg 
 	var empty environmentCreateServiceCeremony
 	e, b := runtime.Execution, runtime.Backend
 	review := applicationRoutingReview(e.Journal)
+	if r.products != nil {
+		review = r.products.routing
+	}
 	bad := func() (environmentCreateServiceCeremony, error) {
 		return empty, renewalBlock("original routing, renewal receipt or session custody changed")
 	}
@@ -122,6 +125,15 @@ func (r *createApplicationResume) restoreApplicationCredentials(ctx context.Cont
 	if err != nil {
 		return empty, err
 	}
+	// Account for the one active product session while reconstructing
+	// the two historical rows. verifyPair re-reads all three before use.
+	if r.products != nil {
+		if old.OtherActive != 1 || current.OtherActive != 1 || current.Status != "expired" {
+			return bad()
+		}
+		old.OtherActive--
+		current.OtherActive--
+	}
 	a, err := routedSessionPair(cfg, review, e.Journal.PlanSHA256, intent, next, first, second, old, current, time.Now().UTC())
 	if err != nil {
 		return empty, err
@@ -152,6 +164,9 @@ func (r *createApplicationResume) restoreApplicationCredentials(ctx context.Cont
 		a.recovery.StaleRenewal = &saved
 	}
 	r.renewal = a
+	if r.products != nil {
+		return r.restoreProductSession(ctx, cfg, runtime, s)
+	}
 	return s, r.check(ctx, e)
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,7 +17,7 @@ const applicationResumeProfile = "openbao-application-owners"
 // Select by the two complete publication transactions, never by journal length.
 // An interrupted child must have its own frozen intent before it can resume.
 func applicationRecoveryCheckpoint(j environmentCreateJournal) bool {
-	return applicationResumeCheckpoint(j) || applicationRoutingReview(j) != ""
+	return applicationResumeCheckpoint(j) || applicationRoutingReview(j) != "" || completedApplicationProducts(j) != nil
 }
 
 func applicationResumeCheckpoint(j environmentCreateJournal) bool {
@@ -64,6 +65,9 @@ func applicationResumeCheckpoint(j environmentCreateJournal) bool {
 type applicationResumeExecutor func(context.Context, string, *deploymentplan.Plan) error
 
 type createApplicationResume struct {
+	products             *applicationProducts
+	allClients           string
+	records              *applicationProductRecords
 	routed               bool
 	routingSHA           string // Exact routing.json bytes verified against the native owners and original receipt.
 	publicCRLReview      string
@@ -93,6 +97,9 @@ func (r *createApplicationResume) check(ctx context.Context, e *environmentCreat
 func (r *createApplicationResume) apply(ctx context.Context, e *environmentCreateExecution, apply applicationResumeExecutor, activate ...func() error) error {
 	if err := r.check(ctx, e); err != nil {
 		return err
+	}
+	if r.products != nil {
+		return productHistoryError("bootstrap already completed")
 	}
 	if r.routed {
 		a := r.renewal
@@ -186,6 +193,8 @@ func reportApplicationReview(ctx context.Context, e *environmentCreateExecution,
 	completed, next := len(e.Journal.Entries), "managed-application-owners"
 	if applicationRoutingReview(e.Journal) != "" {
 		next = openBaoPublicCRLStage
+	} else if completedApplicationProducts(e.Journal) != nil {
+		next = "workload"
 	}
 	if applicationPendingReview(e.Journal) != "" {
 		completed--
@@ -252,7 +261,17 @@ func (r *createApplicationResume) historyReader(ctx context.Context, cfg deploym
 		},
 		clients: func(s environmentCreateServiceCeremony, core []string) (string, error) {
 			clients, err := readManagedSessionClientRows(ctx, cfg, *original)
-			if err != nil || !validateManagedSessionClients(clients, s, core, time.Now().UTC()) {
+			if err != nil {
+				return "", err
+			}
+			expected := core
+			if r.products != nil {
+				expected, err = environmentCreatePlannedServiceSubjects(cfg, plan.Bootstrap)
+				if err != nil {
+					return "", err
+				}
+			}
+			if !validateManagedSessionClients(clients, s, expected, time.Now().UTC()) {
 				return "", createProviderRecoveryBlock("application requires every original registered client")
 			}
 			for _, row := range clients {
@@ -263,6 +282,14 @@ func (r *createApplicationResume) historyReader(ctx context.Context, cfg deploym
 				if err = r.crls.checkCertificate(row.Issuer, leaf); err != nil {
 					return "", err
 				}
+			}
+			if r.products != nil {
+				r.records, err = readApplicationProductRecords(e, r.products, clients)
+				if err != nil {
+					return "", err
+				}
+				r.allClients = deploymentplan.Digest(clients)
+				clients = slices.DeleteFunc(clients, func(c managedSessionClient) bool { return !slices.Contains(core, c.Subject) })
 			}
 			return deploymentplan.Digest(clients), nil
 		},
@@ -285,7 +312,8 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 		return createProviderRecoveryBlock("application continuation requires both original completed server publications")
 	}
 	r.renewal = nil
-	r.routed = applicationRoutingReview(e.Journal) != ""
+	r.products, r.allClients, r.records = completedApplicationProducts(e.Journal), "", nil
+	r.routed = r.products != nil || applicationRoutingReview(e.Journal) != ""
 	r.count, r.prefixSHA = len(e.Journal.Entries), deploymentplan.Digest(e.Journal.Entries)
 	r.roots, r.intermediates = map[string]environmentCreateRegisteredIssuer{}, map[string]environmentCreateRegisteredIssuer{}
 	r.materials = map[string]string{}
@@ -322,6 +350,9 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 
 	r.clients = clients
 	fmt.Fprintln(out, "prior_owners=verified clients=verified")
+	if r.products != nil && r.records != nil {
+		fmt.Fprintln(out, "product_certificates=5 original_receipts=verified")
+	}
 	service, err := read.session(s.Root, len(plan.Bootstrap.ProductIdentities) > 0)
 	if err != nil {
 		return err
@@ -338,7 +369,15 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 		if err != nil {
 			return err
 		}
-		if a := r.renewal; a != nil && a.prior != nil {
+		if r.products != nil {
+			if r.renewal == nil || r.renewal.prior == nil || next.BootstrapSessionID != r.products.session {
+				return productHistoryError("missing product session")
+			}
+			if r.records == nil || deploymentplan.Digest(r.records.installed.Ceremony) != deploymentplan.Digest(next) {
+				return productHistoryError("installed session differs from recorded ceremony")
+			}
+			fmt.Fprintln(out, "retained_acks=9 pending=5 original_key=verified custody_reader=verified")
+		} else if a := r.renewal; a != nil && a.prior != nil {
 			if err := a.prepare(ctx, cfg, plan, *original, service, r.clients, out); err != nil {
 				return err
 			}
@@ -438,6 +477,13 @@ func (r *createApplicationResume) prepareWithReaders(ctx context.Context, cfg de
 		return err
 	}
 	ctx = withEnvironmentCreateBootstrapRuntime(ctx, runtime)
+	if r.products != nil {
+		if err := r.prepareProducts(ctx, cfg, plan, operator, runtime, expectedProof); err != nil {
+			return err
+		}
+		*original = runtime
+		return r.check(ctx, e)
+	}
 	if err := r.qualifyPublicCRLs(ctx, cfg, plan, runtime, s, expectedProof, read.crl...); err != nil {
 		return err
 	}

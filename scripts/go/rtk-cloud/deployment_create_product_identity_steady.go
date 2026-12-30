@@ -28,9 +28,13 @@ func reconcileProductFinalization(ctx context.Context, cfg deploymentConfig, run
 	}
 	stage := "kubernetes/service-custody-reader"
 	var freshCustodyPlan string
-	if l.FreshResume != nil && runtime.ProductIdentityScope == "" {
-		stage = "kubernetes/" + l.FreshResume.CustodyStage
-		freshCustodyPlan = l.FreshResume.CustodyPlanSHA256
+	if runtime.ProductIdentityScope == "" {
+		reader, sha, err := productReaderBinding(e, l, s)
+		if err != nil {
+			return err
+		}
+		stage = "kubernetes/" + reader
+		freshCustodyPlan = sha
 		binding, err := readFreshProductSessionSuccessor(e.Store, e, l)
 		if err != nil {
 			return err
@@ -54,7 +58,7 @@ func reconcileProductFinalization(ctx context.Context, cfg deploymentConfig, run
 	if err != nil || len(p.Resources) != 1 {
 		return environmentCreateBootstrapBlocker("product finalization has no original accepted custody owner")
 	}
-	if l.FreshResume != nil && runtime.ProductIdentityScope == "" && p.SHA256() != freshCustodyPlan {
+	if freshCustodyPlan != "" && p.SHA256() != freshCustodyPlan {
 		return environmentCreateBootstrapBlocker("fresh finalization changed its original current custody child")
 	}
 	resource := p.Resources[0]
