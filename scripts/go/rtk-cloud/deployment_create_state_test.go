@@ -15,7 +15,7 @@ import (
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
-func createStateFixture(t *testing.T, environment string) (deploymentConfig, secretStore, string, *environmentCreateArtifact) {
+func createStateFixture(t *testing.T, environment string, videoRevision ...string) (deploymentConfig, secretStore, string, *environmentCreateArtifact) {
 	t.Helper()
 	store := makeIsolatedTestSecretStore(t, environment)
 	cfg := deploymentConfig{Environment: environment, Adapter: "lke", Values: map[string]string{"CLOUD_STACK_NAME": "video-cloud-" + environment, "DEPLOYMENT_PREFLIGHT_VALIDITY_SECONDS": "600"}}
@@ -33,6 +33,9 @@ func createStateFixture(t *testing.T, environment string) (deploymentConfig, sec
 			repository, name = "hkt999rtk/rtk_account_manager", "account-manager"
 		}
 		revision := strings.Repeat(string(rune('b'+index)), 40)
+		if role == "LKE_VIDEO_CLOUD_IMAGE" && len(videoRevision) == 1 {
+			revision, name = videoRevision[0], "video-cloud-api"
+		}
 		publication, err := json.Marshal(map[string]string{"schema": "rtk-service-image/v1", "repository": repository, "source_commit": revision, "run_id": "70", "run_attempt": "2", "image": "ghcr.io/" + repository + "/" + name, "digest": "sha256:" + strings.Repeat(string(rune('d'+index)), 64)})
 		if err != nil {
 			t.Fatal(err)

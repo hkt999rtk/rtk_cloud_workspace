@@ -226,10 +226,25 @@ func TestCreateDeviceWatchAdmission(t *testing.T) {
 }
 
 func TestCreateDeviceBridge(t *testing.T) {
-	for _, env := range []string{"dev", "staging"} {
-		t.Run(env, func(t *testing.T) {
-			e, _, _, _ := applicationResumeFixture(t, env)
-			seedApplicationRenewalStages(t, e, true)
+	for _, tc := range []struct {
+		env    string
+		legacy bool
+	}{{"dev", false}, {"staging", false}, {"dev", true}, {"staging", true}} {
+		env := tc.env
+		name := env
+		if tc.legacy {
+			name += "-pinned-pre-worker-217"
+		}
+		t.Run(name, func(t *testing.T) {
+			var e *environmentCreateExecution
+			if tc.legacy {
+				e, _, _, _ = applicationProductsFixture(t, env, preDeviceWorkerRevision)
+				// The stale timer heartbeat is four hours old, but must postdate admission.
+				e.Journal.AdmittedAt = time.Now().UTC().Add(-96 * time.Hour)
+			} else {
+				e, _, _, _ = applicationResumeFixture(t, env)
+				seedApplicationRenewalStages(t, e, true)
+			}
 			cfg, _, _, _, _, _, _, _ := createApplicationFinalizeFixture(t, env)
 			plan, key, start := deviceRootCRLFixture(t)
 			root := plan.Root
@@ -244,6 +259,9 @@ func TestCreateDeviceBridge(t *testing.T) {
 			e.Journal.Entries[131].Key = "kubernetes/device-root-active"
 
 			image := "ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api@sha256:" + strings.Repeat("a", 64)
+			if tc.legacy {
+				image = "ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api@sha256:" + strings.Repeat("d", 64)
+			}
 			fields := []any{map[string]any{"name": "PKI_DATABASE_URL", "valueFrom": map[string]any{"secretKeyRef": map[string]string{"name": "original-db", "key": "url"}}}}
 			for k, v := range map[string]string{"PKI_ENVIRONMENT": env, "OPENBAO_AUTH_METHOD": "kubernetes", "OPENBAO_ADDR": "https://original-openbao:8200", "OPENBAO_CACERT": "/original-ca/roots.pem", "OPENBAO_KUBERNETES_ROLE": "original-role", "OPENBAO_SERVICE_ACCOUNT_TOKEN_FILE": "/original-auth/token", "OPENBAO_SERVER_BUNDLE_ROOT_SHA256": root.RootFingerprint, "PKI_STATE_OPENBAO_SERVER_PKI_ROOT_SHA256": root.RootFingerprint, "UNRELATED_SECRET": "never-copy"} {
 				fields = append(fields, map[string]string{"name": k, "value": v})
@@ -285,7 +303,7 @@ func TestCreateDeviceBridge(t *testing.T) {
 			if err := e.save(); err != nil {
 				t.Fatal(err)
 			}
-			if len(e.Journal.Entries) != 180 {
+			if !tc.legacy && len(e.Journal.Entries) != 180 {
 				t.Fatal("wrong checkpoint")
 			}
 			doc := map[string]string{"issuer_id": root.ID, "trust_domain": "device", "kind": "root", "status": "active", "environment": env, "signer_provider": "openbao", "signer_reference": root.Reference, "certificate_fingerprint_sha256": root.RootFingerprint, "certificate_pem": root.Certificate, "chain_pem": root.ChainPEM, "trust_bundle_version": root.BundleVersion}
@@ -298,8 +316,9 @@ func TestCreateDeviceBridge(t *testing.T) {
 				t.Fatal("watch owner", err)
 			}
 
-			if !legacyDeviceCheckpoint(owner) {
-				t.Fatal("legacy checkpoint not recognized")
+			// A 217-entry continuation must not be adopted without its earlier tick.
+			if legacyDeviceCheckpoint(owner) == tc.legacy {
+				t.Fatal("unexpected legacy eligibility before the original heartbeat")
 			}
 			record := signedRootCRLFixture(t, root, key, createRootCRLRequest{root.ID, root.RootFingerprint, "4", start, start.Add(72 * time.Hour), nil})
 			tick := deviceTick{Environment: env, Plan: e.Journal.PlanSHA256, UID: "uid", Issuer: root.ID, Pin: root.RootFingerprint, Digest: record.Digest, Number: record.Number, Checked: time.Now().UTC(), NextUpdate: record.NextUpdate}
@@ -339,6 +358,10 @@ func TestCreateDeviceBridge(t *testing.T) {
 					return json.Marshal(map[string][]string{root.ID: acks})
 				}
 				return json.Marshal([]createRootCRLRecord{record})
+			}
+			if tc.legacy {
+				testPinnedDeviceBridge(t, e, r, root, d, b, &acks)
+				return
 			}
 			if err := r.runDeviceTick(t.Context(), "foreign", image, "", io.Discard, io.Discard); err == nil {
 				t.Fatal("foreign plan accepted")
@@ -471,7 +494,7 @@ func TestCreateDeviceBridge(t *testing.T) {
 			if report := createDeviceWatch(t.Context(), &broken, nil, time.Now()); len(report.Issues) != 0 {
 				t.Fatal(report)
 			}
-			if _, err := r.deviceController(t.Context(), &broken, image); err == nil {
+			if _, _, err := r.deviceController(t.Context(), &broken, image); err == nil {
 				t.Fatal("missing accepted stage")
 			}
 			r.readOverride = func(context.Context, string) (deploymentplan.Object, error) { return nil, context.DeadlineExceeded }

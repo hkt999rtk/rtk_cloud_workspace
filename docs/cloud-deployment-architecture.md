@@ -3573,8 +3573,17 @@ one-minute scan renews only the pinned ACTIVE Device Root at 24 hours
 remaining. A missing predecessor blocks the fixed worker. The early
 `device-crl-controller` stage is additive for new ceremonies. Historical
 Create stages and deployment ACKs are never rewritten by these checks.
-During legacy application recovery, an unpinned Controller can use
-a separate generation-bound Device renewal agent. It authenticates the
+During application recovery the Release gate uses the original configuration
+path and verifies the admitted workspace commit. If that path has advanced
+to a descendant with unchanged deployment inputs, the gate creates a local
+detached sparse checkout in `deployment/tmp/release-source-*` under the
+selected environment. It reads HEAD and the frozen gitlinks there, verifies
+the original service checkouts, and removes the temporary checkout on exit.
+The original plan, environment and service sources remain authoritative.
+
+During legacy application recovery an unpinned Controller or an exact
+admitted image of the reviewed pre-worker revision `0fb8e0a056063d99bc49f1194433e6f29da073f2`
+can use a separate generation-bound Device renewal agent. It authenticates the
 original accepted transport plan, Controller UID and image, custody owners
 and both Device consumers. Under the original Create fence and Kubernetes
 Lease, it reuses the published helper with the original projected OpenBao
@@ -3593,7 +3602,7 @@ same prefix before continuing.
 After completion the agent follows that journal's archived owner only.
 Writes require the normal maintenance Lease, matching live custody generation
 and original bootstrap bindings. The independent Device check continues
-alongside the regular scheduler and Doctor checks. A pinned Controller is
+alongside the regular scheduler and Doctor checks. Every other pinned Controller is
 observed without invoking the helper. Handoff requires a ready rollout,
 matching Root pins, a fresh successful scan, current signed CRL with over
 24 hours remaining and both ACKs. An incomplete takeover raises an alert.

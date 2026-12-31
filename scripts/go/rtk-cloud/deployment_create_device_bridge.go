@@ -28,38 +28,71 @@ type deviceBridge struct {
 	deviceTick
 	Image, Spec string
 	CA          environmentCreateRegisteredIssuer
+	preWorker   bool // set only after verifying the admitted pinned legacy release
+}
+
+// This reviewed source implements App and Server scans only, even when
+// Device pins are present. Absence of logs never grants a writer authority.
+const preDeviceWorkerRevision = "0fb8e0a056063d99bc49f1194433e6f29da073f2"
+
+// Only an authenticated original release can establish the legacy exception.
+// The live image must also match the accepted stage, checked by deviceController.
+func originalPreWorkerController(e *environmentCreateExecution, d deploymentplan.Object) (bool, error) {
+	plan, _, err := loadEnvironmentCreateAdmittedGeneration(e.Store, e.Journal.PlanSHA256, e.Journal.ArtifactSHA256)
+	if err != nil || !supportsPKIMaintenance(e.Store.Environment) || plan.Environment != e.Store.Environment || plan.Stack != e.Journal.Stack || plan.Release.Environment != plan.Environment || plan.Release.Stack != plan.Stack {
+		return false, errors.New("Device controller requires the original admitted release")
+	}
+	image := plan.Release.Images["LKE_VIDEO_CLOUD_IMAGE"]
+	if image.SourceRevision != preDeviceWorkerRevision {
+		return false, nil
+	}
+	c := managedNamedField(environmentPKIPod(d)["containers"], "pki-controller")
+	if !strings.HasPrefix(image.Reference, "ghcr.io/hkt999rtk/rtk_video_cloud/video-cloud-api@sha256:") || !crlScheduleImage.MatchString(image.Reference) {
+		return false, errors.New("legacy Device controller image differs from its original release")
+	}
+	// A newer accepted image has to prove native readiness. Its exact
+	// desired image and UID must still match the accepted child below.
+	return image.Reference == c["image"], nil
 }
 
 // A continuation can legitimately change the transport. Only follow an
 // accepted successor of the original UID, never an inferred live template.
-func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmentCreateExecution, image string) (deploymentplan.Object, error) {
+func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmentCreateExecution, image string) (deploymentplan.Object, bool, error) {
 	const stage = "kubernetes/transport-managed-hosts"
 	id := "Deployment/" + e.Journal.Stack + "-video-cloud/pki-controller"
 	bad := errors.New("device-controller-ownership-or-configuration-changed")
 	p, j, err := managedTransportPostAcceptedStage(e.Store, e, stage)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	uid := j.Owners[id]
 	if uid == "" {
-		return nil, bad
+		return nil, false, bad
 	}
 	d, err := r.read(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if deploymentplan.ID(d) != id || deploymentplan.Map(d["metadata"])["uid"] != uid {
-		return nil, bad
+		return nil, false, bad
 	}
-	// A pinned controller is observation-only. The caller verifies its exact
-	// identity, last successful scan, signed CRL and both ACKs before standing by.
+	// Authenticate the pins separately from the admitted worker capability.
+	// A missing scan must never switch a native controller into bridge mode.
 	root, err := originalDeviceRoot(e, r)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	native := createDeviceControllerMatches(d, root)
-	if !native && !legacyDeviceControllerMatches(d, e.Journal.Environment, image) {
-		return nil, bad
+	pinned := createDeviceControllerMatches(d, root)
+	native := pinned
+	if pinned {
+		legacy, err := originalPreWorkerController(e, d)
+		if err != nil {
+			return nil, false, err
+		}
+		native = !legacy
+	}
+	if !native && !bridgeControllerMatches(d, e.Journal.Environment, image, pinned) {
+		return nil, false, bad
 	}
 	for i := len(e.Journal.Entries) - 1; i >= 0; i-- {
 		x := e.Journal.Entries[i]
@@ -75,7 +108,7 @@ func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmen
 		}
 		p, j, err = managedTransportPostAcceptedStage(e.Store, e, x.Key)
 		if err != nil || j.Owners[id] != uid {
-			return nil, bad
+			return nil, false, bad
 		}
 		break
 	}
@@ -84,28 +117,33 @@ func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmen
 			continue
 		}
 		desired := v.Desired
-		if native {
+		if pinned {
 			// Only add the three verified pins to an accepted recipe. A valid
 			// digest in the live Pod alone does not identify an admitted image.
 			desired = deploymentplan.Clone(desired)
 			c := managedNamedField(environmentPKIPod(desired)["containers"], "pki-controller")
 			if c == nil || !crlScheduleImage.MatchString(deploymentplan.String(c["image"])) {
-				return nil, bad
+				return nil, false, bad
 			}
 			c["env"] = mergeEnvironmentNamedFields(c["env"], environmentCreateEnv(deviceControllerPins(root)))
 		}
 		if deploymentplan.Matches(desired, d) {
-			return d, nil
+			return d, native, nil
 		}
 	}
-	return nil, bad
+	return nil, false, bad
 }
 
-func legacyDeviceControllerMatches(d deploymentplan.Object, env, image string) bool {
+// Pinned legacy callers have already verified all three pins against
+// the original Root. Preserve every other legacy workload constraint.
+func bridgeControllerMatches(d deploymentplan.Object, env, image string, pinned bool) bool {
 	spec := environmentPKIPod(d)
 	c := managedNamedField(spec["containers"], "pki-controller")
 	if c["envFrom"] != nil || spec["serviceAccountName"] != "pki-controller" || len(certIssuerObjectList(spec["containers"])) != 1 || mqttFoundationEnv(c, "PKI_ENVIRONMENT") != env || image != "" && c["image"] != image || deploymentplan.Map(d["metadata"])["deletionTimestamp"] != nil || deploymentplan.Map(d["spec"])["replicas"] != float64(1) || deploymentplan.Map(d["spec"])["paused"] == true || !retainedSnapshotReady(d) {
 		return false
+	}
+	if pinned {
+		return true
 	}
 	for _, v := range certIssuerObjectList(c["env"]) {
 		switch deploymentplan.Map(v)["name"] {
@@ -151,11 +189,11 @@ func deviceAgent(env string) string {
 	return fmt.Sprintf("gui/%d/com.rtk-cloud.crl-create-device.%s", os.Getuid(), env)
 }
 func (r *maintenanceRuntime) checkDeviceTick(ctx context.Context, e *environmentCreateExecution, root environmentCreateRegisteredIssuer, c createRootCRLRecord, t deviceTick, now time.Time) error {
-	d, err := r.deviceController(ctx, e, "")
+	d, native, err := r.deviceController(ctx, e, "")
 	if err != nil {
 		return errors.New("device-original-controller-unverified")
 	}
-	if createDeviceControllerMatches(d, root) {
+	if native {
 		if t.UID != deploymentplan.Map(d["metadata"])["uid"] || t.Issuer != root.ID || t.Pin != root.RootFingerprint || t.Environment != root.Environment {
 			return errors.New("device-native-owner-changed")
 		}
@@ -187,14 +225,21 @@ func (r *maintenanceRuntime) runDeviceTick(ctx context.Context, plan, image, rev
 	if err != nil {
 		return err
 	}
-	d, err := r.deviceController(ctx, e, image)
+	d, native, err := r.deviceController(ctx, e, image)
 	if err != nil {
 		return err
+	}
+	pinnedBridge := !native && createDeviceControllerMatches(d, root)
+	if pinnedBridge && (image == "" || revision != preDeviceWorkerRevision) {
+		return errors.New("Device bridge requires the admitted pre-worker helper revision")
 	}
 	var prior deviceTick
 	have := maintenanceRead(r.store, deviceTickPath, &prior) == nil && prior.Plan == plan
 	uid := deploymentplan.String(deploymentplan.Map(d["metadata"])["uid"])
 	origin := devicePrefix(e, len(e.Journal.Entries))
+	if have && prior.Native && pinnedBridge {
+		return errors.New("cannot demote a pinned native Device controller")
+	}
 	if have {
 		if prior.Environment != root.Environment || prior.UID != uid || prior.Issuer != root.ID || prior.Pin != root.RootFingerprint {
 			return errors.New("Device heartbeat identity changed")
@@ -211,13 +256,13 @@ func (r *maintenanceRuntime) runDeviceTick(ctx context.Context, plan, image, rev
 	now := time.Now().UTC()
 	c, issues := readDeviceCRL(ctx, r, root, now)
 	tick := deviceTick{Environment: root.Environment, Plan: plan, Issuer: root.ID, Pin: root.RootFingerprint, UID: uid, Origin: origin, Digest: c.Digest, Number: c.Number, NextUpdate: c.NextUpdate}
-	if createDeviceControllerMatches(d, root) {
+	if native {
 		if err := r.nativeDeviceReady(ctx, d, root, c, now); err != nil {
 			return err
 		}
 		tick.Native = true
 	} else if len(issues) != 0 || !r.deviceACKs(ctx, c) || !have || !prior.matches(e, root, d, c) {
-		b := &deviceBridge{deviceTick: tick, Image: image, Spec: deploymentplan.Digest(d["spec"])}
+		b := &deviceBridge{deviceTick: tick, Image: image, Spec: deploymentplan.Digest(d["spec"]), preWorker: pinnedBridge}
 		r.device = b
 		if err := runConfiguredCRLMaintenance(ctx, r, true, true, image, revision, 0, out, diagnostics); err != nil {
 			return err
@@ -260,8 +305,8 @@ func (r *maintenanceRuntime) renewDevice(ctx context.Context) error {
 	if err != nil || root.ID != b.Issuer || root.RootFingerprint != b.Pin {
 		return errors.New("original Device issuer changed")
 	}
-	d, err := r.deviceController(ctx, e, b.Image)
-	if err != nil || !b.sameController(d) || !legacyDeviceControllerMatches(d, e.Journal.Environment, b.Image) {
+	d, native, err := r.deviceController(ctx, e, b.Image)
+	if err != nil || native || !b.sameController(d) || b.preWorker != createDeviceControllerMatches(d, root) {
 		return errors.New("original Device controller changed")
 	}
 	var doc map[string]any
@@ -337,7 +382,11 @@ func (b *deviceBridge) checkTransport(d deploymentplan.Object) error {
 // helper to the active public anchor, retaining the projected auth audience.
 func (b *deviceBridge) manifest(cfg deploymentConfig, image string, raw []byte) ([]byte, error) {
 	var d deploymentplan.Object
-	if cfg.Environment != b.Environment || image != b.Image || json.Unmarshal(raw, &d) != nil || !b.sameController(d) || !legacyDeviceControllerMatches(d, b.Environment, image) || b.checkTransport(d) != nil {
+	if cfg.Environment != b.Environment || image != b.Image || b.Native || json.Unmarshal(raw, &d) != nil || !b.sameController(d) {
+		return nil, errors.New("Device helper owner changed")
+	}
+	root := environmentCreateRegisteredIssuer{ID: b.Issuer, RootFingerprint: b.Pin}
+	if b.preWorker != createDeviceControllerMatches(d, root) || !bridgeControllerMatches(d, b.Environment, image, b.preWorker) || b.checkTransport(d) != nil {
 		return nil, errors.New("Device helper controller or transport changed")
 	}
 	c := managedNamedField(environmentPKIPod(d)["containers"], "pki-controller")

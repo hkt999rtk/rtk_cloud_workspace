@@ -194,9 +194,15 @@ func environmentReleaseProgressCommand(key string, run environmentReleaseCommand
 }
 
 func verifyEnvironmentReleaseWithCommand(ctx context.Context, cfg deploymentConfig, release environmentRelease, run func(context.Context, string, ...string) ([]byte, error), selectedEvidence ...environmentImageSelection) error {
+	return verifyReleaseFromCheckout(ctx, cfg, cfg.Workspace, release, run, selectedEvidence...)
+}
+
+// The root checkout supplies the Git HEAD and gitlinks. Service source and
+// schema checks always use the actual service checkouts consumed by Create.
+func verifyReleaseFromCheckout(ctx context.Context, cfg deploymentConfig, checkout string, release environmentRelease, run func(context.Context, string, ...string) ([]byte, error), selectedEvidence ...environmentImageSelection) error {
 	nextStep, abortSteps := environmentDeploymentSteps(ctx)
 	defer abortSteps()
-	if err := verifyEnvironmentReleaseCheckout(ctx, cfg.Workspace, release.WorkspaceRevision, environmentReleaseProgressCommand("workspace", run, nextStep)); err != nil {
+	if err := verifyEnvironmentReleaseCheckout(ctx, checkout, release.WorkspaceRevision, environmentReleaseProgressCommand("workspace", run, nextStep)); err != nil {
 		return environmentReleaseFailure(err, "deployment.release.source", "workspace", "executing workspace revision does not match the selected immutable release", environmentReleaseSourceNext)
 	}
 	store, err := newSecretStore("", cfg.Environment)
@@ -277,7 +283,7 @@ func verifyEnvironmentReleaseWithCommand(ctx context.Context, cfg deploymentConf
 		}
 		// The workspace release, service revision and OCI publication must all
 		// identify the same source. Never borrow CI evidence from a newer HEAD.
-		raw, err := imageRun(ctx, "git", "-C", cfg.Workspace, "ls-tree", release.WorkspaceRevision, "--", source.RepoPath)
+		raw, err := imageRun(ctx, "git", "-C", checkout, "ls-tree", release.WorkspaceRevision, "--", source.RepoPath)
 		if err != nil {
 			return environmentReleaseFailure(err, "deployment.release.source", key, "selected workspace release gitlink cannot be read", environmentReleaseSourceNext)
 		}
