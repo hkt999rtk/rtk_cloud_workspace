@@ -537,8 +537,8 @@ func executeEnvironmentCreateAfterProvider(ctx context.Context, cfg deploymentCo
 }
 
 func executeEnvironmentCreateWithRuntime(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, receipts map[string]environmentCreateProviderReceipt, store secretStore, operator map[string]string, execution *environmentCreateExecution, out io.Writer, runtime environmentCreateBootstrapRuntime, apply environmentCreateBootstrapApply) error {
+	resumeProducts, err := resumeApplicationProducts(ctx, cfg, plan, execution, &runtime, apply)
 	bootstrapCtx := withEnvironmentCreateBootstrapRuntime(ctx, runtime)
-	resumeProducts, err := consumeApplicationProducts(ctx, execution, runtime)
 	if err != nil {
 		return err
 	}

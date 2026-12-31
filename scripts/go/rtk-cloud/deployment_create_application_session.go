@@ -18,15 +18,16 @@ import (
 const factoryACKSubject = "service:factory-enroll"
 
 type applicationSessionRenewal struct {
-	prior      *applicationFactorySession
-	pending    []string
-	source     managedSessionState
-	recovery   createServiceSessionRecovery
-	original   deploymentplan.Definition
-	mount      applicationMount
-	failed     *applicationFailedJob
-	definition deploymentplan.Definition
-	authorized string
+	expiredProduct *expiredProductSession
+	prior          *applicationFactorySession
+	pending        []string
+	source         managedSessionState
+	recovery       createServiceSessionRecovery
+	original       deploymentplan.Definition
+	mount          applicationMount
+	failed         *applicationFailedJob
+	definition     deploymentplan.Definition
+	authorized     string
 }
 
 func applicationSessionRemainder(cfg deploymentConfig, intent createServiceSessionIntent, observed, state managedSessionState, now time.Time) ([]string, error) {
@@ -88,18 +89,21 @@ func (a *applicationSessionRenewal) prepare(ctx context.Context, cfg deploymentC
 	if err != nil {
 		return err
 	}
-	r.Review = a.reviewDigest(e, source, clients)
-	previous, retained := r.Intent.SessionID, len(a.source.Installed)
-	if f := a.prior; f != nil {
-		if r.Review != f.Review || r.StaleRenewal == nil || f.Review != applicationRoutingReview(e.Journal) {
-			return sessionBlock("identity", "Factory renewal no longer matches the original key, clients or journal")
+	routingClients := clients
+	if a.expiredProduct != nil {
+		if runtime.applicationResume == nil || runtime.applicationResume.allClients != clients || !environmentPreflightDigest.MatchString(runtime.applicationResume.clients) {
+			return sessionBlock("identity", "product enrollment has no original client inventory")
 		}
-		previous, retained = f.Intent.SessionID, retained+1
-		r.Review = f.productReview()
+		routingClients = runtime.applicationResume.clients
 	}
-	r.RenewedIntent.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, r.Review, previous)
-	r.RenewedIntent.Subjects = slices.Clone(a.pending)
-	r.RenewedCertPath = "/run/pki-bootstrap/renew-" + r.Review[:12] + "/bootstrap.crt"
+	r.Review = a.reviewDigest(e, source, routingClients)
+	if err := a.selectSuccessor(e, clients); err != nil {
+		return err
+	}
+	retained := len(a.source.Installed)
+	if a.prior != nil {
+		retained++
+	}
 	a.original, err = applicationSessionJob(job.Desired, e.Journal.PlanSHA256, plan.Stack, image, r)
 	if err != nil {
 		return err
@@ -109,6 +113,35 @@ func (a *applicationSessionRenewal) prepare(ctx context.Context, cfg deploymentC
 	}
 	fmt.Fprintf(out, "session=expired retained_acks=%d pending=%d renewal=original-key execution_required=true\n", retained, len(a.pending))
 	return e.Check(ctx)
+}
+
+func (a *applicationSessionRenewal) selectSuccessor(e *environmentCreateExecution, clients string) error {
+	r := &a.recovery
+	previous := r.Intent.SessionID
+	if f := a.prior; f != nil {
+		routing := applicationRoutingReview(e.Journal)
+		if a.expiredProduct != nil {
+			h := completedApplicationProducts(e.Journal)
+			if h == nil || h.review != f.productReview() || h.session != a.expiredProduct.Intent.SessionID {
+				return sessionBlock("identity", "original product checkpoint changed")
+			}
+			routing = h.routing
+		}
+		if r.Review != f.Review || r.StaleRenewal == nil || f.Review != routing {
+			return sessionBlock("identity", "Factory renewal no longer matches the original key, clients or journal")
+		}
+		previous = f.Intent.SessionID
+		r.Review = f.productReview()
+		if p := a.expiredProduct; p != nil {
+			previous = p.Intent.SessionID
+			r.Review = p.review(clients)
+			r.StaleSeeds = []createServiceSessionObserved{*r.StaleRenewal, p.Observed}
+		}
+	}
+	r.RenewedIntent.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, r.Review, previous)
+	r.RenewedIntent.Subjects = slices.Clone(a.pending)
+	r.RenewedCertPath = "/run/pki-bootstrap/renew-" + r.Review[:12] + "/bootstrap.crt"
+	return nil
 }
 
 func applicationSessionJob(source deploymentplan.Object, parent, stack string, image environmentReleaseImage, r *createServiceSessionRecovery) (deploymentplan.Definition, error) {
@@ -236,7 +269,11 @@ func (a *applicationSessionRenewal) activate(ctx context.Context, cfg deployment
 	}
 	a.authorized = "" // one execution only, including an uncertain result
 	recheck := createServiceSessionRecovery{Ceremony: r.Ceremony, ManagedTransportRecovery: &createManagedTransportRecovery{}}
-	if err := preparePartialSessionCustody(ctx, cfg, e.Store, e, runtime.Backend, &recheck, a.verifyInventory(app.clients)); err != nil {
+	clients := app.clients
+	if a.expiredProduct != nil {
+		clients = app.allClients
+	}
+	if err := preparePartialSessionCustody(ctx, cfg, e.Store, e, runtime.Backend, &recheck, a.verifyInventory(clients)); err != nil {
 		return empty, err
 	}
 	if recheck.OriginalKeySHA != r.OriginalKeySHA || recheck.OriginalCSRSHA != r.OriginalCSRSHA || deploymentplan.Digest(recheck.Intent) != deploymentplan.Digest(r.Intent) {
@@ -352,7 +389,11 @@ func (a *applicationSessionRenewal) verifyPair(ctx context.Context, cfg deployme
 	if err := a.checkPair(s, old, current, now, done); err != nil {
 		return err
 	}
-	return a.verifyFactory(ctx, cfg, runtime, true, current.Status == "active" && current.Expires.After(now))
+	active := current.Status == "active" && current.Expires.After(now)
+	if err := a.verifyFactory(ctx, cfg, runtime, true, active); err != nil {
+		return err
+	}
+	return a.verifyExpiredProduct(ctx, cfg, runtime, true, active)
 }
 
 func (a *applicationSessionRenewal) checkPair(s environmentCreateServiceCeremony, old, current managedSessionState, now time.Time, done bool) error {
@@ -372,8 +413,11 @@ func (a *applicationSessionRenewal) checkSuccessor(s environmentCreateServiceCer
 		return sessionBlock("identity", "successor differs from its exact pending subjects or credential")
 	}
 	intent := a.recovery.RenewedIntent
-	if s.BootstrapSessionID != intent.SessionID || s.Root.RootFingerprint != intent.RootSHA || s.Intermediate.ID != intent.IssuerID || current.OtherActive != 0 || current.Fingerprint == a.source.Fingerprint || a.prior != nil && current.Fingerprint == a.prior.State.Fingerprint || !environmentPreflightDigest.MatchString(current.Fingerprint) || !slices.Equal(intent.Subjects, a.pending) || current.Expires.IsZero() {
+	if s.BootstrapSessionID != intent.SessionID || s.Root.RootFingerprint != intent.RootSHA || s.Intermediate.ID != intent.IssuerID || current.OtherActive != 0 || current.Fingerprint == a.source.Fingerprint || a.expiredProduct != nil && current.Fingerprint == a.expiredProduct.State.Fingerprint || a.prior != nil && current.Fingerprint == a.prior.State.Fingerprint || !environmentPreflightDigest.MatchString(current.Fingerprint) || !slices.Equal(intent.Subjects, a.pending) || current.Expires.IsZero() {
 		return bad()
+	}
+	if !done && len(current.Installed) == 0 && issuerEnrollmentSessionExpired(intent, current, now) {
+		return sessionBlock("expired", "successor authorization expired before installation")
 	}
 	ack := productSessionInstallations{Session: current.Session, Issuer: current.Issuer, Root: current.Root, Subjects: current.Subjects, Installed: current.Installed, Status: current.Status, Expires: current.Expires}
 	complete, err := productInstallationsComplete(ack, s, a.pending, now)

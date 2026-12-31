@@ -66,6 +66,7 @@ type applicationResumeExecutor func(context.Context, string, *deploymentplan.Pla
 
 type createApplicationResume struct {
 	products             *applicationProducts
+	ackSession           *environmentCreateServiceCeremony // execution only, after verified handoff
 	allClients           string
 	records              *applicationProductRecords
 	routed               bool
@@ -375,6 +376,9 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 			}
 			if r.records == nil || deploymentplan.Digest(r.records.installed.Ceremony) != deploymentplan.Digest(next) {
 				return productHistoryError("installed session differs from recorded ceremony")
+			}
+			if r.renewal.expiredProduct != nil {
+				fmt.Fprintln(out, "session=expired product_ack_renewal=required execution_required=true")
 			}
 			fmt.Fprintln(out, "retained_acks=9 pending=5 original_key=verified custody_reader=verified")
 		} else if a := r.renewal; a != nil && a.prior != nil {

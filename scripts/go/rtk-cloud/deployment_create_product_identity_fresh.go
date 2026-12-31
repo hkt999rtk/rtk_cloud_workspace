@@ -380,7 +380,7 @@ func applyEnvironmentFreshProductBindings(ctx context.Context, cfg deploymentCon
 	if err != nil {
 		return err
 	}
-	installed, err := readEffectiveFreshProductInstalled(e.Store, e, &program.Lifecycle)
+	installed, err := workloadProductSession(ctx, e.Store, e, &program.Lifecycle)
 	if err != nil {
 		return err
 	}
@@ -414,7 +414,12 @@ func applyEnvironmentFreshProductBindings(ctx context.Context, cfg deploymentCon
 		if rt.Execution != e || app == nil || app.renewal == nil || len(inventory) != 1 || installed.Ceremony.BootstrapSessionID != app.renewal.recovery.RenewedIntent.SessionID {
 			return productHistoryError("missing approved cleanup session")
 		}
-		_, core, err := acceptedCurrentCoreStage(e.Store, e)
+		var core deploymentplan.Journal
+		if app.ackSession != nil {
+			_, core, err = managedTransportPostAcceptedStage(e.Store, e, "kubernetes/"+productACKStage(app.renewal))
+		} else {
+			_, core, err = acceptedCurrentCoreStage(e.Store, e)
+		}
 		if err != nil {
 			return err
 		}
@@ -440,7 +445,7 @@ func bindFreshProductTargetDefinitions(ctx context.Context, cfg deploymentConfig
 		return nil, err
 	}
 	l := &program.Lifecycle
-	installed, err := readEffectiveFreshProductInstalled(store, e, l)
+	installed, err := workloadProductSession(ctx, store, e, l)
 	if err != nil {
 		return nil, err
 	}
@@ -536,7 +541,7 @@ func finishEnvironmentCreateFreshProducts(ctx context.Context, cfg deploymentCon
 		return nil, err
 	}
 	l := &program.Lifecycle
-	installed, err := readEffectiveFreshProductInstalled(store, e, l)
+	installed, err := workloadProductSession(ctx, store, e, l)
 	if err != nil {
 		return nil, err
 	}

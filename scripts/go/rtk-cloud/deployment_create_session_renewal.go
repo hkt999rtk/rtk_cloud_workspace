@@ -631,6 +631,9 @@ func retireExpiredServiceBootstrapCopies(ctx context.Context, cfg deploymentConf
 			if f := app.renewal.prior; f != nil && r.StaleRenewal != nil && sessionID == f.State.Session && sessionID == r.StaleRenewal.Cleanup.SessionID {
 				ancestor = f.State
 			}
+			if p := app.renewal.expiredProduct; p != nil && sessionID == p.State.Session && sessionID == p.Observed.Cleanup.SessionID {
+				ancestor = p.State
+			}
 			if r != &app.renewal.recovery || sessionID != ancestor.Session || !slices.Equal(session.Installed, ancestor.Installed) || current.BootstrapSessionID != r.RenewedIntent.SessionID {
 				return createProviderRecoveryBlock("original session acknowledgments changed before cleanup")
 			}

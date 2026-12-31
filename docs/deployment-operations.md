@@ -2122,6 +2122,21 @@ can start the new temporary bootstrap Job. Finalization requires 8 original,
 identity, conflicting session or unexpected ACK blocks this path. Do not rerun a signing Job after an uncertain
 outcome. Inspect the recorded child and native session before proceeding.
 
+If the five-product session expires after public TLS publication, keep the
+original Release, the complete 217-entry history and the installed outputs.
+The shared review checks all three session observations and the original
+key, CSR, reader and certificate owners. An elapsed active row and an
+expired row both require zero competing sessions. Only the exact 8 + 1 + 0
+ACK distribution qualifies. Verify the five original product issuances
+before requesting a new authorization. A partial product ACK, an identity
+mismatch or uncertain Job outcome blocks continuation.
+
+Qualification admits one original-key bootstrap Job for the five pending
+installation ACKs. Only a subsequent authorized execution can start it.
+The enrollment session, five product certificates and placement remain
+unchanged. Use the successor for ACKs and Controller cleanup only. Never
+restart enrollment, republish public TLS or edit an expired session.
+
 For dev and staging, the same application review and create preflight also
 check the original Bound ReadWriteOnce claim and the sole Ready custody Pod,
 including its ReplicaSet and Deployment ownership. The scheduler must place

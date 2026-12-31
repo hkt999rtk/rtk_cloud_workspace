@@ -261,7 +261,9 @@ func freshProductPreparationDefinitions(ctx context.Context, cfg deploymentConfi
 		return nil, err
 	}
 	binding, err := readFreshProductSessionSuccessor(store, e, l)
-	if err != nil || binding == nil {
+	rt, _ := ctx.Value(environmentCreateBootstrapRuntimeKey{}).(environmentCreateBootstrapRuntime)
+	app := rt.applicationResume
+	if err != nil || binding == nil && (app == nil || app.ackSession == nil) {
 		return defs, err
 	}
 	var frozen *deploymentplan.Plan
@@ -280,7 +282,11 @@ func freshProductPreparationDefinitions(ctx context.Context, cfg deploymentConfi
 		}
 	}
 	birthStages := map[string]string{}
-	stages := []string{l.FreshResume.CustodyStage}
+	reader, _, err := productReaderBinding(e, l, original.Ceremony)
+	if err != nil {
+		return nil, err
+	}
+	stages := []string{reader}
 	for _, output := range l.Outputs {
 		stages = append(stages, "product-identities-"+productIdentityScope(l)[:12]+"-enroll-"+strings.TrimPrefix(output.Subject, "service:"))
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"io"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -216,14 +217,17 @@ func (f *applicationFactorySession) productReview() string {
 
 // Reconstruct an already authorized session without a candidate issuance Job.
 func (a *applicationSessionRenewal) inheritProductSession(parent string, h *applicationProducts, next createServiceSessionIntent) error {
-	if a == nil || a.prior == nil || h == nil || a.recovery.StaleRenewal == nil || a.prior.Review != h.routing || a.prior.productReview() != h.review || len(a.pending) != 5 || len(a.source.Installed) != 8 || !slices.Equal(a.prior.State.Installed, []string{factoryACKSubject}) {
-		return productHistoryError("unexpected session lineage or ACK set")
+	if a == nil || a.prior == nil || h == nil || a.recovery.StaleRenewal == nil || a.prior.Review != h.routing || a.prior.productReview() != h.review {
+		return sessionBlock("identity", "product authorization lineage changed")
+	}
+	if len(a.pending) != 5 || len(a.source.Installed) != 8 || !slices.Equal(a.prior.State.Installed, []string{factoryACKSubject}) {
+		return sessionBlock("acks", "product authorization requires eight original ACKs and one Factory ACK")
 	}
 	expected := a.prior.Intent
 	expected.SessionID = sessionRenewalUUID(parent, h.review, expected.SessionID)
 	expected.Subjects = slices.Clone(a.pending)
 	if h.session != expected.SessionID || deploymentplan.Digest(expected) != deploymentplan.Digest(next) {
-		return productHistoryError("product session intent changed")
+		return sessionBlock("identity", "product session intent changed")
 	}
 	a.recovery.RenewedIntent = next
 	a.recovery.Review = h.review
@@ -231,7 +235,7 @@ func (a *applicationSessionRenewal) inheritProductSession(parent string, h *appl
 	return nil
 }
 
-func (r *createApplicationResume) restoreProductSession(ctx context.Context, cfg deploymentConfig, runtime environmentCreateBootstrapRuntime, s environmentCreateServiceCeremony) (environmentCreateServiceCeremony, error) {
+func (r *createApplicationResume) restoreProductSession(ctx context.Context, cfg deploymentConfig, runtime environmentCreateBootstrapRuntime, s environmentCreateServiceCeremony, productActive int) (environmentCreateServiceCeremony, error) {
 	var empty environmentCreateServiceCeremony
 	e, a, h := runtime.Execution, r.renewal, r.products
 	base := filepath.Join(e.Store.Root, "deployment/create", e.Journal.PlanSHA256, "bootstrap/service/session-renewal", h.review)
@@ -241,7 +245,7 @@ func (r *createApplicationResume) restoreProductSession(ctx context.Context, cfg
 		saved.Reader != s.CustodyReader || saved.Cleanup.SessionID != next.SessionID || saved.Cleanup.NamespaceUID != s.CleanupBinding.NamespaceUID ||
 		saved.Cleanup.KubernetesCA != s.CleanupBinding.KubernetesCA || saved.Cleanup.PolicySHA256 != s.CleanupBinding.PolicySHA256 || saved.Cleanup.ConfigMapName != "pki-bootstrap-cleanup-binding-"+h.session[:12] || saved.Cleanup.SecretUID != saved.UIDs[s.BootstrapCredentialNamespace] ||
 		len(saved.UIDs) != len(next.Namespaces) || validateEnvironmentBootstrapCleanupBinding(&saved.Cleanup, cfg.Environment) != nil {
-		return empty, productHistoryError("recorded product credential owners changed")
+		return empty, sessionBlock("identity", "recorded product credential owners changed")
 	}
 	if err := a.inheritProductSession(e.Journal.PlanSHA256, h, next); err != nil {
 		return empty, err
@@ -252,18 +256,29 @@ func (r *createApplicationResume) restoreProductSession(ctx context.Context, cfg
 	if err != nil {
 		return empty, err
 	}
-	if issuerEnrollmentSessionExpired(next, current, time.Now().UTC()) {
-		return empty, sessionBlock("expired", "recorded product authorization expired")
+	var recorded managedSessionState
+	if decodeEnvironmentJSON(saved.Session, &recorded) != nil {
+		return empty, sessionBlock("identity", "product session observation is unreadable")
 	}
-	if err = a.verifyPair(ctx, cfg, runtime, s, false); err != nil {
+	expired, err := a.productExpired(s, recorded, current, productActive, time.Now().UTC())
+	if err != nil {
 		return empty, err
 	}
-	key, csr, err := verifyRecordedBootstrapCustody(ctx, e, runtime.Backend, s, next, saved, current, "kubernetes/service-credential-secrets-renewal-"+h.review, "renew-"+h.review[:12]+"/bootstrap.crt", false)
+	if !expired {
+		if err = a.verifyPair(ctx, cfg, runtime, s, false); err != nil {
+			return empty, err
+		}
+	}
+	key, csr, err := verifyRecordedBootstrapCustody(ctx, e, runtime.Backend, s, next, saved, current, "kubernetes/service-credential-secrets-renewal-"+h.review, "renew-"+h.review[:12]+"/bootstrap.crt", expired)
 	if err != nil || key != a.recovery.OriginalKeySHA || csr != a.recovery.OriginalCSRSHA {
-		return empty, productHistoryError("product credential, key or CSR changed")
+		return empty, sessionBlock("identity", "product credential, key or CSR changed")
 	}
-	if _, err = bindApplicationProductReader(e, s, a); err != nil {
+	birth, err := bindApplicationProductReader(e, s, a)
+	if err != nil {
 		return empty, err
+	}
+	if expired {
+		a.expiredProduct = &expiredProductSession{*birth, next, current, saved}
 	}
 	return s, r.check(ctx, e)
 }
@@ -321,7 +336,17 @@ func (r *createApplicationResume) prepareProducts(ctx context.Context, cfg deplo
 	if err != nil {
 		return err
 	}
-	if err = a.verifyPair(ctx, cfg, runtime, s, false); err != nil {
+	if a.expiredProduct != nil {
+		if err = a.prepare(ctx, cfg, plan, runtime, a.recovery.Ceremony, r.allClients, io.Discard); err != nil {
+			return err
+		}
+		if err = a.recheckPlacement(ctx, cfg, runtime); err != nil {
+			return err
+		}
+		if err = a.qualify(ctx, cfg, plan, runtime, live); err != nil {
+			return err
+		}
+	} else if err = a.verifyPair(ctx, cfg, runtime, s, false); err != nil {
 		return err
 	}
 	return r.authorizeProductWorkload(ctx, runtime, plan, bindings, expected)
@@ -337,6 +362,12 @@ func (r *createApplicationResume) authorizeProductWorkload(ctx context.Context, 
 		return productHistoryError("incomplete product identity bindings")
 	}
 	proof := deploymentplan.Digest([]any{applicationResumeProfile, "workload", e.Journal.PlanSHA256, e.owner, r.prefixSHA, plan, runtime.Custody, r.routingSHA, r.publicCRLReview, r.crls.digests, r.allClients, a.recovery.RenewedIntent, a.recovery.OriginalKeySHA, a.recovery.OriginalCSRSHA, r.records.readerSHA, r.records.installed, bindings})
+	if a.expiredProduct != nil {
+		if err := r.checkProductCandidate(e, runtime.ServiceCeremony); err != nil {
+			return err
+		}
+		proof = deploymentplan.Digest([]any{proof, a.expiredProduct, a.recovery.Review, a.mount, a.recovery.Candidate.SHA256()})
+	}
 	if expected != "" && proof != expected {
 		return productHistoryError("product authorization changed after preflight")
 	}
@@ -383,7 +414,7 @@ func consumeApplicationProducts(ctx context.Context, e *environmentCreateExecuti
 		return false, nil
 	}
 	if h == nil || r == nil || r.products == nil || *r.products != *h || e != runtime.Execution || len(e.Journal.Entries) != r.count ||
-		r.renewal == nil || r.renewal.recovery.Candidate != nil || runtime.ServiceCeremony == nil || runtime.ServiceCeremony.BootstrapSessionID != h.session ||
+		r.renewal == nil || r.renewal.expiredProduct != nil || r.renewal.recovery.Candidate != nil || runtime.ServiceCeremony == nil || runtime.ServiceCeremony.BootstrapSessionID != h.session ||
 		r.renewal.recovery.RenewedIntent.SessionID != h.session || r.renewal.recovery.Review != h.review || !environmentPreflightDigest.MatchString(r.proof) || r.renewal.authorized != r.proof {
 		return false, productHistoryError("missing workload continuation authority")
 	}
