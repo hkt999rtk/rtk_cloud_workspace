@@ -1064,10 +1064,10 @@ func TestProductIdentityFreshFourteenResumesAdmittedProgramWithRecoveryContext(t
 	runFreshFourteenProductProtocol(t, true)
 }
 
-func runFreshFourteenProductProtocol(t *testing.T, resumed bool, tail ...func(*testing.T, *productProtocolFixture, environmentCreateServiceCeremony, []deploymentplan.Definition)) {
+func startFreshProductProtocol(t *testing.T, registration bool) (*productProtocolFixture, environmentCreateServiceCeremony, []deploymentplan.Definition) {
 	t.Helper()
 	var f *productProtocolFixture
-	if len(tail) == 1 {
+	if registration {
 		f = newProductProtocolFixtureForRegistration(t, false, 24*time.Hour, true)
 	} else {
 		f = newProductProtocolFixture(t, false)
@@ -1103,6 +1103,13 @@ func runFreshFourteenProductProtocol(t *testing.T, resumed bool, tail ...func(*t
 	if err = f.apply(t.Context(), "managed-complete-issuer", controls); err != nil {
 		t.Fatal("original maintained temporary issuer stage", err)
 	}
+	return f, s, controls
+}
+
+func runFreshFourteenProductProtocol(t *testing.T, resumed bool, tail ...func(*testing.T, *productProtocolFixture, environmentCreateServiceCeremony, []deploymentplan.Definition)) {
+	t.Helper()
+	f, s, controls := startFreshProductProtocol(t, len(tail) == 1)
+	var err error
 	producerApply := environmentCreateBootstrapApply(f.apply)
 	var originalProgram []byte
 	var firstIdentity string

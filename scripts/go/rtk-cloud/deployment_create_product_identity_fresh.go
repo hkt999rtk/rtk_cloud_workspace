@@ -38,6 +38,9 @@ func readFreshProductProgram(store secretStore, e *environmentCreateExecution) (
 	if deploymentplan.Digest(l.Policy) != deploymentplan.Digest(findEnvironmentCreateDomainPolicy(original.Bootstrap, "service")) || len(l.Outputs) != len(original.Bootstrap.ProductIdentities) || len(l.Outputs) == 0 {
 		return nil, environmentCreateBootstrapBlocker("fresh products differ from the original fully qualified create plan")
 	}
+	if l.ApplicationSession != nil && l.FreshResume != nil {
+		return nil, productHistoryError("ambiguous custody source")
+	}
 	if l.FreshResume == nil && deploymentplan.Digest(l.Bootstrap) != deploymentplan.Digest(original.Bootstrap) {
 		return nil, environmentCreateBootstrapBlocker("fresh bootstrap differs from its original qualified plan")
 	}
@@ -111,6 +114,15 @@ func executeEnvironmentCreateFreshProductIdentities(ctx context.Context, cfg dep
 		}
 		l := createNormalTailProductLifecycle{FreshResume: resume, ParentSHA256: runtime.ExecutionSHA256, SourceSHA256: deploymentplan.Digest(runtime.Execution.Journal), OwnerSHA256: deploymentplan.Digest(runtime.Execution.owner), Root: s.Root, Intermediate: s.Intermediate, Policy: findEnvironmentCreateDomainPolicy(p, "service"), Bootstrap: p, StorageClass: firstNonEmpty(cfg.Values["LKE_STORAGE_CLASS"], "linode-block-storage-retain"), TransportCAPEM: runtime.TransportCAPEM, Outputs: slices.Clone(p.ProductIdentities)}
 		l.NativeRegistration = cfg.Values["PKI_STATE_BACKEND"] == "openbao"
+		if app := runtime.applicationResume; app != nil && app.renewal != nil {
+			if resume != nil {
+				return productHistoryError("ambiguous custody source")
+			}
+			l.ApplicationSession, err = bindApplicationProductReader(runtime.Execution, s, app.renewal)
+			if err != nil {
+				return err
+			}
+		}
 		l.SourceDefinitions, err = environmentFreshConnectivitySource(cfg, p)
 		if err != nil {
 			return err
@@ -354,13 +366,13 @@ func restoreEnvironmentFreshProductBootstrap(ctx context.Context, cfg deployment
 	if err != nil {
 		return empty, false, err
 	}
-	if err = applyEnvironmentFreshProductBindings(ctx, cfg, runtime.Execution, &b); err != nil {
+	if err = applyEnvironmentFreshProductBindings(ctx, cfg, runtime.Execution, &b, live); err != nil {
 		return empty, false, err
 	}
 	return b, true, runtime.Execution.Check(ctx)
 }
 
-func applyEnvironmentFreshProductBindings(ctx context.Context, cfg deploymentConfig, e *environmentCreateExecution, b *environmentIdentityBindings) error {
+func applyEnvironmentFreshProductBindings(ctx context.Context, cfg deploymentConfig, e *environmentCreateExecution, b *environmentIdentityBindings, inventory ...[]deploymentplan.Object) error {
 	if e == nil || createOpenBaoACKCompletionEntry(e.Journal, "product-identities/fresh") == nil {
 		return nil
 	}
@@ -395,6 +407,20 @@ func applyEnvironmentFreshProductBindings(ctx context.Context, cfg deploymentCon
 	} else if binding != nil {
 		cleanup := installed.Ceremony.CleanupBinding
 		b.BootstrapCleanup = &cleanup
+	}
+	rt, _ := ctx.Value(environmentCreateBootstrapRuntimeKey{}).(environmentCreateBootstrapRuntime)
+	app := rt.applicationResume
+	if program.Lifecycle.ApplicationSession != nil || app != nil && app.renewal != nil {
+		if rt.Execution != e || app == nil || app.renewal == nil || len(inventory) != 1 || installed.Ceremony.BootstrapSessionID != app.renewal.recovery.RenewedIntent.SessionID {
+			return productHistoryError("missing approved cleanup session")
+		}
+		_, core, err := acceptedCurrentCoreStage(e.Store, e)
+		if err != nil {
+			return err
+		}
+		if err = bindApplicationProductCleanup(b, inventory[0], installed.Ceremony, core.Owners); err != nil {
+			return err
+		}
 	}
 	b.ProductIdentities = &environmentFreshProductBinding{ParentSHA256: e.Journal.PlanSHA256, ScopeSHA256: productIdentityScope(&program.Lifecycle), SessionID: installed.Ceremony.BootstrapSessionID, IssuerID: installed.Ceremony.Intermediate.ID, EnrollmentSessionID: installed.EnrollmentSessionID}
 	return e.Check(ctx)

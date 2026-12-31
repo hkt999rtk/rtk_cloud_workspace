@@ -44,7 +44,7 @@ func observeEnvironmentTargetBindings(ctx context.Context, cfg deploymentConfig,
 			if err := applyManagedLateBootstrapBindings(ctx, cfg, runtime, &bindings, live); err != nil {
 				return bindings, err
 			}
-			if err := applyEnvironmentFreshProductBindings(ctx, cfg, runtime.Execution, &bindings); err != nil {
+			if err := applyEnvironmentFreshProductBindings(ctx, cfg, runtime.Execution, &bindings, live); err != nil {
 				return bindings, err
 			}
 			if err := omitAuthenticatedFreshPreparations(ctx, cfg, runtime, &bindings, live); err != nil {
@@ -109,10 +109,11 @@ func authenticatedFreshPreparationOwners(ctx context.Context, cfg deploymentConf
 	if err != nil {
 		return nil, err
 	}
-	stages := []string{"service-custody-reader"}
-	if l.FreshResume != nil {
-		stages[0] = l.FreshResume.CustodyStage
+	readerStage, _, err := productReaderBinding(e, l, original.Ceremony)
+	if err != nil {
+		return nil, err
 	}
+	stages := []string{readerStage}
 	for _, output := range l.Outputs {
 		stages = append(stages, "product-identities-"+productIdentityScope(l)[:12]+"-enroll-"+strings.TrimPrefix(output.Subject, "service:"))
 	}

@@ -95,7 +95,7 @@ func (a *applicationSessionRenewal) prepare(ctx context.Context, cfg deploymentC
 			return sessionBlock("identity", "Factory renewal no longer matches the original key, clients or journal")
 		}
 		previous, retained = f.Intent.SessionID, retained+1
-		r.Review = deploymentplan.Digest([]any{"application-product-renewal-v1", f.Review, f.Intent, f.State.Fingerprint, f.State.Expires, f.State.Installed})
+		r.Review = f.productReview()
 	}
 	r.RenewedIntent.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, r.Review, previous)
 	r.RenewedIntent.Subjects = slices.Clone(a.pending)

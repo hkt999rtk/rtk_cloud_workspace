@@ -34,7 +34,7 @@ func (o deviceOrigin) valid(e *environmentCreateExecution) bool {
 	j := e.Journal
 	j.Entries = j.Entries[:o.Count]
 	j.CompletedAt = time.Time{}
-	return applicationRecoveryCheckpoint(j)
+	return applicationResumeCheckpoint(j) || applicationRoutingReview(j) != ""
 }
 
 func legacyDeviceCheckpoint(e *environmentCreateExecution) bool {
@@ -56,7 +56,7 @@ func legacyDeviceCheckpoint(e *environmentCreateExecution) bool {
 	if err == nil && t.Plan == e.Journal.PlanSHA256 && t.Origin != (deviceOrigin{}) {
 		return t.Environment == e.Store.Environment && t.Origin.valid(e)
 	}
-	return e.Journal.CompletedAt.IsZero() && applicationRecoveryCheckpoint(e.Journal)
+	return e.Journal.CompletedAt.IsZero() && (applicationResumeCheckpoint(e.Journal) || applicationRoutingReview(e.Journal) != "")
 }
 
 // Only follow the exact execution recorded by the last successful tick.
@@ -153,14 +153,22 @@ func (t deviceTick) evidence() string {
 // Both qualification and execution require the updated bridge and independent
 // observer to have acknowledged the same original prefix before appending.
 func requireDeviceContinuity(ctx context.Context, e *environmentCreateExecution, loaded func(context.Context, string) bool) error {
-	if applicationRoutingReview(e.Journal) == "" || createOpenBaoACKCompletionEntry(e.Journal, "kubernetes/device-crl-controller") != nil {
+	if createOpenBaoACKCompletionEntry(e.Journal, "kubernetes/device-crl-controller") != nil {
+		return nil
+	}
+	// A completed product publication extends the routing checkpoint. It
+	// must not start a new maintenance lineage or bypass the original one.
+	count := len(e.Journal.Entries)
+	if h := completedApplicationProducts(e.Journal); h != nil {
+		count = h.originCount
+	} else if applicationRoutingReview(e.Journal) == "" {
 		return nil
 	}
 	var tick deviceTick
 	var report watchReport
 	now := time.Now().UTC()
 	if maintenanceRead(e.Store, deviceTickPath, &tick) != nil || tick.Plan != e.Journal.PlanSHA256 || tick.Environment != e.Store.Environment ||
-		!tick.Origin.valid(e) || tick.Origin.Count != len(e.Journal.Entries) || tick.Checked.Before(e.Journal.AdmittedAt) || tick.Checked.After(now) || now.Sub(tick.Checked) >= 45*time.Minute ||
+		!tick.Origin.valid(e) || tick.Origin.Count != count || tick.Checked.Before(e.Journal.AdmittedAt) || tick.Checked.After(now) || now.Sub(tick.Checked) >= 45*time.Minute ||
 		!tick.NextUpdate.After(now.Add(24*time.Hour)) || maintenanceRead(e.Store, watchPath, &report) != nil || report.DeviceOrigin != tick.Origin.Prefix || report.DeviceEvidence != tick.evidence() ||
 		!freshCreateWatch(e, report, now) || !loaded(ctx, createWatchTarget(e.Store.Environment)) || !tick.Native && !loaded(ctx, deviceAgent(e.Store.Environment)) {
 		return environmentCreateBootstrapBlocker("original Device renewal and independent watch must confirm the routed Create prefix before continuation")
