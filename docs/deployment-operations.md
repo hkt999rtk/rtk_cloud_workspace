@@ -2065,6 +2065,15 @@ and handoffs, five issuer publications, existing clients, serving Secrets,
 and the two application child plans. An active original session remains
 valid only for the recorded issuer, fingerprint, expiry and targets.
 
+For resumed dev and staging applications keep `RTK_CLOUD_WORKSPACE` at
+the original configuration path. If that checkout has advanced, the Release
+gate requires the exact admitted revision to be a local ancestor and checks
+the selected environment, deployment inputs and submodule declaration for
+drift. It checks out that revision privately to verify HEAD and gitlinks.
+The service checkouts at the original path must still match those gitlinks.
+The operator's branch, index and working files stay in place. An unavailable
+revision or different service source blocks qualification.
+
 At this application checkpoint the scoped review, full preflight and
 execution read the latest signed CRL for every original issuer. The CRLs
 must cover the configured PKI window and the remaining command deadline.
@@ -5004,8 +5013,13 @@ must be refreshed at the original checkpoint. Never edit a heartbeat.
 
 Keep both agents loaded while the journal advances and after archival. The
 bridge refuses other generations and cannot replace a workload or repair
-its permissions. It stops writing when the Controller is pinned to avoid
-competing with a native writer. Investigate missing or failed scans promptly.
+its permissions. The original Video Cloud revision
+`0fb8e0a056063d99bc49f1194433e6f29da073f2` accepts Device pins but has
+no Device scan worker. For that revision both agents verify the image
+digest against the admitted Release and accepted Controller before using
+the bridge. The bridge also verifies its helper revision. A different
+pinned image must pass native checks. Missing or failed scans never enable
+a second writer. Investigate them promptly.
 Only retire the temporary agent once the same Controller UID and Root have
 a current successful scan, a verified signed CRL with over 24 hours remaining,
 both ACKs, a fresh `Native: true` tick and a healthy independent watch. An

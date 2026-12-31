@@ -201,3 +201,87 @@ func testDeviceHandoff(t *testing.T, e *environmentCreateExecution, cfg deployme
 	run(false)
 	watch("device-archive-unverified")
 }
+
+// Reproduce the original application prefix followed by the 37 additional
+// product and TLS receipts, with Device pins but no Device scan worker.
+func testPinnedDeviceBridge(t *testing.T, e *environmentCreateExecution, r *maintenanceRuntime, root environmentCreateRegisteredIssuer, d deploymentplan.Object, b deviceBridge, acks *[]string) {
+	t.Helper()
+	ctx := t.Context()
+	if len(e.Journal.Entries) != 217 || completedApplicationProducts(e.Journal) == nil {
+		t.Fatal("expected full product history")
+	}
+	before := deploymentplan.Digest(e.Journal)
+	b.Origin = devicePrefix(e, 180)
+	b.Checked = time.Now().UTC().Add(-4 * time.Hour)
+	if err := maintenanceWrite(e.Store, deviceTickPath, b.deviceTick); err != nil {
+		t.Fatal(err)
+	}
+	c := managedNamedField(environmentPKIPod(d)["containers"], "pki-controller")
+	c["env"] = mergeEnvironmentNamedFields(c["env"], environmentCreateEnv(deviceControllerPins(root)))
+	b.Spec = deploymentplan.Digest(d["spec"])
+	r.agentLoaded = func(_ context.Context, target string) bool {
+		return target == deviceAgent(root.Environment) || target == createWatchTarget(root.Environment)
+	}
+	run := func(rev string) error { return r.runDeviceTick(ctx, b.Plan, b.Image, rev, io.Discard, io.Discard) }
+	if run(strings.Repeat("f", 40)) == nil {
+		t.Fatal("foreign helper revision")
+	}
+	if err := run(preDeviceWorkerRevision); err != nil || r.device != nil {
+		t.Fatal("healthy legacy bridge attempted recovery", err)
+	}
+	var got deviceTick
+	if err := maintenanceRead(e.Store, deviceTickPath, &got); err != nil || got.Native || got.Origin != b.Origin || got.Digest != b.Digest || !got.Checked.After(b.Checked) {
+		t.Fatal("legacy heartbeat lost", err)
+	}
+	report := createDeviceWatch(ctx, e, r, time.Now().UTC())
+	if len(report.Issues) != 0 || report.DeviceEvidence != got.evidence() {
+		t.Fatal("watch failed", report.Issues)
+	}
+	if err := publishWatch(e.Store, report, func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireDeviceContinuity(ctx, e, r.agentLoaded); err != nil {
+		t.Fatal(err)
+	}
+	if err := requireDeviceContinuity(ctx, e, func(_ context.Context, label string) bool { return label == createWatchTarget(root.Environment) }); err == nil {
+		t.Fatal("accepted missing bridge")
+	}
+	if _, err := b.manifest(r.cfg, b.Image, mustProviderRecoveryJSON(d)); err == nil {
+		t.Fatal("pins alone authorized a helper")
+	}
+	b.preWorker = true
+	if _, err := b.manifest(r.cfg, b.Image, mustProviderRecoveryJSON(d)); err != nil {
+		t.Fatal("legacy helper profile", err)
+	}
+	*acks = (*acks)[:1]
+	if report = createDeviceWatch(ctx, e, r, time.Now().UTC()); !slices.Contains(report.Issues, "device-crl-ack-missing") {
+		t.Fatal("missing device ACK accepted", report.Issues)
+	}
+	*acks = append(*acks, "video-cloud-api")
+	c["image"] = b.Image + "-changed"
+	if run(preDeviceWorkerRevision) == nil {
+		t.Fatal("image drift")
+	}
+	c["image"] = b.Image
+	c["env"] = mergeEnvironmentNamedFields(c["env"], environmentCreateEnv(map[string]string{"PKI_DEVICE_ROOT_SHA256": deploymentplan.Digest("another root")}))
+	if run(preDeviceWorkerRevision) == nil {
+		t.Fatal("pin drift")
+	}
+	c["env"] = mergeEnvironmentNamedFields(c["env"], environmentCreateEnv(deviceControllerPins(root)))
+	other := *e
+	other.Journal.ArtifactSHA256 = deploymentplan.Digest("other admission")
+	if _, err := originalPreWorkerController(&other, d); err == nil {
+		t.Fatal("foreign admission")
+	}
+	got.Native = true
+	if err := maintenanceWrite(e.Store, deviceTickPath, got); err != nil {
+		t.Fatal(err)
+	}
+	if run(preDeviceWorkerRevision) == nil {
+		t.Fatal("demoted native heartbeat")
+	}
+	after, err := createWatchOwner(e.Store)
+	if err != nil || after == nil || deploymentplan.Digest(after.Journal) != before || deploymentplan.Digest(e.Journal) != before {
+		t.Fatal("journal changed", err)
+	}
+}

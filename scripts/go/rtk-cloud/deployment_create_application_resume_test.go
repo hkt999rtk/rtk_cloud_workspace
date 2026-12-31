@@ -14,9 +14,9 @@ import (
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
-func applicationResumeFixture(t *testing.T, env string) (*environmentCreateExecution, *createApplicationResume, *normalTailE2EBackend, applicationResumeExecutor) {
+func applicationResumeFixture(t *testing.T, env string, videoRevision ...string) (*environmentCreateExecution, *createApplicationResume, *normalTailE2EBackend, applicationResumeExecutor) {
 	t.Helper()
-	cfg, store, op, a := createStateFixture(t, env)
+	cfg, store, op, a := createStateFixture(t, env, videoRevision...)
 	e, err := startEnvironmentCreateExecution(t.Context(), cfg, a, op, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)

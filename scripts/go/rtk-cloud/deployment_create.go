@@ -171,7 +171,12 @@ func qualifyEnvironmentCreatePlanForCheckpoint(ctx context.Context, cfg deployme
 			}
 			return checkEnvironmentCreateAbsence(ctx, cfg, store)
 		}},
-		{"deployment.create.release", func(ctx context.Context) error { return verifyEnvironmentRelease(ctx, cfg, plan.Release) }},
+		{"deployment.create.release", func(ctx context.Context) error {
+			if original != nil && original.applicationResume != nil {
+				return verifyApplicationRelease(ctx, cfg, original.Execution, plan.Release)
+			}
+			return verifyEnvironmentRelease(ctx, cfg, plan.Release)
+		}},
 		{"deployment.create.provider", func(ctx context.Context) error {
 			if original != nil {
 				return verifyOpenBaoFirstOuterGates(ctx, cfg, store, original.Execution, original.Backend, operator)

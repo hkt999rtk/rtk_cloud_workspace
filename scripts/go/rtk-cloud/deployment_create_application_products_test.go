@@ -13,9 +13,9 @@ import (
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
-func applicationProductsFixture(t *testing.T, env string) (*environmentCreateExecution, *createApplicationResume, environmentCreateServiceCeremony, *normalTailE2EBackend) {
+func applicationProductsFixture(t *testing.T, env string, videoRevision ...string) (*environmentCreateExecution, *createApplicationResume, environmentCreateServiceCeremony, *normalTailE2EBackend) {
 	t.Helper()
-	e, r, backend, apply := applicationResumeFixture(t, env)
+	e, r, backend, apply := applicationResumeFixture(t, env, videoRevision...)
 	a := seedApplicationRenewalStages(t, e, true)
 	cfg, _, s, second, now := applicationRenewalFixture(t, env)
 	second.Session = a.recovery.RenewedIntent.SessionID
