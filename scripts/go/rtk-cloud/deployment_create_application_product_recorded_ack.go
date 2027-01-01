@@ -1,0 +1,234 @@
+package main
+
+import (
+	"context"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
+)
+
+// The grant was already installed. Its only remaining write before workload
+// compilation is the Controller cleanup handoff, never a new signing Job.
+type applicationRecordedACK struct {
+	Intent       createServiceSessionIntent
+	Ceremony     environmentCreateServiceCeremony
+	State        managedSessionState
+	Mount        applicationMount
+	Cleanup      *deploymentplan.Plan
+	qualifiedSHA string
+}
+
+func (g *applicationRecordedACK) executionDigest(custody *environmentCustodyBinding) string {
+	return deploymentplan.Digest([]any{g, custody})
+}
+
+func (a *applicationSessionRenewal) useRecordedACK(review string, intent createServiceSessionIntent) {
+	rec := &a.recovery
+	rec.Review, rec.RenewedIntent = review, intent
+	rec.RenewedCertPath = "/run/pki-bootstrap/renew-" + review[:12] + "/bootstrap.crt"
+	rec.StaleSeeds = []createServiceSessionObserved{*rec.StaleRenewal, a.expiredProduct.Observed}
+}
+
+func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg deploymentConfig, rt environmentCreateBootstrapRuntime, birth environmentCreateServiceCeremony) error {
+	// Preserve the birth session for enrollment and cleanup observation.
+	// Switch only after the current workload bindings have been validated.
+	e, a, h := rt.Execution, *r.renewal, r.products
+	p := a.expiredProduct
+	bad := func() error {
+		return sessionBlock("identity", "recorded product ACK grant differs from its original authorization")
+	}
+	if p == nil || a.recovery.StaleRenewal == nil || p.review(r.allClients) != h.ackReview || r.records == nil || r.records.readerSHA != p.Birth.PlanSHA256 {
+		return bad()
+	}
+	dir := filepath.Join(e.Store.Root, "deployment/create", e.Journal.PlanSHA256, "bootstrap/service/session-renewal", h.ackReview)
+	var intent createServiceSessionIntent
+	var saved createServiceSessionObserved
+	var state managedSessionState
+	if readExecutionJSON(filepath.Join(dir, "intent.json"), &intent) != nil || readExecutionJSON(filepath.Join(dir, "observed.json"), &saved) != nil || decodeEnvironmentJSON(saved.Session, &state) != nil {
+		return bad()
+	}
+	expected := p.Intent
+	expected.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, h.ackReview, h.session)
+	if deploymentplan.Digest(expected) != deploymentplan.Digest(intent) || !slices.Equal(intent.Subjects, a.pending) || len(a.pending) != 5 || saved.Reader != birth.CustodyReader || len(saved.UIDs) != len(intent.Namespaces) || validateEnvironmentBootstrapCleanupBinding(&saved.Cleanup, cfg.Environment) != nil {
+		return bad()
+	}
+	next := birth
+	next.BootstrapSessionID, next.BootstrapCredentialSecret = intent.SessionID, "service-bootstrap-"+intent.SessionID
+	next.CredentialUIDs, next.CleanupBinding = saved.UIDs, saved.Cleanup
+	old := birth.CleanupBinding
+	if saved.Cleanup.SessionID != intent.SessionID || saved.Cleanup.NamespaceUID != old.NamespaceUID ||
+		saved.Cleanup.KubernetesCA != old.KubernetesCA || saved.Cleanup.PolicySHA256 != old.PolicySHA256 ||
+		saved.Cleanup.ConfigMapName != "pki-bootstrap-cleanup-binding-"+intent.SessionID[:12] || saved.Cleanup.SecretUID != saved.UIDs[birth.BootstrapCredentialNamespace] {
+		return bad()
+	}
+	rec := &a.recovery
+	a.useRecordedACK(h.ackReview, intent)
+	if state.Status != "active" || len(state.Installed) != 0 {
+		return bad()
+	}
+	if err := a.checkSuccessor(next, state, time.Now().UTC(), false); err != nil {
+		return err
+	}
+	if err := a.verifyPair(ctx, cfg, rt, next, false); err != nil {
+		return err
+	}
+	for _, name := range []string{a.stage(), "service-custody-reader-renewal-" + h.ackReview, "service-credential-secrets-renewal-" + h.ackReview} {
+		child, err := verifyAcceptedStageAfterRecordedHistory(ctx, e.Store, e, rt.Backend, "kubernetes/"+name)
+		if err != nil {
+			return err
+		}
+		if name == a.stage() {
+			if len(child.Resources) != 1 {
+				return bad()
+			}
+			job := child.Resources[0]
+			if job.Action != "create" || job.ID != "Job/"+e.Journal.Stack+"-video-cloud/pki-bootstrap-renew-"+h.ackReview[:12] {
+				return bad()
+			}
+			cs := certIssuerObjectList(environmentPKIPod(job.Desired)["containers"])
+			if len(cs) != 1 {
+				return bad()
+			}
+			c := deploymentplan.Map(cs[0])
+			if mqttFoundationEnv(c, "PKI_BOOTSTRAP_SESSION_ID") != intent.SessionID || mqttFoundationEnv(c, "PKI_BOOTSTRAP_SUBJECTS") != strings.Join(a.pending, ",") || mqttFoundationEnv(c, "PKI_BOOTSTRAP_CERT_PATH") != rec.RenewedCertPath {
+				return bad()
+			}
+			entry := createOpenBaoACKCompletionEntry(e.Journal, "kubernetes/"+name)
+			if entry == nil {
+				return bad()
+			}
+			receipt := jsonRawObject(entry.Receipt)
+			uid := deploymentplan.String(deploymentplan.Map(receipt["owners"])[job.ID])
+			live, err := rt.Backend.Read(ctx, job.ID)
+			if err != nil {
+				return err
+			}
+			if !environmentBootstrapOwnerUUID.MatchString(uid) || deploymentplan.Map(live["metadata"])["uid"] != uid || !serviceSessionJobComplete(live) {
+				return bad()
+			}
+		}
+	}
+	if _, err := a.ackReader(e, next); err != nil {
+		return err
+	}
+	key, csr, err := verifyRecordedBootstrapCustody(ctx, e, rt.Backend, next, intent, saved, state, "kubernetes/service-credential-secrets-renewal-"+h.ackReview, "renew-"+h.ackReview[:12]+"/bootstrap.crt", false)
+	if err != nil || key != rec.OriginalKeySHA || csr != rec.OriginalCSRSHA {
+		return bad()
+	}
+	mount, err := a.observeMount(ctx, rt)
+	if err != nil {
+		return err
+	}
+	if mount.ReaderUID != p.Birth.ReaderUID {
+		return bad()
+	}
+	r.recordedACK = &applicationRecordedACK{Intent: intent, Ceremony: next, State: state, Mount: mount}
+	return r.check(ctx, e)
+}
+
+func (r *createApplicationResume) qualifyRecordedACK(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, rt environmentCreateBootstrapRuntime, live []deploymentplan.Object) error {
+	if r.recordedACK == nil || r.products == nil || r.renewal == nil || r.renewal.expiredProduct == nil || r.renewal.recovery.StaleRenewal == nil ||
+		r.renewal.recovery.Candidate != nil || rt.Execution == nil || rt.Custody == nil || rt.ExecutionSHA256 != rt.Execution.Journal.PlanSHA256 ||
+		rt.Custody.Generation != rt.ExecutionSHA256 || rt.applicationResume != r {
+		return productHistoryError("missing recorded authorization or original custody generation")
+	}
+	r.renewal.useRecordedACK(r.products.ackReview, r.recordedACK.Intent)
+	defs, err := r.productACKDefinitions(ctx, cfg, rt, r.recordedACK.Ceremony)
+	if err != nil {
+		return err
+	}
+	child, err := qualifyApplicationResumeStage(ctx, cfg, plan, rt, productACKStage(r.renewal), defs, live)
+	if err != nil {
+		return err
+	}
+	// Projection may add existing custody and access dependencies. The only
+	// new object is the session-specific binding. Never recreate a missing owner.
+	ns := plan.Stack + "-video-cloud/"
+	allowed := map[string]string{
+		"ConfigMap/" + ns + r.recordedACK.Ceremony.CleanupBinding.ConfigMapName: "create",
+		"Deployment/" + ns + "pki-controller":                                   "update",
+		"Role/" + ns + "bootstrap-cleanup":                                      "update",
+	}
+	for _, x := range child.Resources {
+		if x.Action == "retain" {
+			continue
+		}
+		if allowed[x.ID] != x.Action {
+			return productHistoryError("unexpected ACK handoff action on " + x.ID)
+		}
+		delete(allowed, x.ID)
+	}
+	if len(allowed) != 0 {
+		return productHistoryError("incomplete Controller cleanup change")
+	}
+	r.recordedACK.Cleanup = child
+	return nil
+}
+
+func (r *createApplicationResume) checkRecordedACK(e *environmentCreateExecution, birth *environmentCreateServiceCeremony) error {
+	a, h, g := r.renewal, r.products, r.recordedACK
+	bad := func() error {
+		return sessionBlock("identity", "recorded ACK handoff lost its product or cleanup binding")
+	}
+	if g == nil || h == nil || a == nil || a.expiredProduct == nil || birth == nil || r.ackSession != nil || r.records == nil ||
+		r.records.installed == nil || len(r.records.installed.Outputs) != 5 || a.recovery.Candidate != nil || a.failed != nil || g.Cleanup == nil {
+		return bad()
+	}
+	p := a.expiredProduct
+	if p.review(r.allClients) != h.ackReview || a.recovery.Review != h.ackReview || p.Birth.Review != h.review || p.Birth.SessionID != h.session || p.Birth.PlanSHA256 != r.records.readerSHA ||
+		birth.BootstrapSessionID != h.session || deploymentplan.Digest(*birth) != deploymentplan.Digest(r.records.installed.Ceremony) ||
+		g.Ceremony.BootstrapSessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.ackReview, h.session) ||
+		g.Cleanup.Environment != e.Journal.Environment || g.Cleanup.Stack != e.Journal.Stack {
+		return bad()
+	}
+	if deploymentplan.Digest(a.recovery.RenewedIntent) != deploymentplan.Digest(g.Intent) || g.Mount.ReaderUID != p.Birth.ReaderUID {
+		return bad()
+	}
+	return a.checkSuccessor(g.Ceremony, g.State, time.Now().UTC(), false)
+}
+
+func (r *createApplicationResume) resumeRecordedACK(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, rt *environmentCreateBootstrapRuntime) (bool, error) {
+	a, e := r.renewal, rt.Execution
+	if err := r.checkRecordedACK(e, rt.ServiceCeremony); err != nil {
+		return false, err
+	}
+	child := r.recordedACK.Cleanup
+	if r.execute == nil || rt.Backend.Store != e.Store || rt.Custody == nil || rt.Custody.Generation != rt.ExecutionSHA256 ||
+		r.recordedACK.qualifiedSHA != r.recordedACK.executionDigest(rt.Custody) || len(e.Journal.Entries) != r.count ||
+		!environmentPreflightDigest.MatchString(r.proof) || a.authorized != r.proof ||
+		child.ReleaseSHA256 != deploymentplan.Digest(plan.Release) || child.ConfigurationSHA256 != plan.ConfigurationSHA256 {
+		return false, sessionBlock("identity", "recorded ACK handoff requires its exact qualified execution")
+	}
+	a.authorized = ""
+	next := r.recordedACK.Ceremony
+	if err := a.verifyPair(ctx, cfg, *rt, next, false); err != nil {
+		return false, err
+	}
+	mount, err := a.observeMount(ctx, *rt)
+	if err != nil {
+		return false, err
+	}
+	if mount != r.recordedACK.Mount {
+		return false, mountBlock("original ACK custody placement changed")
+	}
+	stage := productACKStage(a)
+	if err := r.execute(ctx, stage, child); err != nil {
+		return false, err
+	}
+	accepted, err := verifyAcceptedStageAfterRecordedHistory(ctx, e.Store, e, rt.Backend, "kubernetes/"+stage)
+	if err != nil {
+		return false, err
+	}
+	if accepted.SHA256() != child.SHA256() {
+		return false, productHistoryError("Controller cleanup child changed")
+	}
+	if err := a.verifyPair(ctx, cfg, *rt, next, false); err != nil {
+		return false, err
+	}
+	r.ackSession = &next
+	rt.ServiceCeremony = &next
+	return true, r.check(ctx, e)
+}

@@ -66,6 +66,7 @@ type applicationResumeExecutor func(context.Context, string, *deploymentplan.Pla
 
 type createApplicationResume struct {
 	products             *applicationProducts
+	recordedACK          *applicationRecordedACK
 	ackSession           *environmentCreateServiceCeremony // execution only, after verified handoff
 	allClients           string
 	records              *applicationProductRecords
@@ -194,8 +195,11 @@ func reportApplicationReview(ctx context.Context, e *environmentCreateExecution,
 	completed, next := len(e.Journal.Entries), "managed-application-owners"
 	if applicationRoutingReview(e.Journal) != "" {
 		next = openBaoPublicCRLStage
-	} else if completedApplicationProducts(e.Journal) != nil {
+	} else if h := completedApplicationProducts(e.Journal); h != nil {
 		next = "workload"
+		if h.ackReview != "" {
+			next = "application-product-ack-cleanup"
+		}
 	}
 	if applicationPendingReview(e.Journal) != "" {
 		completed--
@@ -312,7 +316,7 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 	if e == nil || !applicationRecoveryCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || plan.Environment != cfg.Environment || plan.Stack != e.Journal.Stack || original.ExecutionSHA256 != e.Journal.PlanSHA256 || original.Backend.Store != e.Store || cfg.Values["PKI_STATE_BACKEND"] != "openbao" || !plan.OpenBaoFirst || e.Check(ctx) != nil {
 		return createProviderRecoveryBlock("application continuation requires both original completed server publications")
 	}
-	r.renewal = nil
+	r.renewal, r.recordedACK, r.ackSession = nil, nil, nil
 	r.products, r.allClients, r.records = completedApplicationProducts(e.Journal), "", nil
 	r.routed = r.products != nil || applicationRoutingReview(e.Journal) != ""
 	r.count, r.prefixSHA = len(e.Journal.Entries), deploymentplan.Digest(e.Journal.Entries)
@@ -377,7 +381,9 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 			if r.records == nil || deploymentplan.Digest(r.records.installed.Ceremony) != deploymentplan.Digest(next) {
 				return productHistoryError("installed session differs from recorded ceremony")
 			}
-			if r.renewal.expiredProduct != nil {
+			if r.recordedACK != nil {
+				fmt.Fprintln(out, "session=verified product_ack_renewal=retained execution_required=true")
+			} else if r.renewal.expiredProduct != nil {
 				fmt.Fprintln(out, "session=expired product_ack_renewal=required execution_required=true")
 			}
 			fmt.Fprintln(out, "retained_acks=9 pending=5 original_key=verified custody_reader=verified")
