@@ -22,6 +22,9 @@ func authenticatedRecordedPendingWritesWithAdmission(ctx context.Context, store 
 		return bad()
 	}
 	out := map[string]completedRecordedSuccessorStage{}
+	if err := includeApplicationWorkloadWrites(e, out); err != nil {
+		return nil, err
+	}
 	const prefix = "initializer-mount-forward-"
 	review := ""
 	for _, entry := range e.Journal.Entries {

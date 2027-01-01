@@ -49,7 +49,12 @@ func (p *expiredProductSession) review(clients string) string {
 // Recheck the unused third session under the write fence and after registration.
 // Registration may change only its elapsed active status to expired.
 func (a *applicationSessionRenewal) verifyExpiredProduct(ctx context.Context, cfg deploymentConfig, runtime environmentCreateBootstrapRuntime, registered, active bool) error {
-	p := a.expiredProduct
+	if err := a.verifyExpiredGrant(ctx, cfg, runtime, a.expiredACK, registered, active); err != nil {
+		return err
+	}
+	return a.verifyExpiredGrant(ctx, cfg, runtime, a.expiredProduct, registered, active)
+}
+func (a *applicationSessionRenewal) verifyExpiredGrant(ctx context.Context, cfg deploymentConfig, runtime environmentCreateBootstrapRuntime, p *expiredProductSession, registered, active bool) error {
 	if p == nil {
 		return nil
 	}
@@ -79,6 +84,21 @@ func (a *applicationSessionRenewal) verifyExpiredProduct(ctx context.Context, cf
 	return nil
 }
 
+// The interrupted workload permits one signing attempt. A failed Job must
+// remain available for diagnosis, without an automatic retry.
+func singleApplicationSigningJob(job deploymentplan.Object) bool {
+	spec := deploymentplan.Map(job["spec"])
+	if job["kind"] != "Job" || deploymentplan.Digest(spec["backoffLimit"]) != deploymentplan.Digest(0) || environmentPKIPod(job)["restartPolicy"] != "Never" {
+		return false
+	}
+	for _, field := range []string{"parallelism", "completions"} {
+		if n, ok := spec[field]; ok && deploymentplan.Digest(n) != deploymentplan.Digest(1) {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *createApplicationResume) checkProductCandidate(e *environmentCreateExecution, s *environmentCreateServiceCeremony) error {
 	a, h := r.renewal, r.products
 	p, b := a.expiredProduct, &a.recovery
@@ -90,13 +110,22 @@ func (r *createApplicationResume) checkProductCandidate(e *environmentCreateExec
 		p.Birth.SessionID != h.session || p.Birth.Review != h.review || p.Birth.PlanSHA256 != r.records.readerSHA || a.mount.ReaderUID != p.Birth.ReaderUID {
 		return bad()
 	}
+	if h.interrupted {
+		if a.expiredACK == nil || r.workload == nil || r.recordedACK == nil || a.expiredACK.Birth.Review != h.ackReview || a.expiredACK.Intent.SessionID != r.recordedACK.Intent.SessionID || h.ackReview != p.review(r.allClients) {
+			return bad()
+		}
+		p = a.expiredACK
+	}
 	if b.Review != p.review(r.allClients) || b.Candidate == nil || len(b.Candidate.Resources) != 1 ||
 		b.Candidate.Environment != e.Journal.Environment || b.Candidate.Stack != e.Journal.Stack || a.failed != nil {
 		return bad()
 	}
 	expected := p.Intent
-	expected.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, b.Review, h.session)
+	expected.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, b.Review, p.Intent.SessionID)
 	job := b.Candidate.Resources[0]
+	if h.interrupted && !singleApplicationSigningJob(job.Desired) {
+		return bad()
+	}
 	if deploymentplan.Digest(expected) != deploymentplan.Digest(b.RenewedIntent) || job.Action != "create" || job.ID != "Job/"+e.Journal.Stack+"-video-cloud/pki-bootstrap-renew-"+b.Review[:12] || len(a.pending) != 5 || !slices.Equal(expected.Subjects, a.pending) {
 		return bad()
 	}
@@ -121,12 +150,12 @@ func resumeApplicationProducts(ctx context.Context, cfg deploymentConfig, plan *
 	if r == nil || r.renewal == nil || r.renewal.expiredProduct == nil {
 		return consumeApplicationProducts(ctx, e, *rt)
 	}
-	h := completedApplicationProducts(e.Journal)
+	h := applicationProductCheckpoint(e.Journal)
 	if h == nil || r.products == nil || *h != *r.products || rt.Execution != e || rt.ExecutionSHA256 != e.Journal.PlanSHA256 || e.Journal.Environment != cfg.Environment || plan == nil || plan.Environment != cfg.Environment || apply == nil || r.check(ctx, e) != nil {
 		return false, sessionBlock("identity", "product ACK execution lost its original journal")
 	}
 	ctx = withEnvironmentCreateBootstrapRuntime(ctx, *rt)
-	if h.ackReview != "" {
+	if h.ackReview != "" && !h.interrupted {
 		return r.resumeRecordedACK(ctx, cfg, plan, rt)
 	}
 	if err := r.checkProductCandidate(e, rt.ServiceCeremony); err != nil {
@@ -135,6 +164,16 @@ func resumeApplicationProducts(ctx context.Context, cfg deploymentConfig, plan *
 	a := r.renewal
 	if a.recovery.Candidate.ReleaseSHA256 != deploymentplan.Digest(plan.Release) || a.recovery.Candidate.ConfigurationSHA256 != plan.ConfigurationSHA256 {
 		return false, sessionBlock("identity", "product ACK candidate belongs to another Release or configuration")
+	}
+	if h.interrupted {
+		live, err := rt.Backend.Inventory(ctx, plan.Stack)
+		if err != nil {
+			return false, err
+		}
+		w := r.workload
+		if err = checkApplicationWorkloadOwners(ctx, w.Plan, w.Journal, live, rt.Backend.Read); err != nil {
+			return false, err
+		}
 	}
 	next, err := a.activate(ctx, cfg, plan.Bootstrap, *rt, apply)
 	if err != nil {

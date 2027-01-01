@@ -639,6 +639,8 @@ func completeFreshProductPreparations(ctx context.Context, cfg deploymentConfig,
 	stage := "workload"
 	if entry := createOpenBaoACKCompletionEntry(e.Journal, "kubernetes/workload"); entry != nil && workloadImageForwardReceiptMatches(entry.Receipt) {
 		stage = createWorkloadImageForwardStage
+	} else if entry != nil && jsonRawObject(entry.Receipt)["schema"] == applicationWorkloadSchema {
+		stage = applicationWorkloadStage
 	}
 	input, err := readEnvironmentCreateStageInput(store, e, stage)
 	if err != nil || input == nil || input.SHA256() != initial.SHA256() {

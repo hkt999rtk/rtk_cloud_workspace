@@ -89,12 +89,14 @@ func tryUnifiedOpenBaoFirstCreate(ctx context.Context, cfg deploymentConfig, o u
 			return fail(err)
 		}
 		runtime.Backend = native
-		runtime.applicationResume = &createApplicationResume{}
+		runtime.applicationResume = &createApplicationResume{ackWindow: o.Timeout}
 		report.Plan.Resources = nil
 		phases := []string{openBaoPublicCRLStage, "managed-complete-issuer", "workload", "routing", "acceptance"}
-		if h := completedApplicationProducts(e.Journal); h != nil {
+		if h := applicationProductCheckpoint(e.Journal); h != nil {
 			phases = []string{productPublicCRLStage, "workload", "routing", "acceptance"}
-			if h.ackReview != "" && !h.cleanupDone {
+			if h.interrupted {
+				phases = []string{"application-ack-renewal", applicationWorkloadStage, "routing", "acceptance"}
+			} else if h.ackReview != "" && !h.cleanupDone {
 				phases = append([]string{"application-product-ack-cleanup-" + h.ackReview}, phases...)
 			}
 		} else if applicationRoutingReview(e.Journal) == "" {
@@ -115,6 +117,9 @@ func tryUnifiedOpenBaoFirstCreate(ctx context.Context, cfg deploymentConfig, o u
 		if app {
 			proofSHA = runtime.applicationResume.proof
 			err = runtime.applicationResume.check(ctx, e)
+			if err == nil {
+				err = runtime.applicationResume.checkACKWindow(time.Now().UTC())
+			}
 		} else {
 			_, proofSHA, err = publishOpenBaoFirstCheckpointProof(ctx, cfg, store, e, native, operator)
 		}
@@ -161,6 +166,7 @@ func tryUnifiedOpenBaoFirstCreate(ctx context.Context, cfg deploymentConfig, o u
 	defer cancel()
 	report.ExecutionAdmittedAt, report.ExecutionDeadline = &admitted, &deadline
 	if app {
+		runtime.applicationResume.ackDeadline = deadline
 		if err := verifyOpenBaoFirstOuterGates(bounded, cfg, store, e, native, operator); err != nil {
 			return fail(err)
 		}

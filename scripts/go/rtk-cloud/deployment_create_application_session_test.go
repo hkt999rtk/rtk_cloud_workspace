@@ -1139,6 +1139,8 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 					if h := completedApplicationProducts(e.Journal); h == nil || !h.cleanupDone || len(e.Journal.Entries) != 225 {
 						t.Fatal("missing completed cleanup")
 					}
+					checkInterruptedApplicationWorkloadFixture(t, e.Journal)
+
 					for _, field := range []string{"key", "state", "receipt", "phase"} {
 						bad := e.Journal
 						bad.Entries = slices.Clone(bad.Entries)

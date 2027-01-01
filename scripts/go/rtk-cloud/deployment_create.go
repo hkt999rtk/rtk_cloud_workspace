@@ -619,7 +619,22 @@ func executeEnvironmentCreateWithRuntime(ctx context.Context, cfg deploymentConf
 	if imageForward != nil {
 		compiled.Plan = imageForward.Plan
 	}
-	if imageForward != nil && (workload == nil || workload.State != "completed" || imageForwardStage != createWorkloadImageForwardStage) {
+	if app := runtime.applicationResume; app != nil && app.workload != nil {
+		if imageForward != nil || workload == nil || workload.State != "pending" || originalWorkload == nil || originalWorkload.SHA256() != app.workload.Plan.SHA256() {
+			return productHistoryError("conflicting workload successor")
+		}
+		next, err := app.forwardWorkload(bootstrapCtx, runtime)
+		if err != nil {
+			return err
+		}
+		if err = executeCompiledEnvironmentCreateStage(bootstrapCtx, cfg, store, plan, execution, applicationWorkloadStage, next, runtime.Backend, out); err != nil {
+			return err
+		}
+		if err = app.completeWorkload(bootstrapCtx, execution, next); err != nil {
+			return err
+		}
+		compiled.Plan = next
+	} else if imageForward != nil && (workload == nil || workload.State != "completed" || imageForwardStage != createWorkloadImageForwardStage) {
 		if err := executeCompiledEnvironmentCreateStage(bootstrapCtx, cfg, store, plan, execution, imageForwardStage, imageForward.Plan, runtime.Backend, out); err != nil {
 			return err
 		}

@@ -95,6 +95,7 @@ type applicationProducts struct {
 	routing, review, session, scope string
 	ackReview                       string
 	cleanupDone                     bool
+	interrupted                     bool
 	originCount                     int
 }
 
@@ -310,6 +311,7 @@ func (r *createApplicationResume) restoreProductSession(ctx context.Context, cfg
 		return empty, err
 	}
 	if !expired {
+		r.productExpires = current.Expires
 		if err = a.verifyPair(ctx, cfg, runtime, s, false); err != nil {
 			return empty, err
 		}
@@ -397,10 +399,10 @@ func (r *createApplicationResume) prepareProducts(ctx context.Context, cfg deplo
 	if err = r.qualifyProductCRLs(ctx, cfg, plan, runtime, bindings, live); err != nil {
 		return err
 	}
-	if r.products.cleanupDone {
+	if r.products.cleanupDone && !r.products.interrupted {
 		return r.authorizeProductWorkload(ctx, runtime, plan, bindings, expected)
 	}
-	if r.products.ackReview != "" {
+	if r.products.ackReview != "" && !r.products.interrupted {
 		if err = r.qualifyRecordedACK(ctx, cfg, plan, runtime, live); err != nil {
 			return err
 		}
@@ -437,7 +439,7 @@ func (r *createApplicationResume) authorizeProductWorkload(ctx context.Context, 
 		return productHistoryError("incomplete product identity bindings")
 	}
 	proof := deploymentplan.Digest([]any{applicationResumeProfile, "workload", e.Journal.PlanSHA256, e.owner, r.prefixSHA, plan, runtime.Custody, r.routingSHA, r.publicCRLReview, r.productCRLSHA, r.crls.digests, r.allClients, a.recovery.RenewedIntent, a.recovery.OriginalKeySHA, a.recovery.OriginalCSRSHA, r.records.readerSHA, r.records.installed, bindings})
-	if r.products.ackReview != "" {
+	if r.products.ackReview != "" && !r.products.interrupted {
 		if err := r.checkRecordedACK(e, runtime.ServiceCeremony); err != nil {
 			return err
 		}
@@ -447,6 +449,13 @@ func (r *createApplicationResume) authorizeProductWorkload(ctx context.Context, 
 			return err
 		}
 		proof = deploymentplan.Digest([]any{proof, a.expiredProduct, a.recovery.Review, a.mount, a.recovery.Candidate.SHA256()})
+	}
+	if r.products.interrupted {
+		extra, err := r.workloadProof()
+		if err != nil {
+			return err
+		}
+		proof = deploymentplan.Digest([]any{proof, extra})
 	}
 	if expected != "" && proof != expected {
 		return productHistoryError("product authorization changed after preflight")
