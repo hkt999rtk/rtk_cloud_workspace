@@ -941,6 +941,7 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 					}
 					app.records = &applicationProductRecords{installed: installed, readerSHA: a.expiredProduct.Birth.PlanSHA256}
 					app.crls = &applicationCRLs{digests: map[string]string{"service": deploymentplan.Digest("crl")}}
+					app.productCRLSHA = deploymentplan.Digest("qualified-product-crls")
 					app.publicCRLReview, app.routingSHA = deploymentplan.Digest("public"), deploymentplan.Digest("routing")
 					bindings := environmentIdentityBindings{ProductIdentities: &environmentFreshProductBinding{ParentSHA256: parent, ScopeSHA256: app.products.scope, SessionID: product.Session, IssuerID: intent.IssuerID}}
 					if err = app.authorizeProductWorkload(ctx, runtime, &plan, bindings, ""); err != nil {
@@ -1010,7 +1011,7 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 						resumed = &createApplicationResume{
 							routed: true, products: completedApplicationProducts(e.Journal),
 							count: keep, prefixSHA: prefix, clients: app.clients, allClients: app.allClients,
-							records: app.records, crls: app.crls, publicCRLReview: app.publicCRLReview, routingSHA: app.routingSHA,
+							records: app.records, crls: app.crls, productCRLSHA: app.productCRLSHA, publicCRLReview: app.publicCRLReview, routingSHA: app.routingSHA,
 						}
 						runtime.applicationResume = resumed
 					}
@@ -1032,7 +1033,11 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 							restored, err = restore()
 							return err
 						})
-						if err != nil || !strings.Contains(report.String(), "journal=unchanged completed=224 deployment_authorized=false pending=0") || !strings.Contains(report.String(), "next=application-product-ack-cleanup ") {
+						completed, stage := "224", "application-product-ack-cleanup"
+						if keep == 225 {
+							completed, stage = "225", productPublicCRLStage
+						}
+						if err != nil || !strings.Contains(report.String(), "journal=unchanged completed="+completed+" deployment_authorized=false pending=0") || !strings.Contains(report.String(), "next="+stage+" ") {
 							t.Fatal("224 review", err, report.String())
 						}
 						if resumed.recordedACK == nil || deploymentplan.Digest(restored) != deploymentplan.Digest(inherited) {
@@ -1131,11 +1136,100 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, reject); err != nil || !ok || runs != 1 {
 						t.Fatal("224 handoff", err)
 					}
-					if applicationRecoveryCheckpoint(e.Journal) {
-						t.Fatal("accepted another handoff")
+					if h := completedApplicationProducts(e.Journal); h == nil || !h.cleanupDone || len(e.Journal.Entries) != 225 {
+						t.Fatal("missing completed cleanup")
+					}
+					for _, field := range []string{"key", "state", "receipt", "phase"} {
+						bad := e.Journal
+						bad.Entries = slices.Clone(bad.Entries)
+						last := &bad.Entries[224]
+						switch field {
+						case "key":
+							last.Key += "x"
+						case "state":
+							last.State = "pending"
+						case "receipt":
+							last.Receipt = []byte("{}")
+						case "phase":
+							last.Phase += "x"
+						}
+						if applicationRecoveryCheckpoint(bad) {
+							t.Fatal("accepted invalid cleanup", field)
+						}
 					}
 					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, stage); err == nil || ok || starts != 1 || deploymentplan.Digest(rows) != app.allClients {
 						t.Fatal("duplicate product activation")
+					}
+					keep, prefix = 225, deploymentplan.Digest(e.Journal.Entries)
+					beforeResume = deploymentplan.Digest(b.writes)
+					reconstruct()
+					if err := admitACK(""); err == nil {
+						t.Fatal("225 accepted previous session")
+					}
+					view := app.productWorkloadContext(ctx, runtime)
+					observed, err := workloadProductSession(view, e.Store, e, l)
+					if err != nil || observed.EnrollmentSessionID != product.Session || observed.Ceremony.BootstrapSessionID != current.Session || app.ackSession != nil || runtime.ServiceCeremony.BootstrapSessionID != product.Session {
+						t.Fatal("225 observation lost session isolation", err)
+					}
+					bindings.ProductIdentities.EnrollmentSessionID = observed.EnrollmentSessionID
+					bindings.ProductIdentities.SessionID = current.Session
+					if err := admitACK(""); err != nil {
+						t.Fatal("225 proof", err)
+					}
+					afterCleanup := app.proof
+					reconstruct()
+					app.execute = func(context.Context, string, *deploymentplan.Plan) error { t.Fatal("replayed cleanup"); return nil }
+					if err := admitACK(ackProof); err == nil {
+						t.Fatal("225 accepted 224 proof")
+					}
+					changedPlan := plan
+					changedPlan.ConfigurationSHA256 = deploymentplan.Digest("changed configuration")
+					if err := app.qualifyRecordedACK(ctx, cfg, &changedPlan, runtime, nil); err == nil {
+						t.Fatal("225 accepted changed configuration")
+					}
+					childCopy := *app.recordedACK.Cleanup
+					childCopy.Resources = slices.Clone(childCopy.Resources)
+					for i, res := range childCopy.Resources {
+						if res.Action == "retain" {
+							continue
+						}
+						poisoned := deploymentplan.Clone(res.Desired)
+						switch poisoned["kind"] {
+						case "ConfigMap":
+							deploymentplan.Map(poisoned["data"])["binding.json"] = "{}"
+						case "Role":
+							poisoned["rules"] = []any{}
+						case "Deployment":
+							deploymentplan.Map(managedNamedField(environmentPKIPod(poisoned)["volumes"], "bootstrap-cleanup")["configMap"])["name"] = "wrong-session"
+						}
+						childCopy.Resources[i].Desired = poisoned
+						copyGrant := *app.recordedACK
+						if err := copyGrant.acceptCleanup(e.Journal.Stack, &childCopy); err == nil {
+							t.Fatal("225 accepted changed cleanup", res.ID)
+						}
+						childCopy.Resources[i] = res
+					}
+					savedCRL := app.productCRLSHA
+					app.productCRLSHA = ""
+					if err := admitACK(""); err == nil {
+						t.Fatal("225 admitted missing product CRL proof")
+					}
+					app.productCRLSHA = deploymentplan.Digest("different product CRL")
+					if err := admitACK(afterCleanup); err == nil {
+						t.Fatal("225 accepted changed product CRL proof")
+					}
+					app.productCRLSHA = savedCRL
+					if err := admitACK(afterCleanup); err != nil {
+						t.Fatal("225 readback", err)
+					}
+					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, reject); err != nil || !ok {
+						t.Fatal("225 continuation", err)
+					}
+					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, reject); err == nil || ok {
+						t.Fatal("225 duplicate continuation")
+					}
+					if deploymentplan.Digest(b.writes) != beforeResume || deploymentplan.Digest(e.Journal.Entries) != prefix || starts != 1 || runs != 1 || len(original.Installed) != 8 || !slices.Equal(factory.Installed, []string{factoryACKSubject}) || deploymentplan.Digest(rows) != app.allClients {
+						t.Fatal("225 replayed effects")
 					}
 					next = *runtime.ServiceCeremony
 					effective, err := workloadProductSession(withEnvironmentCreateBootstrapRuntime(ctx, runtime), e.Store, e, l)

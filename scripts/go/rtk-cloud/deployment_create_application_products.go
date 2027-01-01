@@ -93,7 +93,8 @@ func bindApplicationProductReader(e *environmentCreateExecution, s environmentCr
 // route authenticates the preceding failed Job and its successful RWO child.
 type applicationProducts struct {
 	routing, review, session, scope string
-	ackReview                       string // Completed original-key renewal awaiting Controller cleanup handoff.
+	ackReview                       string
+	cleanupDone                     bool
 	originCount                     int
 }
 
@@ -141,7 +142,7 @@ func completedApplicationProducts(j environmentCreateJournal) *applicationProduc
 	keys = append(keys, "kubernetes/fresh-product-enrollment-closed", "kubernetes/server-custody-account-manager", "server-export-account-manager", retire, "kubernetes/"+retire, "kubernetes/account-manager-registration", environmentCreateIngressAdmissionEntry, "kubernetes/ingress-admission-identity", "kubernetes/ingress-controller", "public-tls/certificate", "kubernetes/public-tls")
 
 	h := &applicationProducts{routing: routing, review: review, session: sid, scope: scope, originCount: start}
-	if len(t) == len(keys)+7 {
+	if len(t) == len(keys)+7 || len(t) == len(keys)+8 {
 		offset := len(keys)
 		ack := strings.TrimPrefix(t[offset+2].Phase, applicationRenewalPrefix)
 		if !environmentPreflightDigest.MatchString(ack) || ack == review || ack == routing {
@@ -154,6 +155,14 @@ func completedApplicationProducts(j environmentCreateJournal) *applicationProduc
 		}
 		keys = append(keys, grant...)
 		h.ackReview = ack
+		if len(t) == len(keys)+1 {
+			receipt := jsonRawObject(t[len(keys)].Receipt)
+			if !environmentPreflightDigest.MatchString(deploymentplan.String(receipt["plan_sha256"])) || len(deploymentplan.Map(receipt["owners"])) == 0 {
+				return nil
+			}
+			keys = append(keys, "kubernetes/application-product-ack-cleanup-"+ack)
+			h.cleanupDone = true
+		}
 	}
 	if len(keys) != len(t) {
 		return nil
@@ -373,9 +382,23 @@ func (r *createApplicationResume) prepareProducts(ctx context.Context, cfg deplo
 	if err != nil {
 		return err
 	}
+	// Enrollment belongs to the birth session. Once the Controller has
+	// accepted cleanup, only the workload view uses the recorded successor.
+	if r.products.cleanupDone {
+		if err = r.qualifyRecordedACK(ctx, cfg, plan, runtime, live); err != nil {
+			return err
+		}
+		ctx = r.productWorkloadContext(ctx, runtime)
+	}
 	bindings, err := observeEnvironmentCreateTargetBindings(ctx, cfg, plan.Release, operator, live)
 	if err != nil {
 		return err
+	}
+	if err = r.qualifyProductCRLs(ctx, cfg, plan, runtime, bindings, live); err != nil {
+		return err
+	}
+	if r.products.cleanupDone {
+		return r.authorizeProductWorkload(ctx, runtime, plan, bindings, expected)
 	}
 	if r.products.ackReview != "" {
 		if err = r.qualifyRecordedACK(ctx, cfg, plan, runtime, live); err != nil {
@@ -403,10 +426,17 @@ func (r *createApplicationResume) authorizeProductWorkload(ctx context.Context, 
 	if err := r.check(ctx, e); err != nil {
 		return err
 	}
-	if !environmentPreflightDigest.MatchString(r.publicCRLReview) || !environmentPreflightDigest.MatchString(r.routingSHA) || bindings.ProductIdentities == nil || bindings.ProductIdentities.SessionID != r.products.session || bindings.ProductIdentities.ScopeSHA256 != r.products.scope || bindings.ProductIdentities.ParentSHA256 != e.Journal.PlanSHA256 || bindings.ProductIdentities.IssuerID != a.recovery.RenewedIntent.IssuerID {
+	session := r.products.session
+	if r.products.cleanupDone {
+		if r.recordedACK == nil || bindings.ProductIdentities == nil || bindings.ProductIdentities.EnrollmentSessionID != session {
+			return productHistoryError("completed cleanup lost the original enrollment")
+		}
+		session = r.recordedACK.Intent.SessionID
+	}
+	if !environmentPreflightDigest.MatchString(r.productCRLSHA) || !environmentPreflightDigest.MatchString(r.publicCRLReview) || !environmentPreflightDigest.MatchString(r.routingSHA) || bindings.ProductIdentities == nil || bindings.ProductIdentities.SessionID != session || bindings.ProductIdentities.ScopeSHA256 != r.products.scope || bindings.ProductIdentities.ParentSHA256 != e.Journal.PlanSHA256 || bindings.ProductIdentities.IssuerID != a.recovery.RenewedIntent.IssuerID {
 		return productHistoryError("incomplete product identity bindings")
 	}
-	proof := deploymentplan.Digest([]any{applicationResumeProfile, "workload", e.Journal.PlanSHA256, e.owner, r.prefixSHA, plan, runtime.Custody, r.routingSHA, r.publicCRLReview, r.crls.digests, r.allClients, a.recovery.RenewedIntent, a.recovery.OriginalKeySHA, a.recovery.OriginalCSRSHA, r.records.readerSHA, r.records.installed, bindings})
+	proof := deploymentplan.Digest([]any{applicationResumeProfile, "workload", e.Journal.PlanSHA256, e.owner, r.prefixSHA, plan, runtime.Custody, r.routingSHA, r.publicCRLReview, r.productCRLSHA, r.crls.digests, r.allClients, a.recovery.RenewedIntent, a.recovery.OriginalKeySHA, a.recovery.OriginalCSRSHA, r.records.readerSHA, r.records.installed, bindings})
 	if r.products.ackReview != "" {
 		if err := r.checkRecordedACK(e, runtime.ServiceCeremony); err != nil {
 			return err

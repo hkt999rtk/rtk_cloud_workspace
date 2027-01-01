@@ -1,0 +1,228 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
+)
+
+func TestProductRetainedCRL(t *testing.T) {
+	for _, env := range []string{"dev", "staging"} {
+		t.Run(env, func(t *testing.T) {
+			defs, session := actualManagedMQTTConsumersFixture(t, env)
+			if err := bindEnvironmentManagedMQTTConsumers(defs, session); err != nil {
+				t.Fatal(err)
+			}
+			cfg, p, rt, s := createServiceRecipeFixture(t, env)
+			cfg.Values["PKI_STATE_BACKEND"], cfg.Values["PKI_STATE_KV_MOUNT"], cfg.Values["PKI_STATE_LEASE_DURATION"] = "openbao", "identities", "30s"
+			cfg.Values["MQTT_FOUNDATION_REGISTRATION_ENABLED"], cfg.Values["SHADOW_WORKER_REGISTRATION_ENABLED"] = "true", "true"
+			var err error
+			p.ProductIdentities, err = environmentCreateProductIdentityIntent(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cm := createRecipeObject(t, defs, "ConfigMap/"+p.Stack+"-video-cloud/pki-create-mqtt-consumer-trust")
+			// Use the same accepted native child and journal reader as recovery.
+			e, r, backend, run := applicationResumeFixture(t, env)
+			delete(deploymentplan.Map(cm["metadata"]), "uid")
+			producer := []deploymentplan.Definition{{Object: cm, Phase: "configuration"}}
+			source := r.stages[0].plan.Inputs
+			source.BindingsSHA256 = environmentCreateStageBindingsSHA("managed-application-owners", producer)
+			child, err := deploymentplan.Compile(source, producer, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = run(t.Context(), "managed-application-owners", child); err != nil {
+				t.Fatal(err)
+			}
+			rt.Execution, rt.ExecutionSHA256 = e, e.Journal.PlanSHA256
+			cm = backend.objects[deploymentplan.ID(cm)]
+			meta := deploymentplan.Map(cm["metadata"])
+			stub := deploymentplan.Object{"apiVersion": "v1", "kind": "ConfigMap", "metadata": deploymentplan.Object{"namespace": meta["namespace"], "name": meta["name"]}}
+			journalBefore := deploymentplan.Digest(e.Journal)
+			var entries []struct {
+				Issuer deploymentplan.Object `json:"issuer"`
+			}
+			if err := json.Unmarshal([]byte(deploymentplan.String(deploymentplan.Map(cm["data"])["crls.json"])), &entries); err != nil || len(entries) != 2 {
+				t.Fatal("mqtt issuer fixture", err, len(entries))
+			}
+			registry := map[string]environmentCreateRegisteredIssuer{}
+			for _, entry := range entries {
+				doc := entry.Issuer
+				id := deploymentplan.String(doc["issuer_id"])
+				registry[id] = environmentCreateRegisteredIssuer{ID: id, Environment: env, Domain: "mqtt", Status: "active", Document: deploymentplan.Clone(doc)}
+			}
+			root := registry[deploymentplan.String(entries[0].Issuer["issuer_id"])]
+			intermediate := registry[deploymentplan.String(entries[1].Issuer["issuer_id"])]
+			rt.applicationResume = &createApplicationResume{products: &applicationProducts{}, roots: map[string]environmentCreateRegisteredIssuer{"mqtt": root}, intermediates: map[string]environmentCreateRegisteredIssuer{"mqtt": intermediate}}
+			if _, err := verifiedProductMQTTTrust(e, rt.applicationResume, []deploymentplan.Object{cm}); err != nil {
+				t.Fatal(err)
+			}
+			// Neither the live projection nor a valid issuer from a different
+			// publication can replace the accepted producer or its registry pair.
+			live := []deploymentplan.Object{cm}
+			wrong := rt
+			wrong.ExecutionSHA256 = deploymentplan.Digest("another parent")
+			if _, err := productCRLInputs(p, wrong, defs, live, false); err == nil {
+				t.Fatal("foreign execution accepted")
+			}
+			receipt := &e.Journal.Entries[len(e.Journal.Entries)-1]
+			saved := receipt.Receipt
+			receipt.Receipt = []byte("{}")
+			if _, err := productCRLInputs(p, rt, defs, live, false); err == nil {
+				t.Fatal("missing producer receipt accepted")
+			}
+			receipt.Receipt = saved
+			foreign := intermediate
+			foreign.Document = deploymentplan.Clone(intermediate.Document)
+			foreign.Document["certificate_fingerprint_sha256"] = deploymentplan.Digest("substituted certificate")
+			rt.applicationResume.intermediates["mqtt"] = foreign
+			if _, err := verifiedProductMQTTTrust(e, rt.applicationResume, live); err == nil || !strings.Contains(err.Error(), intermediate.ID) {
+				t.Fatal("changed intermediate", err)
+			}
+			rt.applicationResume.intermediates["mqtt"] = root
+			if _, err := renderCreateProductPublicCRLs(t.Context(), cfg, p, rt, s, defs); err == nil {
+				t.Fatal("duplicate issuer accepted")
+			}
+			rt.applicationResume.intermediates["mqtt"] = intermediate
+			without := p
+			without.ProductIdentities = nil
+			if got, err := productCRLInputs(without, rt, defs, nil, false); err != nil || deploymentplan.Digest(got) != deploymentplan.Digest(defs) {
+				t.Fatal("unrelated catalog changed")
+			}
+			for _, missing := range []environmentCreateRegisteredIssuer{root, intermediate} {
+				if err := rt.applicationResume.verifyMQTTManifest(environmentCreateServiceCRLManifest(missing, "/var/lib/mqtt-trust/root-crl.json")); err == nil {
+					t.Fatal("accepted partial issuer set")
+				}
+			}
+
+			for _, name := range []string{"video-cloud-mqttfoundation", "video-cloud-shadowworker"} {
+				t.Run(name, func(t *testing.T) {
+					worker := mqttFoundationTarget(defs, "Deployment", name)
+					owner := deploymentplan.Clone(worker)
+					delete(deploymentplan.Map(owner["metadata"]), "uid")
+					plan, err := deploymentplan.Compile(deploymentplan.Inputs{Environment: env, Stack: p.Stack, Operation: "create", ReleaseSHA256: deploymentplan.Digest(session), ConfigurationSHA256: deploymentplan.Digest(env), BindingsSHA256: deploymentplan.Digest(meta)}, []deploymentplan.Definition{
+						{Object: owner, Phase: "workload", Dependencies: []string{deploymentplan.ID(cm)}},
+						{Object: stub, Phase: "configuration", Retain: true},
+					}, []deploymentplan.Object{cm})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if plan.Resources[0].Action != "retain" || plan.Resources[0].ID != deploymentplan.ID(cm) {
+						t.Fatal("lost retained trust")
+					}
+
+					before := deploymentplan.Digest(plan)
+					input := environmentCreateDefinitions(plan)
+					if _, err := renderCreateProductPublicCRLs(t.Context(), cfg, p, rt, s, input); err == nil || !strings.Contains(err.Error(), name) || !strings.Contains(err.Error(), "crls.json") {
+						t.Fatal("missing source diagnostic", err)
+					}
+					project := func(compiled bool) ([]deploymentplan.Definition, error) {
+						local := p
+						local.ProductIdentities = nil
+						for _, product := range p.ProductIdentities {
+							if environmentCustodyProductWorkload(product.Service) == name {
+								local.ProductIdentities = append(local.ProductIdentities, product)
+							}
+						}
+						if len(local.ProductIdentities) != 1 {
+							t.Fatal("missing product", name)
+						}
+						if compiled {
+							return compiledProductCRLInputs(local, rt, plan)
+						}
+						return productCRLInputs(local, rt, input[1:], []deploymentplan.Object{plan.Resources[0].Baseline}, false)
+					}
+					source := plan.Resources[0]
+					plan.Resources[0].UID = "00000000-1111-4222-8333-123456789abc"
+					if _, err := project(true); err == nil {
+						t.Fatal("compiled owner substitution accepted")
+					}
+					plan.Resources[0] = source
+					plan.Resources[0].Baseline = deploymentplan.Clone(cm)
+					deploymentplan.Map(plan.Resources[0].Baseline["metadata"])["name"] = "other"
+					if _, err := project(true); err == nil {
+						t.Fatal("mismatched baseline accepted")
+					}
+					plan.Resources[0] = source
+					old := plan.Resources[1].Desired
+					plan.Resources[1].Desired = deploymentplan.Clone(old)
+					managedNamedField(mqttFoundationPrimary(plan.Resources[1].Desired)["volumeMounts"], "mqtt-pki-crls")["readOnly"] = false
+					if _, err := project(true); err == nil {
+						t.Fatal("writable trust accepted")
+					}
+					plan.Resources[1].Desired = old
+					preview, err := project(false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					expected, err := renderCreateProductPublicCRLs(t.Context(), cfg, p, rt, s, preview)
+					if err != nil {
+						t.Fatal(err)
+					}
+					actual, err := project(true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					jobs, err := renderCreateProductPublicCRLs(t.Context(), cfg, p, rt, s, actual)
+					if productCRLProof(expected) != productCRLProof(jobs) || before != deploymentplan.Digest(plan) || input[0].Object["data"] != nil {
+						t.Fatal("proof or target changed")
+					}
+					if err != nil || len(jobs) != 1 {
+						t.Fatalf("jobs=%d err=%v", len(jobs), err)
+					}
+					rt.ServiceCeremony = &s
+					rt.applicationResume.productCRLSHA = productCRLProof(expected)
+					parent := &environmentCreatePlan{Bootstrap: p}
+					calls := 0
+					apply := func(_ context.Context, stage string, got []deploymentplan.Definition) error {
+						calls++
+						if stage != productPublicCRLStage || productCRLProof(got) != productCRLProof(expected) {
+							t.Fatal("different initializer")
+						}
+						return nil
+					}
+					if err := initializeCreateProductPublicCRLs(t.Context(), cfg, parent, rt, actual, apply); err != nil || calls != 1 {
+						t.Fatal("valid proof", err)
+					}
+					rt.applicationResume.productCRLSHA = deploymentplan.Digest("stale")
+					if err := initializeCreateProductPublicCRLs(t.Context(), cfg, parent, rt, actual, apply); err == nil || calls != 1 {
+						t.Fatal("stale proof ran a Job")
+					}
+
+					cmd := certIssuerObjectList(managedNamedField(environmentPKIPod(jobs[0].Object)["containers"], "enroll")["command"])
+					if len(cmd) != 8 || cmd[1] != "initialize-public-crl" {
+						t.Fatal("unexpected job")
+					}
+					issuer := cmd[3].(string)
+					delete(rt.applicationResume.roots, "mqtt")
+					if _, err := renderCreateProductPublicCRLs(t.Context(), cfg, p, rt, s, preview); err == nil || !strings.Contains(err.Error(), issuer) || !strings.Contains(err.Error(), name) {
+						t.Fatal("issuer mismatch diagnostic", err)
+					}
+					rt.applicationResume.roots["mqtt"] = root
+					for _, field := range []string{"uid", "namespace", "deletionTimestamp", "data"} {
+						bad := deploymentplan.Projection(cm)
+						if field == "data" {
+							bad["data"] = deploymentplan.Object{"crls.json": "[]"}
+						} else {
+							deploymentplan.Map(bad["metadata"])[field] = "foreign"
+						}
+						plan.Resources[0].Baseline = bad
+						for _, compiled := range []bool{true, false} {
+							if _, err := project(compiled); err == nil {
+								t.Fatal("accepted drift", field)
+							}
+						}
+					}
+
+				})
+			}
+			if deploymentplan.Digest(e.Journal) != journalBefore || backend.writes[deploymentplan.ID(cm)] != 1 {
+				t.Fatal("replayed managed owner stage")
+			}
+		})
+	}
+}

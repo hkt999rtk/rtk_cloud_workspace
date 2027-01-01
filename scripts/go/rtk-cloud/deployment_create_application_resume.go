@@ -73,6 +73,7 @@ type createApplicationResume struct {
 	routed               bool
 	routingSHA           string // Exact routing.json bytes verified against the native owners and original receipt.
 	publicCRLReview      string
+	productCRLSHA        string
 	crls                 *applicationCRLs
 	renewal              *applicationSessionRenewal
 	execute              applicationResumeExecutor
@@ -185,7 +186,24 @@ func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *envir
 		fmt.Fprintf(out, "provider=retained resources=%d\n", len(parent.Provider.Resources))
 		runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: e.Journal.PlanSHA256, Backend: b}
 		r := &createApplicationResume{}
-		return r.verifyHistory(ctx, cfg, parent, &runtime, out, r.historyReader(ctx, cfg, parent, &runtime))
+		if err := r.verifyHistory(ctx, cfg, parent, &runtime, out, r.historyReader(ctx, cfg, parent, &runtime)); err != nil {
+			return err
+		}
+		if r.products != nil && r.products.cleanupDone {
+			child := r.recordedACK.Cleanup
+			if child == nil || child.ReleaseSHA256 != deploymentplan.Digest(parent.Release) || child.ConfigurationSHA256 != parent.ConfigurationSHA256 {
+				return productHistoryError("completed Controller cleanup belongs to another Release or configuration")
+			}
+			trust, err := b.Read(ctx, "ConfigMap/"+parent.Stack+"-video-cloud/"+productMQTTTrust)
+			if err != nil {
+				return err
+			}
+			if _, err = verifiedProductMQTTTrust(e, r, []deploymentplan.Object{trust}); err != nil {
+				return err
+			}
+			fmt.Fprintln(out, "controller_cleanup=retained product_mqtt_manifest=verified issuers=2")
+		}
+		return r.check(ctx, e)
 	})
 }
 
@@ -197,7 +215,9 @@ func reportApplicationReview(ctx context.Context, e *environmentCreateExecution,
 		next = openBaoPublicCRLStage
 	} else if h := completedApplicationProducts(e.Journal); h != nil {
 		next = "workload"
-		if h.ackReview != "" {
+		if h.cleanupDone {
+			next = productPublicCRLStage
+		} else if h.ackReview != "" {
 			next = "application-product-ack-cleanup"
 		}
 	}
@@ -316,6 +336,7 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 	if e == nil || !applicationRecoveryCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || plan.Environment != cfg.Environment || plan.Stack != e.Journal.Stack || original.ExecutionSHA256 != e.Journal.PlanSHA256 || original.Backend.Store != e.Store || cfg.Values["PKI_STATE_BACKEND"] != "openbao" || !plan.OpenBaoFirst || e.Check(ctx) != nil {
 		return createProviderRecoveryBlock("application continuation requires both original completed server publications")
 	}
+	r.productCRLSHA = ""
 	r.renewal, r.recordedACK, r.ackSession = nil, nil, nil
 	r.products, r.allClients, r.records = completedApplicationProducts(e.Journal), "", nil
 	r.routed = r.products != nil || applicationRoutingReview(e.Journal) != ""

@@ -2151,6 +2151,20 @@ the Controller cleanup plan to the original custody generation. An expired
 grant, changed owner or incomplete receipt blocks reuse. Do not replay the
 renewal Job or restore a shorter journal.
 
+If the Controller cleanup handoff already completed, the same review verifies
+the accepted child, the original Release and configuration, and the retained
+MQTT public trust ConfigMap. Expect `controller_cleanup=retained`,
+`product_mqtt_manifest=verified` and `next=product-initial-crls`. Keep the
+complete journal and the original five enrollment receipts. Do not replay
+the handoff or the enrollment Jobs. This review does not authorize deployment.
+
+Create preflight renders the enrolled product consumers and checks the
+mounted public manifest against the accepted owner UID, content and registered
+MQTT Root and intermediate. It binds the initializer Pods to the workload
+authorization. Deployment verifies the same projection against the compiled
+retained dependency before starting any public initializer. Missing or
+changed evidence requires investigation before retrying.
+
 For dev and staging, the same application review and create preflight also
 check the original Bound ReadWriteOnce claim and the sole Ready custody Pod,
 including its ReplicaSet and Deployment ownership. The scheduler must place
