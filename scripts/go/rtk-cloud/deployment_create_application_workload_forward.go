@@ -97,12 +97,7 @@ func (r *createApplicationResume) workloadProof() (string, error) {
 	if w == nil || w.CRLs == nil || r.records == nil || r.recordedACK == nil || a == nil || a.expiredACK == nil {
 		return "", productHistoryError("missing workload continuation evidence")
 	}
-	var jobs []deploymentplan.Definition
-	for _, x := range environmentCreateDefinitions(w.CRLs) {
-		if x.Object["kind"] == "Job" {
-			jobs = append(jobs, x)
-		}
-	}
+	jobs := productInitializerJobs(environmentCreateDefinitions(w.CRLs))
 	if len(jobs) != 2 || productCRLProof(jobs) != r.productCRLSHA {
 		return "", productHistoryError("product initializer Pods differ from the completed CRL receipt")
 	}

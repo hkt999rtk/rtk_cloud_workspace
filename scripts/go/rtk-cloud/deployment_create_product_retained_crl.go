@@ -49,8 +49,39 @@ func (r *createApplicationResume) qualifyProductCRLs(ctx context.Context, cfg de
 	if err != nil {
 		return err
 	}
+	return r.bindProductCRLJobs(ctx, cfg, parent, rt, jobs)
+}
+
+// Before the first apply, initializeCreateProductPublicCRLs compares the
+// rendered Jobs. Recovery instead compares with the compiled child, which
+// already includes the generation-specific OpenBao identity and TLS mode.
+func (r *createApplicationResume) bindProductCRLJobs(ctx context.Context, cfg deploymentConfig, parent *environmentCreatePlan, rt environmentCreateBootstrapRuntime, jobs []deploymentplan.Definition) error {
+	r.productCRLSHA = ""
+	if r.products != nil && r.products.interrupted {
+		if r.workload == nil || r.workload.CRLs == nil || rt.Execution == nil || len(jobs) != 2 {
+			return productHistoryError("missing completed product CRL initializer scope")
+		}
+		projected, err := projectEnvironmentCreateCustodyStage(withEnvironmentCreateBootstrapRuntime(ctx, rt), cfg, rt.Execution.Store, parent, rt.Execution, jobs, r.workload.CRLs)
+		if err != nil {
+			return err
+		}
+		jobs = productInitializerJobs(projected)
+		if len(jobs) != 2 || productCRLProof(jobs) != productCRLProof(productInitializerJobs(environmentCreateDefinitions(r.workload.CRLs))) {
+			return productHistoryError("product initializer Pods differ from the completed CRL receipt after custody projection")
+		}
+	}
 	r.productCRLSHA = productCRLProof(jobs)
 	return nil
+}
+
+func productInitializerJobs(defs []deploymentplan.Definition) []deploymentplan.Definition {
+	var jobs []deploymentplan.Definition
+	for _, d := range defs {
+		if d.Object["kind"] == "Job" {
+			jobs = append(jobs, d)
+		}
+	}
+	return jobs
 }
 
 // The grant can change between enrollment and cleanup. Only the generated
