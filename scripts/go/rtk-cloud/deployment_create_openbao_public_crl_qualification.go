@@ -139,6 +139,11 @@ func openBaoPublicCRLSource(ctx context.Context, cfg deploymentConfig, store sec
 		}
 		sourceSHA, childSHA = source.SHA256(), deploymentplan.Digest(child)
 	}
+	pending := map[string]completedRecordedSuccessorStage{}
+	if err := includeApplicationWorkloadWrites(e, pending); err != nil {
+		return "", "", nil, err
+	}
+	written := pending["kubernetes/workload"]
 	for _, role := range []string{"pki-controller", "certissuer"} {
 		id := "Deployment/" + e.Journal.Stack + "-video-cloud/" + role
 		live, err := b.Read(ctx, id)
@@ -150,7 +155,9 @@ func openBaoPublicCRLSource(ctx context.Context, cfg deploymentConfig, store sec
 			return "", "", nil, openBaoPublicCRLBlock("original-provider-uid")
 		}
 		known := false
-		if source != nil {
+		// A recorded write supersedes both early issuer bodies. Neither
+		// a rollback nor a matching UID alone proves the current provider.
+		if source != nil && !written.Written {
 			for _, r := range source.Resources {
 				if r.ID == id && r.UID == uid && (child.Owners[id] == "" || child.Owners[id] == uid) && (deploymentplan.Matches(r.Desired, live) || r.Baseline != nil && deploymentplan.Matches(r.Baseline, live)) {
 					known = true
@@ -158,9 +165,9 @@ func openBaoPublicCRLSource(ctx context.Context, cfg deploymentConfig, store sec
 			}
 		}
 		if !known {
-			accepted, err := readLatestAcceptedCreateResource(ctx, store, e, b, id)
-			if err != nil || accepted == nil || !deploymentplan.Matches(accepted, live) {
-				return "", "", nil, openBaoPublicCRLBlock("recorded-provider-history")
+			expected, err := readRecordedCreateResource(ctx, store, e, b, id, written)
+			if err != nil || expected == nil || !deploymentplan.Matches(expected, live) {
+				return "", "", nil, openBaoPublicCRLBlock("recorded-provider-history " + role)
 			}
 		}
 		owners[id] = uid
@@ -301,7 +308,10 @@ func verifyOpenBaoPublicCRLQualification(ctx context.Context, cfg deploymentConf
 	}
 	backend := environmentCreateKubernetesBackend{environmentKubernetesBackend: runtime.Backend, execution: e, cfg: cfg, store: store}
 	sourceSHA, childSHA, owners, err := openBaoPublicCRLSource(ctx, cfg, store, e, backend, q.SourceDefinitions)
-	if err != nil || !openBaoPublicCRLSourceSnapshotMatches(q, sourceSHA, childSHA, owners, completed != nil && completed.State == "completed") {
+	if err != nil {
+		return err
+	}
+	if !openBaoPublicCRLSourceSnapshotMatches(q, sourceSHA, childSHA, owners, completed != nil && completed.State == "completed") {
 		return openBaoPublicCRLBlock("original-source-or-owners")
 	}
 	binding, err := observations.custody(cfg, store, q.Parent, e)
