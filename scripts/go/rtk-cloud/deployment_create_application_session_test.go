@@ -459,6 +459,7 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 			newPEM := leaf(&current, 102)
 			material := map[string]string{"/run/pki-bootstrap/bootstrap.key": keyPEM, "/run/pki-bootstrap/bootstrap.csr": csrPEM, "/run/pki-bootstrap/bootstrap.crt": oldPEM}
 			obj, image, _ := applicationOriginalSessionFixture(t, env, a)
+			deploymentplan.Map(obj["spec"])["backoffLimit"] = 0
 			p := environmentCreateBootstrapPlan{Environment: env, Stack: stack, Image: image.Reference, Domains: []environmentCreateIssuerPolicy{{Domain: "service", ServiceClientIDs: intent.Subjects}}}
 			plan := environmentCreatePlan{Environment: env, Stack: stack, Bootstrap: p, Release: environmentRelease{Images: map[string]environmentReleaseImage{"LKE_VIDEO_CLOUD_IMAGE": image}}}
 			runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: parent, applicationResume: app, Backend: environmentKubernetesBackend{Store: e.Store, KubeconfigContent: []byte("clusters:\n- cluster:\n    certificate-authority-data: " + base64.StdEncoding.EncodeToString(testOpenBaoCAPEM(t)) + "\n")}}
@@ -1244,6 +1245,97 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 					}
 					if _, err = a.ackReader(e, next); err != nil {
 						t.Fatal("ACK reader", err)
+					}
+					// Continue this isolated registry after checking the normal 225 path.
+					if env == "staging" {
+						defer func() {
+							if t.Failed() {
+								return
+							}
+							runtime.ServiceSessionRecovery = nil
+							original.Installed = slices.Clone(a.source.Installed)
+							original.OtherActive, factory.OtherActive, product.OtherActive = 0, 0, 0
+							current.Installed = nil
+							syncFixture()
+							stage(ctx, productPublicCRLStage, []deploymentplan.Definition{{Phase: "bootstrap", Object: deploymentplan.Object{"apiVersion": "v1", "kind": "ConfigMap", "metadata": deploymentplan.Object{"namespace": ns, "name": "public-crl-evidence"}, "data": deploymentplan.Object{"issuer": "mqtt"}}}})
+							defs := applicationWorkloadTestDefinitions(ns)
+							source := compile("workload", defs)
+							b.failure, b.failed = "after-write-workload", false
+							if err := apply(ctx, "workload", source); err == nil {
+								t.Fatal("missing workload interruption")
+							}
+							syncFixture()
+							checkpoint := applicationProductCheckpoint(e.Journal)
+							if checkpoint == nil || !checkpoint.interrupted || len(e.Journal.Entries) != 227 {
+								t.Fatal("interrupted checkpoint missing")
+							}
+							pending := map[string]completedRecordedSuccessorStage{}
+							if err := includeApplicationWorkloadWrites(e, pending); err != nil || !pending["kubernetes/workload"].Written {
+								t.Fatal("pending child", err)
+							}
+							keep, prefix = 227, deploymentplan.Digest(e.Journal.Entries)
+							restart()
+							resumed.products = checkpoint
+							plan.ConfigurationSHA256 = source.ConfigurationSHA256
+							if err := resumed.startWorkloadReview(ctx, cfg, &plan, &runtime, checkpoint, io.Discard); err == nil {
+								t.Fatal("missing lifecycle was accepted")
+							}
+							resumed.workload = &applicationWorkloadRecovery{Plan: source, Journal: pending["kubernetes/workload"].Journal}
+							before := deploymentplan.Digest(b.writes)
+							// Even a real accepted reader, credential stage and Controller handoff
+							// cannot move an incomplete product program into workload execution.
+							prior := *app
+							prior.workload = resumed.workload
+							prior.count, prior.prefixSHA = keep, prefix
+							if _, err := prior.forwardWorkload(ctx, runtime); err == nil || !strings.Contains(err.Error(), "workload continuation scope changed") {
+								t.Fatal("incomplete product plan", err)
+							}
+							// Move only the observation time. The accepted Secrets and the
+							// on-disk certificate must stay byte-identical to the original Job.
+							renewal := *app.renewal
+							resumed.renewal = &renewal
+							runtime.ServiceCeremony = &inherited
+							if err := resumed.restoreProductACK(ctx, cfg, runtime, inherited, time.Now().UTC()); err == nil {
+								t.Fatal("live authorization replaced")
+							}
+							future := current.Expires.Add(time.Minute)
+							var output strings.Builder
+							if err := reportApplicationReview(ctx, e, &output, func() error { return resumed.restoreProductACK(ctx, cfg, runtime, inherited, future) }); err != nil {
+								t.Fatal("227 restore", err)
+							}
+							if !strings.Contains(output.String(), "completed=226 deployment_authorized=false pending=1") {
+								t.Fatal(output.String())
+							}
+							if err := resumed.checkACKWindow(future); err != nil {
+								t.Fatal("227 window", err)
+							}
+							if err := renewal.prepare(ctx, cfg, &plan, runtime, priorService, resumed.allClients, io.Discard); err != nil {
+								t.Fatal("227 prepare", err)
+							}
+							if err := renewal.recheckPlacement(ctx, cfg, runtime); err == nil {
+								t.Fatal("write fence accepted still-live session")
+							}
+							if err := renewal.qualify(ctx, cfg, &plan, runtime, nil); err != nil {
+								t.Fatal("227 qualify", err)
+							}
+							if err := resumed.checkProductCandidate(e, &inherited); err != nil {
+								t.Fatal("227 grant", err)
+							}
+							if err := resumed.authorizeProductWorkload(ctx, runtime, &plan, bindings, ""); err == nil || resumed.proof != "" || renewal.authorized != "" {
+								t.Fatal("missing CRL child authorized")
+							}
+							if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, reject); ok || err == nil || starts != 1 {
+								t.Fatal("unauthorized renewal started")
+							}
+							rec := &renewal.recovery
+							if len(rec.StaleSeeds) != 3 || rec.RenewedIntent.SessionID == current.Session || rec.OriginalKeySHA != previous.OriginalKeySHA || rec.OriginalCSRSHA != previous.OriginalCSRSHA || !slices.Equal(rec.RenewedIntent.Subjects, want) || len(original.Installed) != 8 || len(factory.Installed) != 1 || before != deploymentplan.Digest(b.writes) || prefix != deploymentplan.Digest(e.Journal.Entries) {
+								t.Fatal("unsafe 227 grant")
+							}
+							rec.RenewedIntent.SessionID = current.Session
+							if resumed.checkProductCandidate(e, &inherited) == nil {
+								t.Fatal("expired grant replayed")
+							}
+						}()
 					}
 					current.Installed = slices.Clone(want)
 					factory.Installed = nil

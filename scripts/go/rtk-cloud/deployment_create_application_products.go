@@ -328,7 +328,7 @@ func (r *createApplicationResume) restoreProductSession(ctx context.Context, cfg
 		a.expiredProduct = &expiredProductSession{*birth, next, current, saved}
 	}
 	if h.ackReview != "" {
-		if err := r.restoreProductACK(ctx, cfg, runtime, s); err != nil {
+		if err := r.restoreProductACK(ctx, cfg, runtime, s, time.Now().UTC()); err != nil {
 			return empty, err
 		}
 	}

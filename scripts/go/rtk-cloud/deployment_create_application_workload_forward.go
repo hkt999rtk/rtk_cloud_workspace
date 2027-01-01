@@ -143,28 +143,8 @@ func (r *createApplicationResume) forwardWorkload(ctx context.Context, rt enviro
 	if err != nil {
 		return nil, err
 	}
-	index := map[string]deploymentplan.Object{}
-	for _, o := range live {
-		id := deploymentplan.ID(o)
-		if index[id] != nil {
-			return nil, productHistoryError("duplicate live owner: " + id)
-		}
-		index[id] = o
-	}
-	for i := range w.Journal.Completed {
-		x := &next.Resources[i]
-		current := index[x.ID]
-		if current == nil {
-			current, err = rt.Backend.Read(ctx, x.ID)
-			if err != nil {
-				return nil, err
-			}
-		}
-		meta := deploymentplan.Map(current["metadata"])
-		if meta["uid"] != x.UID || meta["deletionTimestamp"] != nil || !deploymentplan.Matches(x.Baseline, current) {
-			return nil, productHistoryError("workload changed after ACK handoff: " + x.ID)
-		}
-		x.Baseline = deploymentplan.Projection(current)
+	if err = w.bindOwners(ctx, next, live, rt.Backend.Read); err != nil {
+		return nil, err
 	}
 	return next, r.check(ctx, e)
 }
@@ -174,7 +154,7 @@ func applicationWorkloadReceipt(p *deploymentplan.Plan, j deploymentplan.Journal
 }
 
 func validateApplicationWorkloadReceipt(store secretStore, e *environmentCreateExecution, p *deploymentplan.Plan, j deploymentplan.Journal, raw []byte) error {
-	next, _, err := acceptedCreateStage(store, e, "kubernetes/"+applicationWorkloadStage)
+	next, _, err := managedTransportPostAcceptedStage(store, e, "kubernetes/"+applicationWorkloadStage)
 	if err != nil {
 		return err
 	}
@@ -205,4 +185,32 @@ func (r *createApplicationResume) completeWorkload(ctx context.Context, e *envir
 	}
 	r.prefixSHA = deploymentplan.Digest(e.Journal.Entries[:r.count])
 	return r.check(ctx, e)
+}
+
+func (w *applicationWorkloadRecovery) bindOwners(ctx context.Context, next *deploymentplan.Plan, live []deploymentplan.Object, read func(context.Context, string) (deploymentplan.Object, error)) error {
+	var err error
+	index := map[string]deploymentplan.Object{}
+	for _, o := range live {
+		id := deploymentplan.ID(o)
+		if index[id] != nil {
+			return productHistoryError("duplicate live owner: " + id)
+		}
+		index[id] = o
+	}
+	for i := range w.Journal.Completed {
+		x := &next.Resources[i]
+		current := index[x.ID]
+		if current == nil {
+			current, err = read(ctx, x.ID)
+			if err != nil {
+				return err
+			}
+		}
+		meta := deploymentplan.Map(current["metadata"])
+		if meta["uid"] != x.UID || meta["deletionTimestamp"] != nil || !deploymentplan.Matches(x.Baseline, current) {
+			return productHistoryError("workload changed after ACK handoff: " + x.ID)
+		}
+		x.Baseline = deploymentplan.Projection(current)
+	}
+	return nil
 }

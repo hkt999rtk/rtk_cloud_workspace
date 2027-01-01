@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -205,6 +207,74 @@ func TestApplicationWorkloadForward(t *testing.T) {
 	if counts["retain"] != 359 || counts["update"] != 6 || counts["create"] != 5 || before != deploymentplan.Digest(w) || got.ReleaseSHA256 != p.ReleaseSHA256 {
 		t.Fatal(counts)
 	}
+	var subjects []string
+	for _, o := range f.l.Outputs {
+		subjects = append(subjects, o.Subject)
+	}
+	slices.Sort(subjects)
+	state := managedSessionState{Session: old.BootstrapSessionID, Issuer: old.Intermediate.ID, Root: old.Root.RootFingerprint, Subjects: subjects, Expires: time.Now().Add(-time.Hour), Status: "expired"}
+	if err = verifyWorkloadConsumers(&p, f.l, old, state); err != nil {
+		t.Fatal(err)
+	}
+	state.Installed = subjects[:1]
+	if verifyWorkloadConsumers(&p, f.l, old, state) == nil {
+		t.Fatal("ACK changed")
+	}
+	state.Installed = nil
+	if verifyWorkloadConsumers(&p, f.l, next, state) == nil {
+		t.Fatal("foreign grant")
+	}
+	duplicate := *f.l
+	duplicate.Outputs = slices.Clone(f.l.Outputs)
+	duplicate.Outputs[1] = duplicate.Outputs[0]
+	if verifyWorkloadConsumers(&p, &duplicate, old, state) == nil {
+		t.Fatal("duplicate consumer")
+	}
+	jobs := []deploymentplan.Definition{}
+	w.CRLs = &deploymentplan.Plan{}
+	for _, name := range []string{"mqtt", "shadow"} {
+		o := deploymentplan.Object{"kind": "Job", "metadata": deploymentplan.Object{"name": name}, "spec": deploymentplan.Object{"template": deploymentplan.Object{"spec": deploymentplan.Object{"containers": []any{deploymentplan.Object{"name": name}}}}}}
+		w.CRLs.Resources = append(w.CRLs.Resources, deploymentplan.Resource{ID: deploymentplan.ID(o), Desired: o, Action: "create", Phase: "bootstrap"})
+		jobs = append(jobs, deploymentplan.Definition{Object: o})
+	}
+	a := &applicationSessionRenewal{expiredACK: &expiredProductSession{State: state}}
+	a.recovery.RenewedIntent.SessionID = next.BootstrapSessionID
+	app := &createApplicationResume{workload: w, records: &applicationProductRecords{lifecycle: f.l}, recordedACK: &applicationRecordedACK{Ceremony: old, State: state}, renewal: a, products: &applicationProducts{interrupted: true}}
+	if _, err = app.workloadProof(); err == nil {
+		t.Fatal("missing CRL proof")
+	}
+	app.productCRLSHA = productCRLProof(jobs)
+	proof, err := app.workloadProof()
+	if err != nil || !environmentPreflightDigest.MatchString(proof) {
+		t.Fatal(err)
+	}
+	if err = app.checkACKWindow(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	a.expiredACK = nil
+	if app.checkACKWindow(time.Now()) == nil {
+		t.Fatal("missing expired session")
+	}
+	if _, err = app.workloadProof(); err == nil {
+		t.Fatal("unverified grant")
+	}
+	var live []deploymentplan.Object
+	for _, x := range got.Resources[:365] {
+		obj := deploymentplan.Clone(x.Baseline)
+		deploymentplan.Map(obj["metadata"])["uid"] = x.UID
+		live = append(live, obj)
+	}
+	read := func(ctx context.Context, id string) (deploymentplan.Object, error) { return live[0], nil }
+	if err = w.bindOwners(t.Context(), got, live[1:], read); err != nil {
+		t.Fatal(err)
+	}
+	if w.bindOwners(t.Context(), got, append(live, live[0]), read) == nil {
+		t.Fatal("duplicate inventory")
+	}
+	deploymentplan.Map(live[0]["metadata"])["uid"] = "foreign"
+	if w.bindOwners(t.Context(), got, live, read) == nil {
+		t.Fatal("changed UID")
+	}
 	if _, err = w.project(f.l, old, old, nil); err == nil {
 		t.Fatal("expired grant reused")
 	}
@@ -228,4 +298,79 @@ func TestApplicationWorkloadForward(t *testing.T) {
 	if _, err = w.project(f.l, next, old, nil); err == nil {
 		t.Fatal("unexpected existing API scope")
 	}
+}
+func TestApplicationWorkloadReceipt(t *testing.T) {
+	ctx := t.Context()
+	store, e, p, b := freshStageFixture(t)
+	ns := p.Stack + "-video-cloud"
+	defs := applicationWorkloadTestDefinitions(ns)
+	api := defs[0].Object
+	compile := func(name string, live []deploymentplan.Object) *deploymentplan.Plan {
+		in := p.Inputs
+		in.BindingsSHA256 = environmentCreateStageBindingsSHA(name, defs)
+		child, err := deploymentplan.Compile(in, defs, live)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return child
+	}
+	check := func(ctx context.Context, _ *deploymentplan.Plan) error { return e.Check(ctx) }
+	run := func(stage string, child *deploymentplan.Plan) error {
+		return executeEnvironmentCreateStagePlan(ctx, store, e, stage, child, b, check, check, check, func(context.Context) error { return nil }, io.Discard)
+	}
+	source := compile("workload", nil)
+	b.failure = "after-write-workload"
+	if run("workload", source) == nil {
+		t.Fatal("expected interruption")
+	}
+	j, exists, err := readEnvironmentCreateStageProgress(store, e, "workload", source)
+	if err != nil || !exists || j.Accepted || j.Failed != deploymentplan.ID(api) || len(j.Completed) != 1 {
+		t.Fatal("failed child", err, j.Failed)
+	}
+	r := &createApplicationResume{count: len(e.Journal.Entries), prefixSHA: deploymentplan.Digest(e.Journal.Entries), workload: &applicationWorkloadRecovery{Plan: source, Journal: j}}
+	current := b.objects[j.Failed]
+	api = deploymentplan.Clone(api)
+	deploymentplan.Map(certIssuerObjectList(environmentPKIPod(api)["containers"])[0])["env"] = environmentCreateEnv(map[string]string{"VIDEO_CLOUD_ENV": p.Environment})
+	defs[0].Object = api
+	next := compile(applicationWorkloadStage, []deploymentplan.Object{current})
+	if r.completeWorkload(ctx, e, next) == nil {
+		t.Fatal("premature receipt")
+	}
+	b.failure = ""
+	if err = run(applicationWorkloadStage, next); err != nil {
+		t.Fatal("successor", err)
+	}
+	if err = r.completeWorkload(ctx, e, next); err != nil {
+		t.Fatal("receipt", err)
+	}
+	if r.completeWorkload(ctx, e, next) == nil {
+		t.Fatal("duplicate completion")
+	}
+	restored, accepted, err := acceptedCreateStage(store, e, "kubernetes/workload")
+	if err != nil || restored.SHA256() != next.SHA256() || !accepted.Accepted || accepted.Owners[j.Failed] != j.Owners[j.Failed] {
+		t.Fatal("receipt readback", err)
+	}
+	if _, err = verifyAcceptedStageAfterRecordedHistory(ctx, store, e, b, "kubernetes/workload"); err != nil {
+		t.Fatal("recorded successor", err)
+	}
+	old, _, err := readEnvironmentCreateStageProgress(store, e, "workload", source)
+	if err != nil || deploymentplan.Digest(j) != deploymentplan.Digest(old) || old.Accepted {
+		t.Fatal("overwrote failed child", err)
+	}
+	bad := applicationWorkloadReceipt(source, j, next)
+	bad.ForwardPlan = source.SHA256()
+	if validateApplicationWorkloadReceipt(store, e, source, j, mustProviderRecoveryJSON(bad)) == nil {
+		t.Fatal("foreign plan accepted")
+	}
+	entry := createOpenBaoACKCompletionEntry(e.Journal, "kubernetes/workload")
+	entry.Receipt = mustProviderRecoveryJSON(bad)
+	if _, _, err = acceptedCreateStage(store, e, entry.Key); err == nil {
+		t.Fatal("forged receipt")
+	}
+}
+
+func applicationWorkloadTestDefinitions(ns string) []deploymentplan.Definition {
+	api := deploymentplan.Object{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": deploymentplan.Object{"name": "video-cloud-api", "namespace": ns}, "spec": deploymentplan.Object{"replicas": 1, "selector": deploymentplan.Object{"matchLabels": deploymentplan.Object{"app": "api"}}, "template": deploymentplan.Object{"metadata": deploymentplan.Object{"labels": deploymentplan.Object{"app": "api"}}, "spec": deploymentplan.Object{"containers": []any{deploymentplan.Object{"name": "app", "image": "ghcr.io/example/api@sha256:" + strings.Repeat("a", 64)}}}}}}
+	route := deploymentplan.Object{"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": deploymentplan.Object{"name": "public", "namespace": ns}, "spec": deploymentplan.Object{"rules": []any{deploymentplan.Object{"host": "isolated.test"}}}}
+	return []deploymentplan.Definition{{Object: api, Phase: "workload"}, {Object: route, Phase: "routing"}}
 }

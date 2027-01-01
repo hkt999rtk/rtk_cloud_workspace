@@ -129,35 +129,14 @@ func (w *applicationWorkloadRecovery) inspect(ctx context.Context, cfg deploymen
 		return bad()
 	}
 	s.BootstrapSessionID = sessionRenewalUUID(e.Journal.PlanSHA256, h.ackReview, h.session)
-	outputs := map[string]environmentCreateProductIdentity{}
-	consumers := map[string]int{}
-	var subjects []string
-	for _, o := range l.Outputs {
-		if _, duplicate := outputs[o.ID]; duplicate {
-			return bad()
-		}
-		outputs[o.ID] = o
-		subjects = append(subjects, o.Subject)
-	}
-	slices.Sort(subjects)
-	for _, r := range p.Resources {
-		if err := productSessionForwardACKInPlace(deploymentplan.Clone(r.Desired), outputs, consumers, s, s); err != nil {
-			return err
-		}
-	}
-	for id := range outputs {
-		if consumers[id] != 1 {
-			return bad()
-		}
-	}
 	state, _, err := readManagedSessionState(ctx, cfg, rt, s.BootstrapSessionID)
 	if err != nil {
 		return err
 	}
-	if state.Session != s.BootstrapSessionID || state.Issuer != s.Intermediate.ID || state.Root != s.Root.RootFingerprint || !slices.Equal(state.Subjects, subjects) || state.OtherActive != 0 || state.Expires.IsZero() || len(state.Installed) != 0 || state.Status != "active" && state.Status != "expired" {
-		return bad()
+	if err = verifyWorkloadConsumers(p, l, s, state); err != nil {
+		return err
 	}
-	fmt.Fprintf(out, "product_crls=accepted ack_consumers=%d installed=0 expires=%s\n", len(consumers), state.Expires.UTC().Format(time.RFC3339))
+	fmt.Fprintf(out, "product_crls=accepted ack_consumers=%d installed=0 expires=%s\n", len(l.Outputs), state.Expires.UTC().Format(time.RFC3339))
 	live, err := rt.Backend.Inventory(ctx, p.Stack)
 	if err != nil {
 		return err
@@ -212,5 +191,34 @@ func includeApplicationWorkloadWrites(e *environmentCreateExecution, out map[str
 		return productHistoryError("original workload write history changed")
 	}
 	out[key] = completedRecordedSuccessorStage{Plan: p, Journal: j, Written: true}
+	return nil
+}
+
+func verifyWorkloadConsumers(p *deploymentplan.Plan, l *createNormalTailProductLifecycle, s environmentCreateServiceCeremony, state managedSessionState) error {
+	bad := func() error { return productHistoryError("interrupted workload consumer or ACK grant changed") }
+	outputs := map[string]environmentCreateProductIdentity{}
+	consumers := map[string]int{}
+	var subjects []string
+	for _, o := range l.Outputs {
+		if _, duplicate := outputs[o.ID]; duplicate {
+			return bad()
+		}
+		outputs[o.ID] = o
+		subjects = append(subjects, o.Subject)
+	}
+	slices.Sort(subjects)
+	for _, r := range p.Resources {
+		if err := productSessionForwardACKInPlace(deploymentplan.Clone(r.Desired), outputs, consumers, s, s); err != nil {
+			return err
+		}
+	}
+	for id := range outputs {
+		if consumers[id] != 1 {
+			return bad()
+		}
+	}
+	if len(outputs) != 5 || state.Session != s.BootstrapSessionID || state.Issuer != s.Intermediate.ID || state.Root != s.Root.RootFingerprint || !slices.Equal(state.Subjects, subjects) || state.OtherActive != 0 || state.Expires.IsZero() || len(state.Installed) != 0 || state.Status != "active" && state.Status != "expired" {
+		return bad()
+	}
 	return nil
 }

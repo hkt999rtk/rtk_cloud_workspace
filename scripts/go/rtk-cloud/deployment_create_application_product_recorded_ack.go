@@ -70,7 +70,7 @@ func (a *applicationSessionRenewal) useRecordedACK(review string, intent createS
 	rec.StaleSeeds = []createServiceSessionObserved{*rec.StaleRenewal, a.expiredProduct.Observed}
 }
 
-func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg deploymentConfig, rt environmentCreateBootstrapRuntime, birth environmentCreateServiceCeremony) error {
+func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg deploymentConfig, rt environmentCreateBootstrapRuntime, birth environmentCreateServiceCeremony, now time.Time) error {
 	// Preserve the birth session for enrollment and cleanup observation.
 	// Switch only after the current workload bindings have been validated.
 	e, a, h := rt.Execution, *r.renewal, r.products
@@ -112,13 +112,12 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 		if err != nil {
 			return err
 		}
-		now := time.Now().UTC()
 		if r.workload == nil || !issuerEnrollmentSessionExpired(intent, state, now) || !issuerEnrollmentSessionExpired(intent, current, now) || !partialSessionOriginalStatePreserved(state, current, now) || current.Fingerprint == p.State.Fingerprint || current.Fingerprint == a.source.Fingerprint || a.prior == nil || current.Fingerprint == a.prior.State.Fingerprint || len(current.Installed) != 0 || current.OtherActive != 0 {
 			return bad()
 		}
 		state = current
 	} else {
-		if err := a.checkSuccessor(next, state, time.Now().UTC(), false); err != nil {
+		if err := a.checkSuccessor(next, state, now, false); err != nil {
 			return err
 		}
 		if err := a.verifyPair(ctx, cfg, rt, next, false); err != nil {
@@ -165,7 +164,7 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 	if err != nil {
 		return err
 	}
-	key, csr, err := verifyRecordedBootstrapCustody(ctx, e, rt.Backend, next, intent, saved, state, "kubernetes/service-credential-secrets-renewal-"+h.ackReview, "renew-"+h.ackReview[:12]+"/bootstrap.crt", h.interrupted)
+	key, csr, err := verifyRecordedBootstrapCustodyAt(ctx, e, rt.Backend, next, intent, saved, state, "kubernetes/service-credential-secrets-renewal-"+h.ackReview, "renew-"+h.ackReview[:12]+"/bootstrap.crt", h.interrupted, now)
 	if err != nil || key != rec.OriginalKeySHA || csr != rec.OriginalCSRSHA {
 		return bad()
 	}
