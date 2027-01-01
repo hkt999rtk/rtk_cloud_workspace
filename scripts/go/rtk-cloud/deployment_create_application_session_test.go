@@ -525,6 +525,9 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 				}
 			}
 			runtime.OpenBao.RootTokenPath = filepath.Join(e.Store.Root, "openbao/root-token")
+			if tc.twice {
+				seedApplicationACKCustody(t, cfg, admissionPlan, &runtime, service.Root.Certificate)
+			}
 			seedApplicationResumeJournal(t, e)
 			app.prefixSHA = deploymentplan.Digest(e.Journal.Entries)
 			app.renewal, app.clients = a, deploymentplan.Digest(rows)
@@ -674,6 +677,11 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 								meta["namespace"] = stack + "-account-manager"
 							}
 							defs = append(defs, deploymentplan.Definition{Object: dep, Phase: "workload"})
+						}
+						// The accepted core already owns the shared custody dependencies.
+						defs, err = projectEnvironmentCreateCustodyStage(withEnvironmentCreateBootstrapRuntime(ctx, runtime), cfg, e.Store, &plan, e, defs, nil)
+						if err != nil {
+							t.Fatal("seed projected core", err)
 						}
 						if err = stage(ctx, name, defs); err != nil {
 							t.Fatal(err)
@@ -941,8 +949,190 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 					if err = app.authorizeProductWorkload(ctx, runtime, &plan, bindings, app.proof); err != nil {
 						t.Fatal("217 readback", err)
 					}
-					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, stage); err != nil || !ok {
-						t.Fatal("217 activate", err)
+					// Fail exactly where the original handoff lost the execution context.
+					checked := false
+					stop := errors.New("isolated stop before Controller handoff")
+					assertRuntime := func(inner context.Context) {
+						got, ok := inner.Value(environmentCreateBootstrapRuntimeKey{}).(environmentCreateBootstrapRuntime)
+						if !ok || got.Execution != e || got.ExecutionSHA256 != parent || got.Backend.Store != e.Store || got.Custody != runtime.Custody || got.OpenBao.CACertPath != runtime.OpenBao.CACertPath || got.applicationResume != app {
+							t.Fatal("missing original Custody runtime")
+						}
+					}
+					interrupt := func(inner context.Context, name string, defs []deploymentplan.Definition) error {
+						if name != productACKStage(a) {
+							return stage(inner, name, defs)
+						}
+						assertRuntime(inner)
+						checked = true
+						return stop
+					}
+					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, interrupt); ok || !errors.Is(err, stop) || !checked || starts != 1 || len(e.Journal.Entries) != 224 {
+						t.Fatal("expected clean 224 checkpoint", err, len(e.Journal.Entries))
+					}
+					keep, prefix = 224, deploymentplan.Digest(e.Journal.Entries)
+					if deploymentplan.Digest(e.Journal.Entries[:217]) != app.prefixSHA {
+						t.Fatal("217 changed")
+					}
+					cp, err := inspectCreateRecoveryCheckpoint(cfg, e.Store)
+					if err != nil || cp.Profile != applicationResumeProfile || deploymentplan.Digest(cp.Journal.Entries) != prefix {
+						t.Fatal("224 dispatch", err, cp.Profile)
+					}
+					h := completedApplicationProducts(cp.Journal)
+					if h == nil || h.ackReview != r.Review || h.session != product.Session {
+						t.Fatal("224 selected the wrong session")
+					}
+					for n := 218; n < 224; n++ {
+						partial := cp.Journal
+						partial.Entries = partial.Entries[:n]
+						if applicationRecoveryCheckpoint(partial) {
+							t.Fatal("partial grant accepted", n)
+						}
+					}
+					for i := 217; i < 224; i++ {
+						bad := cp.Journal
+						bad.Entries = slices.Clone(bad.Entries)
+						bad.Entries[i].State = "pending"
+						if applicationRecoveryCheckpoint(bad) {
+							t.Fatal("uncertain outcome accepted", i)
+						}
+						bad.Entries[i] = cp.Journal.Entries[i]
+						bad.Entries[i].Key += "-foreign"
+						if applicationRecoveryCheckpoint(bad) {
+							t.Fatal("wrong grant accepted", i)
+						}
+					}
+					// Reconstruct from disk without reusing the in-memory renewal or its proof.
+					beforeResume := deploymentplan.Digest(b.writes)
+					jobID := r.Candidate.Resources[0].ID
+					b.objects[jobID]["status"] = deploymentplan.Object{"conditions": []any{deploymentplan.Object{"type": "Complete", "status": "True"}}}
+					syncFixture()
+					restart := func() {
+						resumed = &createApplicationResume{
+							routed: true, products: completedApplicationProducts(e.Journal),
+							count: keep, prefixSHA: prefix, clients: app.clients, allClients: app.allClients,
+							records: app.records, crls: app.crls, publicCRLReview: app.publicCRLReview, routingSHA: app.routingSHA,
+						}
+						runtime.applicationResume = resumed
+					}
+					restart()
+					b.objects[jobID]["status"] = deploymentplan.Object{}
+					syncFixture()
+					if _, err := restore(); err == nil || resumed.recordedACK != nil {
+						t.Fatal("accepted incomplete signing Job")
+					}
+					b.objects[jobID]["status"] = deploymentplan.Object{"conditions": []any{deploymentplan.Object{"type": "Complete", "status": "True"}}}
+					syncFixture()
+					reconstruct := func() {
+						t.Helper()
+						restart()
+						var restored environmentCreateServiceCeremony
+						var report strings.Builder
+						err := reportApplicationReview(ctx, e, &report, func() error {
+							var err error
+							restored, err = restore()
+							return err
+						})
+						if err != nil || !strings.Contains(report.String(), "journal=unchanged completed=224 deployment_authorized=false pending=0") || !strings.Contains(report.String(), "next=application-product-ack-cleanup ") {
+							t.Fatal("224 review", err, report.String())
+						}
+						if resumed.recordedACK == nil || deploymentplan.Digest(restored) != deploymentplan.Digest(inherited) {
+							t.Fatal("restore 224", err)
+						}
+						app, a = resumed, resumed.renewal
+						r = &a.recovery
+						runtime.ServiceCeremony = &restored
+						if r.RenewedIntent.SessionID != product.Session || r.Candidate != nil || r.OriginalKeySHA != previous.OriginalKeySHA || r.OriginalCSRSHA != previous.OriginalCSRSHA || app.recordedACK.Ceremony.BootstrapSessionID != current.Session {
+							t.Fatal("reissued or replaced 224 credential")
+						}
+						var live []deploymentplan.Object
+						for _, o := range b.objects {
+							live = append(live, o)
+						}
+						if err := app.qualifyRecordedACK(withEnvironmentCreateBootstrapRuntime(ctx, runtime), cfg, &plan, runtime, live); err != nil {
+							t.Fatal("224 cleanup admission", err)
+						}
+					}
+					reconstruct()
+					admitACK := func(sha string) error { return app.authorizeProductWorkload(ctx, runtime, &plan, bindings, sha) }
+					if err := admitACK(""); err != nil {
+						t.Fatal("224 proof", err)
+					}
+					ackProof := app.proof
+					// Deployment reconstructs custody and the admitted cleanup independently.
+					reconstruct()
+					runs := 0
+					app.execute = func(inner context.Context, name string, child *deploymentplan.Plan) error {
+						assertRuntime(inner)
+						if name != productACKStage(a) || runs != 0 {
+							t.Fatal("unexpected execution", name)
+						}
+						runs++
+						for _, res := range child.Resources {
+							if res.Action == "retain" {
+								continue
+							}
+							switch res.Desired["kind"] {
+							case "Deployment", "Role", "RoleBinding", "ConfigMap":
+							default:
+								t.Fatal("unexpected cleanup write", res.ID)
+							}
+						}
+						err := apply(inner, name, child)
+						syncFixture()
+						return err
+					}
+					reject := func(context.Context, string, []deploymentplan.Definition) error {
+						t.Fatal("replayed signing or provisioning")
+						return nil
+					}
+					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, reject); ok || err == nil || runs != 0 {
+						t.Fatal("224 ran without GO")
+					}
+					if err := admitACK(deploymentplan.Digest("obsolete proof")); err == nil || a.authorized != "" {
+						t.Fatal("224 stale proof accepted")
+					}
+					expires := app.recordedACK.State.Expires
+					app.recordedACK.State.Expires = time.Now().Add(-time.Second)
+					if err := admitACK(""); err == nil || !strings.Contains(err.Error(), "renewal.expired") {
+						t.Fatal("224 expired grant", err)
+					}
+					app.recordedACK.State.Expires = expires
+					if err := admitACK(ackProof); err != nil {
+						t.Fatal("224 proof readback", err)
+					}
+					if len(r.StaleSeeds) != 2 || r.StaleSeeds[0].Cleanup.SessionID != factory.Session || r.StaleSeeds[1].Cleanup.SessionID != product.Session {
+						t.Fatal("lost original cleanup lineage")
+					}
+					foreign := runtime
+					custody := *runtime.Custody
+					custody.OpenBaoRootSHA256 = deploymentplan.Digest("foreign-root")
+					foreign.Custody = &custody
+					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &foreign, reject); ok || err == nil || runs != 0 {
+						t.Fatal("224 accepted changed custody after qualification")
+					}
+					replay := *a
+					replay.recovery.Review = a.prior.Review
+					if replay.selectSuccessor(e, app.allClients) == nil {
+						t.Fatal("224 permitted another renewal")
+					}
+					resource := &app.recordedACK.Cleanup.Resources[0]
+					savedID := resource.ID
+					resource.ID = "Job/" + ns + "/replay"
+					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, reject); ok || err == nil || runs != 0 {
+						t.Fatal("changed cleanup plan accepted")
+					}
+					resource.ID = savedID
+					if starts != 1 || len(original.Installed) != 8 || !slices.Equal(factory.Installed, []string{factoryACKSubject}) || len(product.Installed)+len(current.Installed) != 0 {
+						t.Fatal("224 qualification changed grant or ACK ownership")
+					}
+					if beforeResume != deploymentplan.Digest(b.writes) || deploymentplan.Digest(e.Journal.Entries) != prefix {
+						t.Fatal("224 qualification wrote resources")
+					}
+					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, reject); err != nil || !ok || runs != 1 {
+						t.Fatal("224 handoff", err)
+					}
+					if applicationRecoveryCheckpoint(e.Journal) {
+						t.Fatal("accepted another handoff")
 					}
 					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, stage); err == nil || ok || starts != 1 || deploymentplan.Digest(rows) != app.allClients {
 						t.Fatal("duplicate product activation")
@@ -1049,13 +1239,13 @@ if args[:2]==["get","pods"]:
     items=[pod]
     if fault=="other-holder":items.append(dict(pod,metadata={"name":"other","uid":"99999999-9999-4999-8999-999999999999","namespace":ns}))
     print(json.dumps({"kind":"List","apiVersion":"v1","items":items}))
-elif args[0]=="create" and "--dry-run=server" in args:
+elif args[0] in ("create","replace") and "--dry-run=server" in args:
     job=json.load(sys.stdin)
-    assert job["kind"]=="Job"
+    assert job["kind"] in ("Job","ConfigMap","Role","RoleBinding","Deployment")
     print(json.dumps(job))
 elif args[0]=="get":
     kind,name=args[1:3]
-    if kind.lower() in ("job","configmap") and not any(k.endswith("/"+name) for k in d["objects"]):sys.exit(0)
+    if kind.lower() in ("job","configmap","networkpolicy") and not any(k.endswith("/"+name) for k in d["objects"]):sys.exit(0)
     ns=args[args.index("--namespace")+1] if "--namespace" in args else ""
     if kind.lower()=="namespace": obj={"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"uid":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"}}
     elif name=="pki-verifier-database": obj={"apiVersion":"v1","kind":"Secret","metadata":{"name":name,"namespace":ns,"uid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},"data":{"test":"dGVzdA=="}}
@@ -1109,3 +1299,43 @@ elif "bao write auth/kubernetes/role/" in cmd:
 else: sys.exit(99)
 ' "$@"
 `
+
+// Populate the same custody evidence that a real application handoff reads.
+// An in-memory runtime alone cannot satisfy the stage projection.
+func seedApplicationACKCustody(t *testing.T, cfg deploymentConfig, p environmentCreateBootstrapPlan, rt *environmentCreateBootstrapRuntime, root string) {
+	t.Helper()
+	e, g := rt.Execution, rt.ExecutionSHA256
+	b, err := createEnvironmentCustodyBinding(cfg, p, g, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.Custody = b
+	ca := filepath.Join("deployment/create/material", g, "openbao-transport/ca.crt")
+	rt.OpenBao.CACertPath = filepath.Join(e.Store.Root, ca)
+	trust, err := renderEnvironmentCustodyTrust(cfg, g, root, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent := deploymentplan.Object{"schema": "rtk.custody.bootstrap/v1", "environment": cfg.Environment, "generation": g, "mount": cfg.Values["PKI_STATE_KV_MOUNT"], "cas_required": true, "owners": b.Owners}
+	dir := filepath.Join("deployment/create", g, "custody")
+	body := mustProviderRecoveryJSON(intent)
+	for path, data := range map[string][]byte{ca: []byte(root), filepath.Join(dir, "owners.json"): body, filepath.Join(dir, "transport.json"): []byte(deploymentplan.String(deploymentplan.Map(trust[0].Object["data"])["transport.json"]))} {
+		if err := e.Store.write(path, data, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const key = "workload-custody-initialize"
+	if err := e.BeginEntry(key, "bootstrap", body, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	scope, err := environmentCreatePlanSHA256(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.RecordReceipt(key, mustProviderRecoveryJSON(map[string]string{"scope_sha256": scope})); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.CompleteEntry(key, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+}

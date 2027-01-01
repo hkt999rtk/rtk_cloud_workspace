@@ -93,6 +93,7 @@ func bindApplicationProductReader(e *environmentCreateExecution, s environmentCr
 // route authenticates the preceding failed Job and its successful RWO child.
 type applicationProducts struct {
 	routing, review, session, scope string
+	ackReview                       string // Completed original-key renewal awaiting Controller cleanup handoff.
 	originCount                     int
 }
 
@@ -127,6 +128,48 @@ func completedApplicationProducts(j environmentCreateJournal) *applicationProduc
 	if !environmentBootstrapOwnerUUID.MatchString(sid) || !environmentPreflightDigest.MatchString(review) || review == routing || !environmentPreflightDigest.MatchString(scope) {
 		return nil
 	}
+	short := "kubernetes/product-identities-" + scope[:12] + "-"
+	keys := applicationGrantKeys(j, start, sid, review)
+	if keys == nil {
+		return nil
+	}
+	keys = append(keys, "kubernetes/"+openBaoPublicCRLStage, "kubernetes/managed-complete-issuer", "product-identities/fresh", short+"enrollment-network")
+	for _, role := range []string{"mqtt", "ota", "shadow", "video-storage", "webrtc"} {
+		keys = append(keys, short+"enroll-"+role, "product-identities-"+scope+"-observe-"+role, "product-identities-"+scope+"-approve-"+role)
+	}
+	retire := "retire-pki-export-account-manager-" + j.PlanSHA256[:12]
+	keys = append(keys, "kubernetes/fresh-product-enrollment-closed", "kubernetes/server-custody-account-manager", "server-export-account-manager", retire, "kubernetes/"+retire, "kubernetes/account-manager-registration", environmentCreateIngressAdmissionEntry, "kubernetes/ingress-admission-identity", "kubernetes/ingress-controller", "public-tls/certificate", "kubernetes/public-tls")
+
+	h := &applicationProducts{routing: routing, review: review, session: sid, scope: scope, originCount: start}
+	if len(t) == len(keys)+7 {
+		offset := len(keys)
+		ack := strings.TrimPrefix(t[offset+2].Phase, applicationRenewalPrefix)
+		if !environmentPreflightDigest.MatchString(ack) || ack == review || ack == routing {
+			return nil
+		}
+		id := sessionRenewalUUID(j.PlanSHA256, ack, sid)
+		grant := applicationGrantKeys(j, start+offset, id, ack)
+		if grant == nil {
+			return nil
+		}
+		keys = append(keys, grant...)
+		h.ackReview = ack
+	}
+	if len(keys) != len(t) {
+		return nil
+	}
+	for i, k := range keys {
+		if t[i].Key != k || strings.HasPrefix(k, "kubernetes/") && t[i].Phase != strings.TrimPrefix(k, "kubernetes/") {
+			return nil
+		}
+	}
+	return h
+}
+
+// Both grants use the same seven ordered receipts. Evaluate Controller
+// policies at the grant's own boundary, before later policies were added.
+func applicationGrantKeys(j environmentCreateJournal, start int, sid, review string) []string {
+	t := j.Entries[start : start+7]
 	for _, i := range []int{0, 1, 5, 6} {
 		if activeTransportJournalDigest(jsonRawObject(t[i].Receipt)) != t[i].IntentSHA256 {
 			return nil
@@ -148,25 +191,9 @@ func completedApplicationProducts(j environmentCreateJournal) *applicationProduc
 			return nil
 		}
 	}
-	short := "kubernetes/product-identities-" + scope[:12] + "-"
-	keys := []string{"openbao-policy-rtk-" + j.Environment + "-service-bootstrap-" + sid, "openbao-role-pki-service-bootstrap-" + j.Environment + "-" + t[1].IntentSHA256[:12],
+	return []string{"openbao-policy-rtk-" + j.Environment + "-service-bootstrap-" + sid, "openbao-role-pki-service-bootstrap-" + j.Environment + "-" + t[1].IntentSHA256[:12],
 		"kubernetes/" + applicationRenewalPrefix + review, "kubernetes/service-custody-reader-renewal-" + review, "kubernetes/service-credential-secrets-renewal-" + review,
-		"openbao-policy-create-" + sid + "-cleanup-controller", "openbao-role-pki-controller-" + j.Environment + "-" + t[6].IntentSHA256[:12],
-		"kubernetes/" + openBaoPublicCRLStage, "kubernetes/managed-complete-issuer", "product-identities/fresh", short + "enrollment-network"}
-	for _, role := range []string{"mqtt", "ota", "shadow", "video-storage", "webrtc"} {
-		keys = append(keys, short+"enroll-"+role, "product-identities-"+scope+"-observe-"+role, "product-identities-"+scope+"-approve-"+role)
-	}
-	retire := "retire-pki-export-account-manager-" + j.PlanSHA256[:12]
-	keys = append(keys, "kubernetes/fresh-product-enrollment-closed", "kubernetes/server-custody-account-manager", "server-export-account-manager", retire, "kubernetes/"+retire, "kubernetes/account-manager-registration", environmentCreateIngressAdmissionEntry, "kubernetes/ingress-admission-identity", "kubernetes/ingress-controller", "public-tls/certificate", "kubernetes/public-tls")
-	if len(keys) != len(t) {
-		return nil
-	}
-	for i, k := range keys {
-		if t[i].Key != k || strings.HasPrefix(k, "kubernetes/") && t[i].Phase != strings.TrimPrefix(k, "kubernetes/") {
-			return nil
-		}
-	}
-	return &applicationProducts{routing: routing, review: review, session: sid, scope: scope, originCount: start}
+		"openbao-policy-create-" + sid + "-cleanup-controller", "openbao-role-pki-controller-" + j.Environment + "-" + t[6].IntentSHA256[:12]}
 }
 
 // Older application programs did not persist the binding separately. Their
@@ -260,6 +287,15 @@ func (r *createApplicationResume) restoreProductSession(ctx context.Context, cfg
 	if decodeEnvironmentJSON(saved.Session, &recorded) != nil {
 		return empty, sessionBlock("identity", "product session observation is unreadable")
 	}
+	// The fourth session, if present, must account for every other active
+	// session seen by the three historical rows. Authenticate it below.
+	if h.ackReview != "" {
+		if current.Status != "expired" || current.OtherActive != productActive {
+			return empty, sessionBlock("identity", "product session was not superseded by its recorded ACK grant")
+		}
+		current.OtherActive = 0
+		productActive = 0
+	}
 	expired, err := a.productExpired(s, recorded, current, productActive, time.Now().UTC())
 	if err != nil {
 		return empty, err
@@ -279,6 +315,11 @@ func (r *createApplicationResume) restoreProductSession(ctx context.Context, cfg
 	}
 	if expired {
 		a.expiredProduct = &expiredProductSession{*birth, next, current, saved}
+	}
+	if h.ackReview != "" {
+		if err := r.restoreProductACK(ctx, cfg, runtime, s); err != nil {
+			return empty, err
+		}
 	}
 	return s, r.check(ctx, e)
 }
@@ -336,7 +377,11 @@ func (r *createApplicationResume) prepareProducts(ctx context.Context, cfg deplo
 	if err != nil {
 		return err
 	}
-	if a.expiredProduct != nil {
+	if r.products.ackReview != "" {
+		if err = r.qualifyRecordedACK(ctx, cfg, plan, runtime, live); err != nil {
+			return err
+		}
+	} else if a.expiredProduct != nil {
 		if err = a.prepare(ctx, cfg, plan, runtime, a.recovery.Ceremony, r.allClients, io.Discard); err != nil {
 			return err
 		}
@@ -362,7 +407,12 @@ func (r *createApplicationResume) authorizeProductWorkload(ctx context.Context, 
 		return productHistoryError("incomplete product identity bindings")
 	}
 	proof := deploymentplan.Digest([]any{applicationResumeProfile, "workload", e.Journal.PlanSHA256, e.owner, r.prefixSHA, plan, runtime.Custody, r.routingSHA, r.publicCRLReview, r.crls.digests, r.allClients, a.recovery.RenewedIntent, a.recovery.OriginalKeySHA, a.recovery.OriginalCSRSHA, r.records.readerSHA, r.records.installed, bindings})
-	if a.expiredProduct != nil {
+	if r.products.ackReview != "" {
+		if err := r.checkRecordedACK(e, runtime.ServiceCeremony); err != nil {
+			return err
+		}
+		proof = deploymentplan.Digest([]any{proof, a.expiredProduct, a.recovery.Review, r.recordedACK})
+	} else if a.expiredProduct != nil {
 		if err := r.checkProductCandidate(e, runtime.ServiceCeremony); err != nil {
 			return err
 		}
@@ -370,6 +420,9 @@ func (r *createApplicationResume) authorizeProductWorkload(ctx context.Context, 
 	}
 	if expected != "" && proof != expected {
 		return productHistoryError("product authorization changed after preflight")
+	}
+	if r.recordedACK != nil && expected != "" {
+		r.recordedACK.qualifiedSHA = r.recordedACK.executionDigest(runtime.Custody)
 	}
 	r.proof = proof
 	a.authorized = expected
@@ -413,7 +466,7 @@ func consumeApplicationProducts(ctx context.Context, e *environmentCreateExecuti
 	if h == nil && (r == nil || r.products == nil) {
 		return false, nil
 	}
-	if h == nil || r == nil || r.products == nil || *r.products != *h || e != runtime.Execution || len(e.Journal.Entries) != r.count ||
+	if h == nil || h.ackReview != "" || r == nil || r.products == nil || *r.products != *h || e != runtime.Execution || len(e.Journal.Entries) != r.count ||
 		r.renewal == nil || r.renewal.expiredProduct != nil || r.renewal.recovery.Candidate != nil || runtime.ServiceCeremony == nil || runtime.ServiceCeremony.BootstrapSessionID != h.session ||
 		r.renewal.recovery.RenewedIntent.SessionID != h.session || r.renewal.recovery.Review != h.review || !environmentPreflightDigest.MatchString(r.proof) || r.renewal.authorized != r.proof {
 		return false, productHistoryError("missing workload continuation authority")

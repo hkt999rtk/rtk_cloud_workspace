@@ -2137,6 +2137,20 @@ The enrollment session, five product certificates and placement remain
 unchanged. Use the successor for ACKs and Controller cleanup only. Never
 restart enrollment, republish public TLS or edit an expired session.
 
+If Create stopped after the ACK authorization was published and before the
+Controller cleanup handoff, retain the entire journal. The seven new receipts
+must identify the bootstrap policy and role, completed original-key Job,
+same custody reader, credential Secrets and Controller cleanup policy and role.
+The shared dev and staging review verifies the fourth session against the
+original key, CSR, five installed certificates and the 8 + 1 + 0 + 0 ACK
+distribution. The entry count alone cannot select this checkpoint.
+
+Expect `product_ack_renewal=retained` and `next=application-product-ack-cleanup`.
+Only a fresh full qualification can authorize the pending handoff. It binds
+the Controller cleanup plan to the original custody generation. An expired
+grant, changed owner or incomplete receipt blocks reuse. Do not replay the
+renewal Job or restore a shorter journal.
+
 For dev and staging, the same application review and create preflight also
 check the original Bound ReadWriteOnce claim and the sole Ready custody Pod,
 including its ReplicaSet and Deployment ownership. The scheduler must place

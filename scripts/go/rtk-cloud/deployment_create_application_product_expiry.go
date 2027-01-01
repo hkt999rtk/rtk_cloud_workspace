@@ -125,6 +125,10 @@ func resumeApplicationProducts(ctx context.Context, cfg deploymentConfig, plan *
 	if h == nil || r.products == nil || *h != *r.products || rt.Execution != e || rt.ExecutionSHA256 != e.Journal.PlanSHA256 || e.Journal.Environment != cfg.Environment || plan == nil || plan.Environment != cfg.Environment || apply == nil || r.check(ctx, e) != nil {
 		return false, sessionBlock("identity", "product ACK execution lost its original journal")
 	}
+	ctx = withEnvironmentCreateBootstrapRuntime(ctx, *rt)
+	if h.ackReview != "" {
+		return r.resumeRecordedACK(ctx, cfg, plan, rt)
+	}
 	if err := r.checkProductCandidate(e, rt.ServiceCeremony); err != nil {
 		return false, err
 	}
@@ -149,53 +153,11 @@ func productACKStage(a *applicationSessionRenewal) string {
 }
 
 func (r *createApplicationResume) handoffProductACK(ctx context.Context, cfg deploymentConfig, rt environmentCreateBootstrapRuntime, s environmentCreateServiceCeremony, apply environmentCreateBootstrapApply) error {
+	defs, err := r.productACKDefinitions(ctx, cfg, rt, s)
+	if err != nil {
+		return err
+	}
 	e, a := rt.Execution, r.renewal
-	p := a.expiredProduct
-	old := p.Observed.Cleanup
-	if s.CleanupBinding.NamespaceUID != old.NamespaceUID || s.CleanupBinding.KubernetesCA != old.KubernetesCA || s.CleanupBinding.PolicySHA256 != old.PolicySHA256 || s.CleanupBinding.SessionID != s.BootstrapSessionID || s.CleanupBinding.SecretUID != s.CredentialUIDs[s.BootstrapCredentialNamespace] || s.CleanupBinding.ConfigMapName != "pki-bootstrap-cleanup-binding-"+s.BootstrapSessionID[:12] {
-		return sessionBlock("identity", "product ACK cleanup trust changed")
-	}
-	if _, err := a.ackReader(e, s); err != nil {
-		return err
-	}
-	core, err := currentEnvironmentCreateAccountRegistrationCore(ctx, cfg, rt, nil)
-	if err != nil {
-		return err
-	}
-	owners := map[string]string{}
-	var controller deploymentplan.Object
-	for _, d := range core {
-		id := deploymentplan.ID(d.Object)
-		owners[id] = deploymentplan.String(deploymentplan.Map(d.Object["metadata"])["uid"])
-		if id == "Deployment/"+e.Journal.Stack+"-video-cloud/pki-controller" {
-			controller = deploymentplan.Clone(d.Object)
-		}
-	}
-	if controller == nil {
-		return productHistoryError("missing original Controller")
-	}
-	defs, err := applyEnvironmentBootstrapCleanup(map[string]string{"CLOUD_ENV_NAME": cfg.Environment, "CLOUD_STACK_NAME": e.Journal.Stack}, controller, s.CleanupBinding)
-	if err != nil {
-		return err
-	}
-	var deps []string
-	for i := range defs {
-		// RBAC Role and RoleBinding templates can share metadata. Bind each UID
-		// on its own copy so one owner cannot overwrite another.
-		d := &defs[i]
-		d.Object = deploymentplan.Clone(d.Object)
-		id := deploymentplan.ID(d.Object)
-		if d.Object["kind"] != "ConfigMap" {
-			if !environmentBootstrapOwnerUUID.MatchString(owners[id]) {
-				return productHistoryError("cleanup authority owner changed")
-			}
-			deploymentplan.Map(d.Object["metadata"])["uid"] = owners[id]
-		} else if existing, err := rt.Backend.Read(ctx, id); err != nil || existing != nil {
-			return productHistoryError("ACK cleanup binding already exists or is unreadable")
-		}
-		deps = append(deps, id)
-	}
-	defs = append(defs, deploymentplan.Definition{Object: controller, Phase: "workload", Dependencies: deps})
 	stage := productACKStage(a)
 	if err = apply(ctx, stage, defs); err != nil {
 		return err
@@ -240,4 +202,55 @@ func workloadProductSession(ctx context.Context, store secretStore, e *environme
 		effective.EnrollmentSessionID = installed.Ceremony.BootstrapSessionID
 	}
 	return &effective, nil
+}
+
+func (r *createApplicationResume) productACKDefinitions(ctx context.Context, cfg deploymentConfig, rt environmentCreateBootstrapRuntime, s environmentCreateServiceCeremony) ([]deploymentplan.Definition, error) {
+	e, a := rt.Execution, r.renewal
+	p := a.expiredProduct
+	old := p.Observed.Cleanup
+	if s.CleanupBinding.NamespaceUID != old.NamespaceUID || s.CleanupBinding.KubernetesCA != old.KubernetesCA || s.CleanupBinding.PolicySHA256 != old.PolicySHA256 || s.CleanupBinding.SessionID != s.BootstrapSessionID || s.CleanupBinding.SecretUID != s.CredentialUIDs[s.BootstrapCredentialNamespace] || s.CleanupBinding.ConfigMapName != "pki-bootstrap-cleanup-binding-"+s.BootstrapSessionID[:12] {
+		return nil, sessionBlock("identity", "product ACK cleanup trust changed")
+	}
+	if _, err := a.ackReader(e, s); err != nil {
+		return nil, err
+	}
+	core, err := currentEnvironmentCreateAccountRegistrationCore(ctx, cfg, rt, nil)
+	if err != nil {
+		return nil, err
+	}
+	owners := map[string]string{}
+	var controller deploymentplan.Object
+	for _, d := range core {
+		id := deploymentplan.ID(d.Object)
+		owners[id] = deploymentplan.String(deploymentplan.Map(d.Object["metadata"])["uid"])
+		if id == "Deployment/"+e.Journal.Stack+"-video-cloud/pki-controller" {
+			controller = deploymentplan.Clone(d.Object)
+		}
+	}
+	if controller == nil {
+		return nil, productHistoryError("missing original Controller")
+	}
+	defs, err := applyEnvironmentBootstrapCleanup(map[string]string{"CLOUD_ENV_NAME": cfg.Environment, "CLOUD_STACK_NAME": e.Journal.Stack}, controller, s.CleanupBinding)
+	if err != nil {
+		return nil, err
+	}
+	var deps []string
+	for i := range defs {
+		// RBAC Role and RoleBinding templates can share metadata. Bind each UID
+		// on its own copy so one owner cannot overwrite another.
+		d := &defs[i]
+		d.Object = deploymentplan.Clone(d.Object)
+		id := deploymentplan.ID(d.Object)
+		if d.Object["kind"] != "ConfigMap" {
+			if !environmentBootstrapOwnerUUID.MatchString(owners[id]) {
+				return nil, productHistoryError("cleanup authority owner changed")
+			}
+			deploymentplan.Map(d.Object["metadata"])["uid"] = owners[id]
+		} else if existing, err := rt.Backend.Read(ctx, id); err != nil || existing != nil {
+			return nil, productHistoryError("ACK cleanup binding already exists or is unreadable")
+		}
+		deps = append(deps, id)
+	}
+	defs = append(defs, deploymentplan.Definition{Object: controller, Phase: "workload", Dependencies: deps})
+	return defs, nil
 }
