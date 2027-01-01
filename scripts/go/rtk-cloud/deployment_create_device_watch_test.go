@@ -355,6 +355,22 @@ func TestCreateDeviceBridge(t *testing.T) {
 				}
 				return d, nil
 			}
+			t.Run("pending-workload-without-a-recorded-write", func(t *testing.T) {
+				// A pending parent on its own grants no authority to switch templates.
+				partial := *e
+				partial.Journal.Entries = append(append([]environmentCreateJournalEntry(nil), e.Journal.Entries...), environmentCreateJournalEntry{Key: "kubernetes/workload", Phase: "workload", State: "pending"})
+				if _, _, err := r.deviceController(t.Context(), &partial, image); err != nil {
+					t.Fatal("original Controller", err)
+				}
+				original := d
+				defer func() { d = original }()
+				d = deploymentplan.Clone(d)
+				c := managedNamedField(environmentPKIPod(d)["containers"], "pki-controller")
+				c["env"] = mergeEnvironmentNamedFields(c["env"], environmentCreateEnv(map[string]string{"PKI_REQUIRED_CONSUMERS": "unrecorded"}))
+				if _, _, err := r.deviceController(t.Context(), &partial, image); err == nil {
+					t.Fatal("unrecorded template accepted")
+				}
+			})
 			acks := []string{"pkibroker", "video-cloud-api"}
 			r.commandOverride = func(ctx context.Context, input []byte, args ...string) ([]byte, error) {
 				query := args[len(args)-1]
