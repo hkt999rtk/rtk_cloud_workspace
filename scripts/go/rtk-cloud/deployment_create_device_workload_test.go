@@ -15,7 +15,7 @@ func TestDeviceControllerRecordedWorkload(t *testing.T) {
 			id := deploymentplan.ID(d)
 			old := deploymentplan.Resource{ID: id, Desired: d}
 			parent := &deploymentplan.Plan{Inputs: deploymentplan.Inputs{Environment: env, Stack: stack, ReleaseSHA256: deploymentplan.Digest("release"), ConfigurationSHA256: deploymentplan.Digest("cfg")}}
-			if got, err := deviceControllerIntent(parent, old, uid, completedRecordedSuccessorStage{}); err != nil || !deploymentplan.Matches(d, got) {
+			if got, err := recordedWorkloadIntent(parent, old, uid, completedRecordedSuccessorStage{}); err != nil || !deploymentplan.Matches(d, got) {
 				t.Fatal("normal controller", err)
 			}
 			current := deploymentplan.Clone(d)
@@ -49,7 +49,7 @@ func TestDeviceControllerRecordedWorkload(t *testing.T) {
 				if fault == "intent" {
 					j.PlanSHA256 = parent.SHA256()
 				}
-				got, err := deviceControllerIntent(parent, old, uid, completedRecordedSuccessorStage{Plan: child, Journal: j, Written: true})
+				got, err := recordedWorkloadIntent(parent, old, uid, completedRecordedSuccessorStage{Plan: child, Journal: j, Written: true})
 				if fault != "" {
 					if err == nil {
 						t.Fatal("accepted drift", fault)

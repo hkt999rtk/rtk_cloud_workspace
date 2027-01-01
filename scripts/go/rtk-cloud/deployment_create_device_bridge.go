@@ -126,7 +126,7 @@ func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmen
 		if v.ID != id {
 			continue
 		}
-		desired, err := deviceControllerIntent(p, v, uid, written)
+		desired, err := recordedWorkloadIntent(p, v, uid, written)
 		if err != nil {
 			return nil, false, err
 		}
@@ -149,13 +149,13 @@ func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmen
 
 // The incomplete child supplies evidence of only its recorded writes.
 // Retain the parent Release, same-UID baseline chain and live checks.
-func deviceControllerIntent(parent *deploymentplan.Plan, v deploymentplan.Resource, uid string, written completedRecordedSuccessorStage) (deploymentplan.Object, error) {
+func recordedWorkloadIntent(parent *deploymentplan.Plan, v deploymentplan.Resource, uid string, written completedRecordedSuccessorStage) (deploymentplan.Object, error) {
 	if !written.Written {
 		return v.Desired, nil
 	}
 	p := written.Plan
 	if p == nil || p.Environment != parent.Environment || p.Stack != parent.Stack || p.ReleaseSHA256 != parent.ReleaseSHA256 || p.ConfigurationSHA256 != parent.ConfigurationSHA256 || written.Journal.Owners[v.ID] != uid {
-		return nil, errors.New("device-controller-workload-lineage-changed")
+		return nil, errors.New("provider-workload-lineage-changed")
 	}
 	base := []activeTransportRenewalResource{{ID: v.ID, UID: uid, Before: v.Desired, Desired: v.Desired}}
 	folded, err := foldCompletedRecordedSuccessors(base, []completedRecordedSuccessorStage{written})

@@ -665,6 +665,7 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 				recordStage := func(name string) {
 					if name == "managed-complete-issuer" {
 						envMap, ctrl, _ := cleanupDiagnosticFixture(t, env)
+						managedNamedField(environmentPKIPod(ctrl)["containers"], "pki-controller")["image"] = "ghcr.io/example/provider@sha256:" + strings.Repeat("a", 64)
 						defs, err := applyEnvironmentBootstrapCleanup(envMap, ctrl, next.CleanupBinding)
 						if err != nil {
 							t.Fatal(err)
@@ -1259,6 +1260,18 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 							syncFixture()
 							stage(ctx, productPublicCRLStage, []deploymentplan.Definition{{Phase: "bootstrap", Object: deploymentplan.Object{"apiVersion": "v1", "kind": "ConfigMap", "metadata": deploymentplan.Object{"namespace": ns, "name": "public-crl-evidence"}, "data": deploymentplan.Object{"issuer": "mqtt"}}}})
 							defs := applicationWorkloadTestDefinitions(ns)
+							providers := map[string]deploymentplan.Object{}
+							for _, name := range []string{"certissuer", "pki-controller"} {
+								id := "Deployment/" + ns + "/" + name
+								providers[id] = deploymentplan.Clone(b.objects[id])
+								d := deploymentplan.Clone(providers[id])
+								m := deploymentplan.Map(d["metadata"])
+								delete(m, "uid")
+								delete(m, "resourceVersion")
+								container := deploymentplan.Map(certIssuerObjectList(environmentPKIPod(d)["containers"])[0])
+								container["image"] = "ghcr.io/example/provider@sha256:" + strings.Repeat("c", 64)
+								defs = append(defs, deploymentplan.Definition{Object: d, Phase: "bootstrap"})
+							}
 							source := compile("workload", defs)
 							b.failure, b.failed = "after-write-workload", false
 							if err := apply(ctx, "workload", source); err == nil {
@@ -1273,6 +1286,34 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 							if err := includeApplicationWorkloadWrites(e, pending); err != nil || !pending["kubernetes/workload"].Written {
 								t.Fatal("pending child", err)
 							}
+							snapshot := createBootstrapStateSnapshot(t, e.Store.Root)
+							checkProviders := func() error {
+								_, _, owners, err := openBaoPublicCRLSource(ctx, cfg, e.Store, e, b, defs)
+								if err == nil && len(owners) != 2 {
+									t.Fatal("provider UID missing")
+								}
+								return err
+							}
+							if err := checkProviders(); err != nil {
+								t.Fatal("227 public CRL source", err)
+							}
+							for id, old := range providers {
+								now := b.objects[id]
+								if _, err := readLatestAcceptedCreateResource(ctx, e.Store, e, b, id); err == nil {
+									t.Fatal("unfinished workload treated as accepted")
+								}
+								b.objects[id] = old
+								if err := checkProviders(); err == nil {
+									t.Fatal("rolled back provider", id)
+								}
+								b.objects[id] = deploymentplan.Clone(now)
+								deploymentplan.Map(b.objects[id]["metadata"])["uid"] = "87654321-1234-4234-8234-123456789012"
+								if err := checkProviders(); err == nil {
+									t.Fatal("replaced provider", id)
+								}
+								b.objects[id] = now
+							}
+							ciOpenBaoAssertReadOnly(t, e.Store, snapshot)
 							keep, prefix = 227, deploymentplan.Digest(e.Journal.Entries)
 							restart()
 							resumed.products = checkpoint
