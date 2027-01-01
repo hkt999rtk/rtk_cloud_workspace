@@ -629,8 +629,12 @@ func executeEnvironmentCreateWithRuntime(ctx context.Context, cfg deploymentConf
 			}
 		}
 	} else if workload == nil || workload.State != "completed" {
-		if workload == nil {
-			if err := initializeCreateProductPublicCRLs(bootstrapCtx, cfg, plan, runtime, environmentCreateDefinitions(compiled.Plan), apply); err != nil {
+		if workload == nil && cfg.Values["PKI_STATE_BACKEND"] == "openbao" && runtime.ServiceCeremony != nil {
+			inputs, err := compiledProductCRLInputs(plan.Bootstrap, runtime, compiled.Plan)
+			if err != nil {
+				return err
+			}
+			if err := initializeCreateProductPublicCRLs(bootstrapCtx, cfg, plan, runtime, inputs, apply); err != nil {
 				return err
 			}
 		}

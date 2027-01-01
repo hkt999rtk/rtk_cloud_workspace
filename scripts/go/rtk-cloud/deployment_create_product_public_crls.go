@@ -35,6 +35,18 @@ func renderCreateProductPublicCRLs(ctx context.Context, cfg deploymentConfig, p 
 	}
 	var selected []deploymentplan.Definition
 	allowed := map[string]environmentCreateRegisteredIssuer{}
+	app := runtime.applicationResume
+	registered := app != nil && app.products != nil
+	if registered {
+		for _, group := range []map[string]environmentCreateRegisteredIssuer{app.roots, app.intermediates} {
+			for _, issuer := range group {
+				if _, ok := allowed[issuer.ID]; ok {
+					return nil, environmentCreateBootstrapBlocker("duplicate registered product CRL issuer")
+				}
+				allowed[issuer.ID] = issuer
+			}
+		}
+	}
 	for _, d := range definitions {
 		if d.Object["kind"] == "Deployment" && products[deploymentplan.String(deploymentplan.Map(d.Object["metadata"])["name"])] {
 			selected = append(selected, d)
@@ -43,6 +55,9 @@ func renderCreateProductPublicCRLs(ctx context.Context, cfg deploymentConfig, p 
 			continue
 		}
 		selected = append(selected, d)
+		if registered {
+			continue
+		}
 		for _, v := range deploymentplan.Map(d.Object["data"]) {
 			var entries []struct {
 				Issuer deploymentplan.Object `json:"issuer"`
@@ -328,6 +343,9 @@ func initializeCreateProductPublicCRLs(ctx context.Context, cfg deploymentConfig
 	jobs, err := renderCreateProductPublicCRLs(ctx, cfg, parent.Bootstrap, runtime, *runtime.ServiceCeremony, definitions)
 	if err != nil {
 		return err
+	}
+	if app := runtime.applicationResume; app != nil && app.products != nil && app.productCRLSHA != productCRLProof(jobs) {
+		return productHistoryError("product public CRL initialization changed after preflight")
 	}
 	if len(jobs) == 0 {
 		return nil

@@ -90,6 +90,7 @@ func TestApplicationProductExpiry217(t *testing.T) {
 			a.expiredProduct = p
 			r.allClients = deploymentplan.Digest("full-inventory")
 			r.clients = deploymentplan.Digest("core-inventory")
+			r.productCRLSHA = deploymentplan.Digest("qualified-product-crls")
 			r.routingSHA, r.publicCRLReview = deploymentplan.Digest("routing"), deploymentplan.Digest("crl")
 			r.crls = &applicationCRLs{digests: map[string]string{"issuer": deploymentplan.Digest("root")}}
 			installed := &environmentProductIdentitySession{Ceremony: s}

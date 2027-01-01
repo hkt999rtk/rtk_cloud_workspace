@@ -93,8 +93,8 @@ func tryUnifiedOpenBaoFirstCreate(ctx context.Context, cfg deploymentConfig, o u
 		report.Plan.Resources = nil
 		phases := []string{openBaoPublicCRLStage, "managed-complete-issuer", "workload", "routing", "acceptance"}
 		if h := completedApplicationProducts(e.Journal); h != nil {
-			phases = []string{"workload", "routing", "acceptance"}
-			if h.ackReview != "" {
+			phases = []string{productPublicCRLStage, "workload", "routing", "acceptance"}
+			if h.ackReview != "" && !h.cleanupDone {
 				phases = append([]string{"application-product-ack-cleanup-" + h.ackReview}, phases...)
 			}
 		} else if applicationRoutingReview(e.Journal) == "" {

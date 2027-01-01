@@ -10,8 +10,8 @@ import (
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
 )
 
-// The grant was already installed. Its only remaining write before workload
-// compilation is the Controller cleanup handoff, never a new signing Job.
+// A recorded grant never authorizes a signing Job. The cleanup child is
+// either qualified for its first handoff or verified as already accepted.
 type applicationRecordedACK struct {
 	Intent       createServiceSessionIntent
 	Ceremony     environmentCreateServiceCeremony
@@ -125,8 +125,42 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 	if mount.ReaderUID != p.Birth.ReaderUID {
 		return bad()
 	}
-	r.recordedACK = &applicationRecordedACK{Intent: intent, Ceremony: next, State: state, Mount: mount}
+	g := &applicationRecordedACK{Intent: intent, Ceremony: next, State: state, Mount: mount}
+	if h.cleanupDone {
+		stage := "kubernetes/" + productACKStage(&a)
+		child, _, err := managedTransportPostAcceptedStage(e.Store, e, stage)
+		if err != nil {
+			return err
+		}
+		if err = g.acceptCleanup(e.Journal.Stack, child); err != nil {
+			return err
+		}
+		if err = g.verifyCleanup(ctx, e, rt.Backend, stage); err != nil {
+			return err
+		}
+	}
+	r.recordedACK = g
 	return r.check(ctx, e)
+}
+
+func (g *applicationRecordedACK) verifyCleanup(ctx context.Context, e *environmentCreateExecution, b deploymentplan.Backend, stage string) error {
+	accepted, err := verifyAcceptedStageAfterRecordedHistory(ctx, e.Store, e, b, stage)
+	if err != nil {
+		return err
+	}
+	if g.Cleanup == nil || accepted.SHA256() != g.Cleanup.SHA256() {
+		return productHistoryError("Controller cleanup child changed")
+	}
+	return nil
+}
+
+// Validation must observe the completed handoff without consuming GO.
+func (r *createApplicationResume) productWorkloadContext(ctx context.Context, rt environmentCreateBootstrapRuntime) context.Context {
+	view := *r
+	view.ackSession = &r.recordedACK.Ceremony
+	rt.applicationResume = &view
+	rt.ServiceCeremony = view.ackSession
+	return withEnvironmentCreateBootstrapRuntime(ctx, rt)
 }
 
 func (r *createApplicationResume) qualifyRecordedACK(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, rt environmentCreateBootstrapRuntime, live []deploymentplan.Object) error {
@@ -136,6 +170,13 @@ func (r *createApplicationResume) qualifyRecordedACK(ctx context.Context, cfg de
 		return productHistoryError("missing recorded authorization or original custody generation")
 	}
 	r.renewal.useRecordedACK(r.products.ackReview, r.recordedACK.Intent)
+	if r.products.cleanupDone {
+		child := r.recordedACK.Cleanup
+		if child == nil || child.ReleaseSHA256 != deploymentplan.Digest(plan.Release) || child.ConfigurationSHA256 != plan.ConfigurationSHA256 {
+			return productHistoryError("completed Controller cleanup belongs to another Release or configuration")
+		}
+		return r.check(ctx, rt.Execution)
+	}
 	defs, err := r.productACKDefinitions(ctx, cfg, rt, r.recordedACK.Ceremony)
 	if err != nil {
 		return err
@@ -144,13 +185,17 @@ func (r *createApplicationResume) qualifyRecordedACK(ctx context.Context, cfg de
 	if err != nil {
 		return err
 	}
+	return r.recordedACK.acceptCleanup(plan.Stack, child)
+}
+
+func (g *applicationRecordedACK) acceptCleanup(stack string, child *deploymentplan.Plan) error {
 	// Projection may add existing custody and access dependencies. The only
 	// new object is the session-specific binding. Never recreate a missing owner.
-	ns := plan.Stack + "-video-cloud/"
+	ns := stack + "-video-cloud/"
 	allowed := map[string]string{
-		"ConfigMap/" + ns + r.recordedACK.Ceremony.CleanupBinding.ConfigMapName: "create",
-		"Deployment/" + ns + "pki-controller":                                   "update",
-		"Role/" + ns + "bootstrap-cleanup":                                      "update",
+		"ConfigMap/" + ns + g.Ceremony.CleanupBinding.ConfigMapName: "create",
+		"Deployment/" + ns + "pki-controller":                       "update",
+		"Role/" + ns + "bootstrap-cleanup":                          "update",
 	}
 	for _, x := range child.Resources {
 		if x.Action == "retain" {
@@ -164,7 +209,31 @@ func (r *createApplicationResume) qualifyRecordedACK(ctx context.Context, cfg de
 	if len(allowed) != 0 {
 		return productHistoryError("incomplete Controller cleanup change")
 	}
-	r.recordedACK.Cleanup = child
+	// Validate the actual session-scoped record, RBAC and Controller mount
+	// against the grant, including when the cleanup receipt already exists.
+	objects := map[string]deploymentplan.Object{}
+	for _, x := range child.Resources {
+		objects[x.ID] = x.Desired
+	}
+	controller := objects["Deployment/"+ns+"pki-controller"]
+	if len(certIssuerObjectList(environmentPKIPod(controller)["containers"])) == 0 {
+		return productHistoryError("missing cleanup Controller")
+	}
+	expected := deploymentplan.Clone(controller)
+	defs, err := applyEnvironmentBootstrapCleanup(map[string]string{"CLOUD_STACK_NAME": stack, "CLOUD_ENV_NAME": child.Environment}, expected, g.Ceremony.CleanupBinding)
+	if err != nil {
+		return err
+	}
+	if !deploymentplan.Matches(expected, controller) {
+		return productHistoryError("unexpected Controller cleanup mount")
+	}
+	for _, d := range defs {
+		id := deploymentplan.ID(d.Object)
+		if !deploymentplan.Matches(d.Object, objects[id]) {
+			return productHistoryError("unexpected cleanup binding on " + id)
+		}
+	}
+	g.Cleanup = child
 	return nil
 }
 
@@ -196,7 +265,7 @@ func (r *createApplicationResume) resumeRecordedACK(ctx context.Context, cfg dep
 		return false, err
 	}
 	child := r.recordedACK.Cleanup
-	if r.execute == nil || rt.Backend.Store != e.Store || rt.Custody == nil || rt.Custody.Generation != rt.ExecutionSHA256 ||
+	if (!r.products.cleanupDone && r.execute == nil) || rt.Backend.Store != e.Store || rt.Custody == nil || rt.Custody.Generation != rt.ExecutionSHA256 ||
 		r.recordedACK.qualifiedSHA != r.recordedACK.executionDigest(rt.Custody) || len(e.Journal.Entries) != r.count ||
 		!environmentPreflightDigest.MatchString(r.proof) || a.authorized != r.proof ||
 		child.ReleaseSHA256 != deploymentplan.Digest(plan.Release) || child.ConfigurationSHA256 != plan.ConfigurationSHA256 {
@@ -215,15 +284,13 @@ func (r *createApplicationResume) resumeRecordedACK(ctx context.Context, cfg dep
 		return false, mountBlock("original ACK custody placement changed")
 	}
 	stage := productACKStage(a)
-	if err := r.execute(ctx, stage, child); err != nil {
-		return false, err
+	if !r.products.cleanupDone {
+		if err := r.execute(ctx, stage, child); err != nil {
+			return false, err
+		}
 	}
-	accepted, err := verifyAcceptedStageAfterRecordedHistory(ctx, e.Store, e, rt.Backend, "kubernetes/"+stage)
-	if err != nil {
+	if err := r.recordedACK.verifyCleanup(ctx, e, rt.Backend, "kubernetes/"+stage); err != nil {
 		return false, err
-	}
-	if accepted.SHA256() != child.SHA256() {
-		return false, productHistoryError("Controller cleanup child changed")
 	}
 	if err := a.verifyPair(ctx, cfg, *rt, next, false); err != nil {
 		return false, err

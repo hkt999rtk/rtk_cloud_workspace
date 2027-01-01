@@ -33,23 +33,26 @@ func renderEnvironmentCreateApplicationCRLInitialization(ctx context.Context, cf
 	if err := validateEnvironmentCreateServiceCeremony(cfg, p, runtime, s); err != nil {
 		return nil, err
 	}
-	bad := func() error {
-		return environmentCreateBootstrapBlocker("application public CRL initialization requires unambiguous rendered manifests and original active or retiring issuers")
+	ownerName, setting, source, issuerID := "", "", "", ""
+	bad := func(reason string) error {
+		return environmentCreateBootstrapBlocker(fmt.Sprintf("application public CRL initialization owner=%q setting=%q manifest=%q issuer=%q reason=%s", ownerName, setting, source, issuerID, reason))
 	}
 	allowed := map[string]environmentCreateRegisteredIssuer{}
 	for _, issuer := range issuers {
+		issuerID = issuer.ID
 		if issuer.Environment != cfg.Environment || (issuer.Status != "active" && issuer.Status != "retiring") || !environmentBootstrapOwnerUUID.MatchString(issuer.ID) {
-			return nil, bad()
+			return nil, bad("issuer-scope-or-status")
 		}
 		fp := deploymentplan.String(issuer.Document["certificate_fingerprint_sha256"])
 		if !environmentPreflightDigest.MatchString(fp) {
-			return nil, bad()
+			return nil, bad("issuer-fingerprint")
 		}
 		if _, ok := allowed[issuer.ID]; ok {
-			return nil, bad()
+			return nil, bad("duplicate-issuer")
 		}
 		allowed[issuer.ID] = issuer
 	}
+	issuerID = ""
 	namespace := p.Stack + "-video-cloud"
 	configs := map[string]deploymentplan.Object{}
 	owners := map[string]environmentCreateApplicationOwner{}
@@ -62,7 +65,7 @@ func renderEnvironmentCreateApplicationCRLInitialization(ctx context.Context, cf
 		role := strings.TrimPrefix(product.Subject, "service:")
 		name := environmentCustodyProductWorkload(role)
 		if name == "" {
-			return nil, bad()
+			return nil, bad("unknown-product")
 		}
 		if _, exists := owners[name]; exists {
 			continue
@@ -79,7 +82,7 @@ func renderEnvironmentCreateApplicationCRLInitialization(ctx context.Context, cf
 		name := deploymentplan.String(meta["name"])
 		data := deploymentplan.Map(o["data"])
 		if old, ok := configs[name]; ok && deploymentplan.Digest(old) != deploymentplan.Digest(data) {
-			return nil, bad()
+			return nil, bad("conflicting-configmap")
 		}
 		configs[name] = data
 	}
@@ -91,14 +94,15 @@ func renderEnvironmentCreateApplicationCRLInitialization(ctx context.Context, cf
 		if o["kind"] != "Deployment" || meta["namespace"] != namespace {
 			continue
 		}
-		owner, ok := owners[deploymentplan.String(meta["name"])]
+		ownerName, setting, source, issuerID = deploymentplan.String(meta["name"]), "", "", ""
+		owner, ok := owners[ownerName]
 		if !ok {
 			if pod := environmentPKIPod(o); pod != nil {
 				for _, raw := range certIssuerObjectList(pod["containers"]) {
 					for _, f := range certIssuerObjectList(deploymentplan.Map(raw)["env"]) {
 						e := deploymentplan.Map(f)
 						if strings.HasSuffix(deploymentplan.String(e["name"]), "_CRL_MANIFEST") && deploymentplan.String(e["value"]) != "" {
-							return nil, bad()
+							return nil, bad("unknown-owner")
 						}
 					}
 				}
@@ -106,12 +110,12 @@ func renderEnvironmentCreateApplicationCRLInitialization(ctx context.Context, cf
 			continue
 		}
 		if seenOwner[owner.Name] {
-			return nil, bad()
+			return nil, bad("duplicate-owner")
 		}
 		seenOwner[owner.Name] = true
 		pod := environmentPKIPod(o)
 		if pod == nil {
-			return nil, bad()
+			return nil, bad("missing-pod")
 		}
 		volumes := map[string]string{}
 		for _, raw := range certIssuerObjectList(pod["volumes"]) {
@@ -130,15 +134,16 @@ func renderEnvironmentCreateApplicationCRLInitialization(ctx context.Context, cf
 				if !strings.HasSuffix(deploymentplan.String(e["name"]), "_CRL_MANIFEST") {
 					continue
 				}
+				setting, source, issuerID = deploymentplan.String(e["name"]), "", ""
 				path := deploymentplan.String(e["value"])
 				if path == "" {
 					if e["valueFrom"] != nil {
-						return nil, bad()
+						return nil, bad("indirect-setting")
 					}
 					continue
 				}
 				if !filepath.IsAbs(path) || filepath.Clean(path) != path {
-					return nil, bad()
+					return nil, bad("invalid-path")
 				}
 				config, key := "", ""
 				matches := 0
@@ -161,8 +166,9 @@ func renderEnvironmentCreateApplicationCRLInitialization(ctx context.Context, cf
 						matches++
 					}
 				}
+				source = config + "/" + key
 				if matches != 1 {
-					return nil, bad()
+					return nil, bad("mount-not-unique")
 				}
 				rawManifest := deploymentplan.String(configs[config][key])
 				var entries []struct {
@@ -170,19 +176,20 @@ func renderEnvironmentCreateApplicationCRLInitialization(ctx context.Context, cf
 					State  string                `json:"state_path"`
 				}
 				if rawManifest == "" || json.Unmarshal([]byte(rawManifest), &entries) != nil || len(entries) == 0 {
-					return nil, bad()
+					return nil, bad("missing-or-malformed-manifest")
 				}
 				for _, entry := range entries {
 					id := deploymentplan.String(entry.Issuer["issuer_id"])
+					issuerID = id
 					issuer, ok := allowed[id]
 					fp := deploymentplan.String(entry.Issuer["certificate_fingerprint_sha256"])
 					if !ok || entry.Issuer["environment"] != cfg.Environment || entry.Issuer["trust_domain"] != issuer.Domain || entry.Issuer["status"] != issuer.Status || fp != deploymentplan.String(issuer.Document["certificate_fingerprint_sha256"]) || !filepath.IsAbs(entry.State) || filepath.Clean(entry.State) != entry.State {
-						return nil, bad()
+						return nil, bad("issuer-or-state-mismatch")
 					}
 					rec := record{entry.State, id, fp}
 					if old, ok := paths[entry.State]; ok {
 						if old != rec {
-							return nil, bad()
+							return nil, bad("conflicting-state")
 						}
 						continue
 					}
@@ -210,7 +217,7 @@ func renderEnvironmentCreateApplicationCRLInitialization(ctx context.Context, cf
 			delete(jp, "initContainers")
 			sourceContainer := managedNamedField(pod["containers"], owner.Container)
 			if sourceContainer == nil {
-				return nil, bad()
+				return nil, bad("missing-owner-container")
 			}
 			targetContainer := managedNamedField(jp["containers"], "enroll")
 			if security := deploymentplan.Map(sourceContainer["securityContext"]); security != nil {

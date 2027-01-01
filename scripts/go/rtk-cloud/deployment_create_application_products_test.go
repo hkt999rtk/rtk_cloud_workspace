@@ -129,6 +129,7 @@ func TestApplicationProductsContinuation(t *testing.T) {
 			}
 			before := createBootstrapStateSnapshot(t, e.Store.Root)
 			runtime := environmentCreateBootstrapRuntime{Execution: e, applicationResume: r, ServiceCeremony: &s}
+			r.productCRLSHA = deploymentplan.Digest("qualified-product-crls")
 			r.publicCRLReview, r.routingSHA = deploymentplan.Digest("original-crl"), deploymentplan.Digest("routing")
 			r.crls = &applicationCRLs{digests: map[string]string{"issuer": deploymentplan.Digest("crl")}}
 			r.records = &applicationProductRecords{readerSHA: pin.PlanSHA256, installed: &environmentProductIdentitySession{Ceremony: s}}
