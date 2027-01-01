@@ -56,7 +56,7 @@ func originalPreWorkerController(e *environmentCreateExecution, d deploymentplan
 }
 
 // A continuation can legitimately change the transport. Only follow an
-// accepted successor of the original UID, never an inferred live template.
+// recorded successor of the original UID, never an inferred live template.
 func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmentCreateExecution, image string) (deploymentplan.Object, bool, error) {
 	const stage = "kubernetes/transport-managed-hosts"
 	id := "Deployment/" + e.Journal.Stack + "-video-cloud/pki-controller"
@@ -94,10 +94,20 @@ func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmen
 	if !native && !bridgeControllerMatches(d, e.Journal.Environment, image, pinned) {
 		return nil, false, bad
 	}
+	var written completedRecordedSuccessorStage
 	for i := len(e.Journal.Entries) - 1; i >= 0; i-- {
 		x := e.Journal.Entries[i]
 		if x.Key == stage {
 			break
+		}
+		// A failed API rollout can leave a verified Controller write after
+		// the last completed ACK handoff. A newer completed owner wins.
+		if x.Key == "kubernetes/workload" && x.State == "pending" {
+			pending := map[string]completedRecordedSuccessorStage{}
+			if err := includeApplicationWorkloadWrites(e, pending); err != nil {
+				return nil, false, err
+			}
+			written = pending[x.Key]
 		}
 		if !strings.HasPrefix(x.Key, "kubernetes/") || x.State != "completed" {
 			continue
@@ -116,7 +126,10 @@ func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmen
 		if v.ID != id {
 			continue
 		}
-		desired := v.Desired
+		desired, err := deviceControllerIntent(p, v, uid, written)
+		if err != nil {
+			return nil, false, err
+		}
 		if pinned {
 			// Only add the three verified pins to an accepted recipe. A valid
 			// digest in the live Pod alone does not identify an admitted image.
@@ -132,6 +145,24 @@ func (r *maintenanceRuntime) deviceController(ctx context.Context, e *environmen
 		}
 	}
 	return nil, false, bad
+}
+
+// The incomplete child supplies evidence of only its recorded writes.
+// Retain the parent Release, same-UID baseline chain and live checks.
+func deviceControllerIntent(parent *deploymentplan.Plan, v deploymentplan.Resource, uid string, written completedRecordedSuccessorStage) (deploymentplan.Object, error) {
+	if !written.Written {
+		return v.Desired, nil
+	}
+	p := written.Plan
+	if p == nil || p.Environment != parent.Environment || p.Stack != parent.Stack || p.ReleaseSHA256 != parent.ReleaseSHA256 || p.ConfigurationSHA256 != parent.ConfigurationSHA256 || written.Journal.Owners[v.ID] != uid {
+		return nil, errors.New("device-controller-workload-lineage-changed")
+	}
+	base := []activeTransportRenewalResource{{ID: v.ID, UID: uid, Before: v.Desired, Desired: v.Desired}}
+	folded, err := foldCompletedRecordedSuccessors(base, []completedRecordedSuccessorStage{written})
+	if err != nil {
+		return nil, err
+	}
+	return folded[0].Desired, nil
 }
 
 // Pinned legacy callers have already verified all three pins against
