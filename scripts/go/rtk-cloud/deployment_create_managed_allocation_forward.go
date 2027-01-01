@@ -98,6 +98,12 @@ func verifyAcceptedStageAfterRecordedHistory(ctx context.Context, store secretSt
 		}
 	}
 	if key == "kubernetes/workload" {
+		if entry := createOpenBaoACKCompletionEntry(e.Journal, key); entry != nil && jsonRawObject(entry.Receipt)["schema"] == applicationWorkloadSchema {
+			if _, _, err := acceptedCreateStage(store, e, key); err != nil {
+				return nil, err
+			}
+			return verifyAcceptedStageAfterRecordedHistory(ctx, store, e, b, "kubernetes/"+applicationWorkloadStage)
+		}
 		if entry := createOpenBaoACKCompletionEntry(e.Journal, key); entry != nil && workloadImageForwardReceiptMatches(entry.Receipt) {
 			source, err := readEnvironmentCreateStageInput(store, e, "workload")
 			if err != nil || source == nil {

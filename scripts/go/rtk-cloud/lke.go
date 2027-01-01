@@ -10146,6 +10146,11 @@ func lkeDeploymentManifestWithVideoSurge(env map[string]string, workload lkeWork
 `, "http://video-cloud-videostorage."+lkeNamespaceName(env, "video-cloud")+".svc.cluster.local:18083")
 		}
 		extraEnv += lkeBlobEnvironmentManifest(env, "video-cloud-runtime")
+		// The managed API variants already append this as their first override.
+		// Keep that order so their frozen Pod templates do not change.
+		if environment := env["CLOUD_ENV_NAME"]; environment != "" {
+			extraEnv += fmt.Sprintf("            - name: VIDEO_CLOUD_ENV\n              value: %q\n", environment)
+		}
 		volumeMounts = `          volumeMounts:
             - name: logger-spool
               mountPath: /var/lib/video_cloud/logger-spool

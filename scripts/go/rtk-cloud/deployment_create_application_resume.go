@@ -17,7 +17,7 @@ const applicationResumeProfile = "openbao-application-owners"
 // Select by the two complete publication transactions, never by journal length.
 // An interrupted child must have its own frozen intent before it can resume.
 func applicationRecoveryCheckpoint(j environmentCreateJournal) bool {
-	return applicationResumeCheckpoint(j) || applicationRoutingReview(j) != "" || completedApplicationProducts(j) != nil
+	return applicationResumeCheckpoint(j) || applicationRoutingReview(j) != "" || applicationProductCheckpoint(j) != nil
 }
 
 func applicationResumeCheckpoint(j environmentCreateJournal) bool {
@@ -66,7 +66,11 @@ type applicationResumeExecutor func(context.Context, string, *deploymentplan.Pla
 
 type createApplicationResume struct {
 	products             *applicationProducts
+	workload             *applicationWorkloadRecovery
 	recordedACK          *applicationRecordedACK
+	productExpires       time.Time
+	ackWindow            time.Duration
+	ackDeadline          time.Time
 	ackSession           *environmentCreateServiceCeremony // execution only, after verified handoff
 	allClients           string
 	records              *applicationProductRecords
@@ -165,7 +169,7 @@ func (r *createApplicationResume) apply(ctx context.Context, e *environmentCreat
 // Scoped review holds the original execution lock, never publishes a GO,
 // authenticates a new session, starts a Job or invokes a write adapter.
 func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *environmentCreateExecution, operator map[string]string, out io.Writer) error {
-	if e == nil || !applicationRecoveryCheckpoint(e.Journal) || e.Journal.Environment != cfg.Environment || e.Check(ctx) != nil {
+	if e == nil || e.Journal.Environment != cfg.Environment || e.Check(ctx) != nil || !applicationRecoveryCheckpoint(e.Journal) {
 		return createProviderRecoveryBlock("expected the original completed API publication checkpoint")
 	}
 	return reportApplicationReview(ctx, e, out, func() error {
@@ -186,8 +190,30 @@ func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *envir
 		fmt.Fprintf(out, "provider=retained resources=%d\n", len(parent.Provider.Resources))
 		runtime := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: e.Journal.PlanSHA256, Backend: b}
 		r := &createApplicationResume{}
+		if h := interruptedApplicationWorkload(e.Journal); h != nil {
+			if err := r.startWorkloadReview(ctx, cfg, parent, &runtime, h, out); err != nil {
+				return err
+			}
+		}
 		if err := r.verifyHistory(ctx, cfg, parent, &runtime, out, r.historyReader(ctx, cfg, parent, &runtime)); err != nil {
 			return err
+		}
+		if r.workload != nil {
+			runtime.applicationResume = r
+			if err := r.renewal.prepare(ctx, cfg, parent, runtime, r.renewal.recovery.Ceremony, r.allClients, out); err != nil {
+				return err
+			}
+			if err := r.renewal.recheckPlacement(ctx, cfg, runtime); err != nil {
+				return err
+			}
+			old := r.recordedACK.Ceremony
+			next := old
+			next.BootstrapSessionID = r.renewal.recovery.RenewedIntent.SessionID
+			projected, err := r.workload.project(r.records.lifecycle, old, next, nil)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "original_key=verified expired_ack=verified unissued=true projection=%s\n", projected.SHA256())
 		}
 		if r.products != nil && r.products.cleanupDone {
 			child := r.recordedACK.Cleanup
@@ -221,7 +247,10 @@ func reportApplicationReview(ctx context.Context, e *environmentCreateExecution,
 			next = "application-product-ack-cleanup"
 		}
 	}
-	if applicationPendingReview(e.Journal) != "" {
+	if interruptedApplicationWorkload(e.Journal) != nil {
+		completed--
+		next = "workload"
+	} else if applicationPendingReview(e.Journal) != "" {
 		completed--
 		next = "service-session-original-key-renewal-rwo"
 	}
@@ -337,8 +366,9 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 		return createProviderRecoveryBlock("application continuation requires both original completed server publications")
 	}
 	r.productCRLSHA = ""
+	r.productExpires = time.Time{}
 	r.renewal, r.recordedACK, r.ackSession = nil, nil, nil
-	r.products, r.allClients, r.records = completedApplicationProducts(e.Journal), "", nil
+	r.products, r.allClients, r.records = applicationProductCheckpoint(e.Journal), "", nil
 	r.routed = r.products != nil || applicationRoutingReview(e.Journal) != ""
 	r.count, r.prefixSHA = len(e.Journal.Entries), deploymentplan.Digest(e.Journal.Entries)
 	r.roots, r.intermediates = map[string]environmentCreateRegisteredIssuer{}, map[string]environmentCreateRegisteredIssuer{}
@@ -402,7 +432,9 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 			if r.records == nil || deploymentplan.Digest(r.records.installed.Ceremony) != deploymentplan.Digest(next) {
 				return productHistoryError("installed session differs from recorded ceremony")
 			}
-			if r.recordedACK != nil {
+			if r.workload != nil {
+				fmt.Fprintln(out, "session=expired product_ack_renewal=required execution_required=true")
+			} else if r.recordedACK != nil {
 				fmt.Fprintln(out, "session=verified product_ack_renewal=retained execution_required=true")
 			} else if r.renewal.expiredProduct != nil {
 				fmt.Fprintln(out, "session=expired product_ack_renewal=required execution_required=true")
@@ -463,6 +495,11 @@ func (r *createApplicationResume) prepare(ctx context.Context, cfg deploymentCon
 			return err
 		}
 	}
+	if h := interruptedApplicationWorkload(original.Execution.Journal); h != nil {
+		if err := r.startWorkloadReview(ctx, cfg, plan, original, h, io.Discard); err != nil {
+			return err
+		}
+	}
 	return r.prepareWithReaders(ctx, cfg, plan, operator, original, expectedProof, applicationBootstrapReaders{
 		history: r.historyReader(ctx, cfg, plan, original),
 		registered: func(s environmentCreateServiceCeremony) (environmentCreateBootstrapRuntime, error) {
@@ -483,6 +520,9 @@ type applicationPublicationCheck func(context.Context, deploymentConfig, environ
 
 func (r *createApplicationResume) prepareWithReaders(ctx context.Context, cfg deploymentConfig, plan *environmentCreatePlan, operator map[string]string, original *environmentCreateBootstrapRuntime, expectedProof string, read applicationBootstrapReaders) error {
 	if err := r.verifyHistory(ctx, cfg, plan, original, io.Discard, read.history); err != nil {
+		return err
+	}
+	if err := r.checkACKWindow(time.Now().UTC()); err != nil {
 		return err
 	}
 	e, b := original.Execution, original.Backend

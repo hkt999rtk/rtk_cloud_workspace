@@ -159,7 +159,7 @@ func requireDeviceContinuity(ctx context.Context, e *environmentCreateExecution,
 	// A completed product publication extends the routing checkpoint. It
 	// must not start a new maintenance lineage or bypass the original one.
 	count := len(e.Journal.Entries)
-	if h := completedApplicationProducts(e.Journal); h != nil {
+	if h := applicationProductCheckpoint(e.Journal); h != nil {
 		count = h.originCount
 	} else if applicationRoutingReview(e.Journal) == "" {
 		return nil

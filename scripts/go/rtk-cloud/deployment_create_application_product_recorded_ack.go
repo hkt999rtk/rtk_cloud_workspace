@@ -21,6 +21,44 @@ type applicationRecordedACK struct {
 	qualifiedSHA string
 }
 
+// A GO for an existing product session must cover the whole selected
+// execution window. Execution is anchored to qualification, never restarted
+// by a later invocation. A prospective grant has no lifetime to borrow.
+func (r *createApplicationResume) checkACKWindow(now time.Time) error {
+	if r.products == nil {
+		return nil
+	}
+	if r.products.interrupted {
+		if r.workload == nil || r.renewal == nil || r.renewal.expiredACK == nil || r.recordedACK == nil || r.recordedACK.State.Expires.After(now) {
+			return sessionBlock("identity", "missing expired workload grant")
+		}
+		return nil
+	}
+	expires := r.productExpires
+	if r.products.ackReview != "" {
+		if r.recordedACK == nil || r.recordedACK.Intent.SessionID == "" || r.recordedACK.Intent.SessionID != r.recordedACK.State.Session {
+			return sessionBlock("identity", "recorded ACK authorization is unavailable")
+		}
+		expires = r.recordedACK.State.Expires
+	} else if r.renewal != nil && r.renewal.expiredProduct != nil {
+		return nil // Renewal must be separately qualified and executed.
+	}
+	if expires.IsZero() {
+		return sessionBlock("identity", "product ACK expiration is missing")
+	}
+	if !expires.After(now) {
+		return sessionBlock("expired", "product ACK authorization expired before workload installation")
+	}
+	until := r.ackDeadline
+	if until.IsZero() {
+		until = now.Add(r.ackWindow)
+	}
+	if !expires.After(until) {
+		return sessionBlock("window", "product ACK authorization expires at "+expires.UTC().Format(time.RFC3339)+" before the deployment window closes at "+until.UTC().Format(time.RFC3339))
+	}
+	return nil
+}
+
 func (g *applicationRecordedACK) executionDigest(custody *environmentCustodyBinding) string {
 	return deploymentplan.Digest([]any{g, custody})
 }
@@ -32,7 +70,7 @@ func (a *applicationSessionRenewal) useRecordedACK(review string, intent createS
 	rec.StaleSeeds = []createServiceSessionObserved{*rec.StaleRenewal, a.expiredProduct.Observed}
 }
 
-func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg deploymentConfig, rt environmentCreateBootstrapRuntime, birth environmentCreateServiceCeremony) error {
+func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg deploymentConfig, rt environmentCreateBootstrapRuntime, birth environmentCreateServiceCeremony, now time.Time) error {
 	// Preserve the birth session for enrollment and cleanup observation.
 	// Switch only after the current workload bindings have been validated.
 	e, a, h := rt.Execution, *r.renewal, r.products
@@ -69,11 +107,22 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 	if state.Status != "active" || len(state.Installed) != 0 {
 		return bad()
 	}
-	if err := a.checkSuccessor(next, state, time.Now().UTC(), false); err != nil {
-		return err
-	}
-	if err := a.verifyPair(ctx, cfg, rt, next, false); err != nil {
-		return err
+	if h.interrupted {
+		current, _, err := readManagedSessionState(ctx, cfg, rt, intent.SessionID)
+		if err != nil {
+			return err
+		}
+		if r.workload == nil || !issuerEnrollmentSessionExpired(intent, state, now) || !issuerEnrollmentSessionExpired(intent, current, now) || !partialSessionOriginalStatePreserved(state, current, now) || current.Fingerprint == p.State.Fingerprint || current.Fingerprint == a.source.Fingerprint || a.prior == nil || current.Fingerprint == a.prior.State.Fingerprint || len(current.Installed) != 0 || current.OtherActive != 0 {
+			return bad()
+		}
+		state = current
+	} else {
+		if err := a.checkSuccessor(next, state, now, false); err != nil {
+			return err
+		}
+		if err := a.verifyPair(ctx, cfg, rt, next, false); err != nil {
+			return err
+		}
 	}
 	for _, name := range []string{a.stage(), "service-custody-reader-renewal-" + h.ackReview, "service-credential-secrets-renewal-" + h.ackReview} {
 		child, err := verifyAcceptedStageAfterRecordedHistory(ctx, e.Store, e, rt.Backend, "kubernetes/"+name)
@@ -111,10 +160,11 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 			}
 		}
 	}
-	if _, err := a.ackReader(e, next); err != nil {
+	reader, err := a.ackReader(e, next)
+	if err != nil {
 		return err
 	}
-	key, csr, err := verifyRecordedBootstrapCustody(ctx, e, rt.Backend, next, intent, saved, state, "kubernetes/service-credential-secrets-renewal-"+h.ackReview, "renew-"+h.ackReview[:12]+"/bootstrap.crt", false)
+	key, csr, err := verifyRecordedBootstrapCustodyAt(ctx, e, rt.Backend, next, intent, saved, state, "kubernetes/service-credential-secrets-renewal-"+h.ackReview, "renew-"+h.ackReview[:12]+"/bootstrap.crt", h.interrupted, now)
 	if err != nil || key != rec.OriginalKeySHA || csr != rec.OriginalCSRSHA {
 		return bad()
 	}
@@ -138,6 +188,9 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 		if err = g.verifyCleanup(ctx, e, rt.Backend, stage); err != nil {
 			return err
 		}
+	}
+	if h.interrupted {
+		r.renewal.expiredACK = &expiredProductSession{*reader, intent, state, saved}
 	}
 	r.recordedACK = g
 	return r.check(ctx, e)

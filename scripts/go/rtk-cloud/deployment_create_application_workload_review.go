@@ -1,0 +1,224 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"slices"
+	"time"
+
+	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
+)
+
+// Recognizing this boundary never authorizes writes. Both qualification and
+// execution re-read the frozen child, its Lease, every owner and grant.
+type applicationWorkloadRecovery struct {
+	Plan    *deploymentplan.Plan
+	Journal deploymentplan.Journal
+	CRLs    *deploymentplan.Plan
+}
+
+func applicationProductCheckpoint(j environmentCreateJournal) *applicationProducts {
+	if h := completedApplicationProducts(j); h != nil {
+		return h
+	}
+	return interruptedApplicationWorkload(j)
+}
+func interruptedApplicationWorkload(j environmentCreateJournal) *applicationProducts {
+	n := len(j.Entries)
+	if n < 3 || !j.CompletedAt.IsZero() {
+		return nil
+	}
+	crl, w := j.Entries[n-2], j.Entries[n-1]
+	if crl.Key != "kubernetes/"+productPublicCRLStage || crl.Phase != productPublicCRLStage || crl.State != "completed" || crl.StartedAt.IsZero() || crl.StartedAt.Before(j.Entries[n-3].CompletedAt) || !environmentPreflightDigest.MatchString(crl.IntentSHA256) || crl.CompletedAt.Before(crl.StartedAt) || len(crl.Receipt) == 0 ||
+		w.Key != "kubernetes/workload" || w.Phase != "workload" || w.State != "pending" || w.StartedAt.Before(crl.CompletedAt) || !w.CompletedAt.IsZero() || len(w.Receipt) != 0 || !environmentPreflightDigest.MatchString(w.IntentSHA256) {
+		return nil
+	}
+	j.Entries = j.Entries[:n-2]
+	h := completedApplicationProducts(j)
+	if h == nil || !h.cleanupDone {
+		return nil
+	}
+	h.interrupted = true
+	return h
+}
+
+// Resolve the owners recorded at write time, not the latest live UID.
+// Pending creates must still be absent, including cluster-scoped resources.
+func checkApplicationWorkloadOwners(ctx context.Context, p *deploymentplan.Plan, j deploymentplan.Journal, live []deploymentplan.Object, read func(context.Context, string) (deploymentplan.Object, error)) error {
+	if p == nil || j.PlanSHA256 != p.SHA256() || j.Failed != "Deployment/"+p.Stack+"-video-cloud/video-cloud-api" || j.InFlight != "" || j.AcceptanceStarted || j.Accepted || len(j.Completed) >= len(p.Resources) || len(j.Owners) != len(j.Completed) || j.Owners[j.Failed] == "" {
+		return productHistoryError("expected an interrupted API rollout with all preceding writes recorded")
+	}
+	byID := map[string]deploymentplan.Object{}
+	for _, o := range live {
+		id := deploymentplan.ID(o)
+		if byID[id] != nil {
+			return productHistoryError("duplicate inventory owner: " + id)
+		}
+		byID[id] = o
+	}
+	for i, r := range p.Resources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		bad := func() error { return productHistoryError("workload owner or intent changed: " + r.ID) }
+		if r.ID != deploymentplan.ID(r.Desired) {
+			return bad()
+		}
+		current := byID[r.ID]
+		if current == nil {
+			var err error
+			current, err = read(ctx, r.ID)
+			if err != nil {
+				return err
+			}
+		}
+		m := deploymentplan.Map(current["metadata"])
+		if current != nil && (deploymentplan.ID(current) != r.ID || m["deletionTimestamp"] != nil) {
+			return bad()
+		}
+		if i < len(j.Completed) {
+			uid := j.Owners[r.ID]
+			if j.Completed[i] != r.ID || !environmentBootstrapOwnerUUID.MatchString(uid) || r.UID != "" && uid != r.UID || m["uid"] != uid || !deploymentplan.Matches(r.Desired, current) {
+				return bad()
+			}
+		} else if r.Phase != "routing" || r.Action != "create" && r.Action != "retain" {
+			return bad()
+		} else if r.Action == "create" {
+			if current != nil || r.UID != "" || r.Baseline != nil {
+				return bad()
+			}
+		} else if !environmentBootstrapOwnerUUID.MatchString(r.UID) || m["uid"] != r.UID || !deploymentplan.Matches(r.Baseline, current) {
+			return bad()
+		}
+	}
+	return nil
+}
+
+func (w *applicationWorkloadRecovery) inspect(ctx context.Context, cfg deploymentConfig, parent *environmentCreatePlan, rt environmentCreateBootstrapRuntime, h *applicationProducts, out io.Writer) error {
+	e := rt.Execution
+	bad := func() error {
+		return productHistoryError("interrupted workload differs from the original Release, product CRL receipt or ACK scope")
+	}
+	crls, _, err := managedTransportPostAcceptedStage(e.Store, e, "kubernetes/"+productPublicCRLStage)
+	if err != nil {
+		return err
+	}
+	p, err := readEnvironmentCreateStageInput(e.Store, e, "workload")
+	if err != nil || p == nil || p.ConfigurationSHA256 != parent.ConfigurationSHA256 || p.ReleaseSHA256 != deploymentplan.Digest(parent.Release) || crls.ReleaseSHA256 != p.ReleaseSHA256 || crls.ConfigurationSHA256 != p.ConfigurationSHA256 {
+		return bad()
+	}
+	j, exists, err := readEnvironmentCreateStageProgress(e.Store, e, "workload", p)
+	if err != nil || !exists {
+		return bad()
+	}
+	program, err := readFreshProductProgram(e.Store, e)
+	if err != nil {
+		return err
+	}
+	l := &program.Lifecycle
+	if productIdentityScope(l) != h.scope || len(l.Outputs) != 5 {
+		return bad()
+	}
+	installed, err := readProductInstalled(e.Store, l)
+	if err != nil {
+		return err
+	}
+	s := installed.Ceremony
+	if s.BootstrapSessionID != h.session {
+		return bad()
+	}
+	s.BootstrapSessionID = sessionRenewalUUID(e.Journal.PlanSHA256, h.ackReview, h.session)
+	state, _, err := readManagedSessionState(ctx, cfg, rt, s.BootstrapSessionID)
+	if err != nil {
+		return err
+	}
+	if err = verifyWorkloadConsumers(p, l, s, state); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "product_crls=accepted ack_consumers=%d installed=0 expires=%s\n", len(l.Outputs), state.Expires.UTC().Format(time.RFC3339))
+	live, err := rt.Backend.Inventory(ctx, p.Stack)
+	if err != nil {
+		return err
+	}
+	if err = checkApplicationWorkloadOwners(ctx, p, j, live, rt.Backend.Read); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "workload_writes=%d pending_routing=%d owners=verified failed=%s\n", len(j.Completed), len(p.Resources)-len(j.Completed), j.Failed)
+	if state.Expires.After(time.Now()) {
+		return sessionBlock("identity", "an existing ACK grant cannot be replaced before expiry")
+	}
+	fmt.Fprintln(out, "ack_authorization=expired")
+	w.Plan, w.Journal, w.CRLs = p, j, crls
+	return e.Check(ctx)
+}
+
+const applicationWorkloadStage = "application-workload-forward"
+
+func (r *createApplicationResume) startWorkloadReview(ctx context.Context, cfg deploymentConfig, parent *environmentCreatePlan, rt *environmentCreateBootstrapRuntime, h *applicationProducts, out io.Writer) error {
+	w := &applicationWorkloadRecovery{}
+	if err := w.inspect(ctx, cfg, parent, *rt, h, out); err != nil {
+		return err
+	}
+	r.workload = w
+	return nil
+}
+
+// Only the recorded prefix may advance older owners. ReadExecution and the
+// original parent intent/Lease authenticate each write. This is not acceptance.
+func includeApplicationWorkloadWrites(e *environmentCreateExecution, out map[string]completedRecordedSuccessorStage) error {
+	const key = "kubernetes/workload"
+	entry := createOpenBaoACKCompletionEntry(e.Journal, key)
+	if entry == nil || entry.State != "pending" {
+		return nil
+	}
+	history := e.Journal
+	for i, x := range history.Entries {
+		if x.Key == key {
+			history.Entries = history.Entries[:i+1]
+			break
+		}
+	}
+	if interruptedApplicationWorkload(history) == nil {
+		return nil
+	}
+	p, err := readEnvironmentCreateStageInput(e.Store, e, "workload")
+	if err != nil || p == nil {
+		return productHistoryError("missing original workload input")
+	}
+	j, exists, err := readEnvironmentCreateStageProgress(e.Store, e, "workload", p)
+	if err != nil || !exists || j.Failed != "Deployment/"+p.Stack+"-video-cloud/video-cloud-api" || j.AcceptanceStarted || j.Accepted || len(j.Completed) >= len(p.Resources) || len(j.Owners) != len(j.Completed) || j.Owners[j.Failed] == "" {
+		return productHistoryError("original workload write history changed")
+	}
+	out[key] = completedRecordedSuccessorStage{Plan: p, Journal: j, Written: true}
+	return nil
+}
+
+func verifyWorkloadConsumers(p *deploymentplan.Plan, l *createNormalTailProductLifecycle, s environmentCreateServiceCeremony, state managedSessionState) error {
+	bad := func() error { return productHistoryError("interrupted workload consumer or ACK grant changed") }
+	outputs := map[string]environmentCreateProductIdentity{}
+	consumers := map[string]int{}
+	var subjects []string
+	for _, o := range l.Outputs {
+		if _, duplicate := outputs[o.ID]; duplicate {
+			return bad()
+		}
+		outputs[o.ID] = o
+		subjects = append(subjects, o.Subject)
+	}
+	slices.Sort(subjects)
+	for _, r := range p.Resources {
+		if err := productSessionForwardACKInPlace(deploymentplan.Clone(r.Desired), outputs, consumers, s, s); err != nil {
+			return err
+		}
+	}
+	for id := range outputs {
+		if consumers[id] != 1 {
+			return bad()
+		}
+	}
+	if len(outputs) != 5 || state.Session != s.BootstrapSessionID || state.Issuer != s.Intermediate.ID || state.Root != s.Root.RootFingerprint || !slices.Equal(state.Subjects, subjects) || state.OtherActive != 0 || state.Expires.IsZero() || len(state.Installed) != 0 || state.Status != "active" && state.Status != "expired" {
+		return bad()
+	}
+	return nil
+}

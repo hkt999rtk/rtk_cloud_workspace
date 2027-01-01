@@ -25,6 +25,41 @@ func renderEnvironmentResources(env map[string]string, bindings environmentIdent
 	return renderEnvironmentResourceCatalog(env, bindings, release, nil, support...)
 }
 
+// The main API reads VIDEO_CLOUD_ENV and defaults to dev even when
+// PKI_ENVIRONMENT is set. Verify the final Pod after identity projection.
+func validateCoreAPIEnvironment(environment string, definitions []deploymentplan.Definition) error {
+	id := "Deployment/video-cloud-" + environment + "-video-cloud/video-cloud-api"
+	bad := func() error {
+		return &deploymentplan.Blocker{ID: "deployment.configuration.api-environment", Resource: id, Cause: "the main API runtime and PKI must use the selected environment", Next: "render VIDEO_CLOUD_ENV from CLOUD_ENV_NAME and verify the original issuer scope"}
+	}
+	found := false
+	for _, d := range definitions {
+		o := d.Object
+		if o["kind"] != "Deployment" || deploymentplan.Map(o["metadata"])["name"] != "video-cloud-api" {
+			continue
+		}
+		if found || d.Retire || !secretEnvironmentPattern.MatchString(environment) || deploymentplan.ID(o) != id {
+			return bad()
+		}
+		containers, err := environmentPKINamedFields(environmentPKIPod(o)["containers"])
+		if err != nil || containers["app"] == nil {
+			return bad()
+		}
+		fields, err := environmentPKINamedFields(containers["app"]["env"])
+		if err != nil || fields["VIDEO_CLOUD_ENV"]["value"] != environment || fields["VIDEO_CLOUD_ENV"]["valueFrom"] != nil {
+			return bad()
+		}
+		if pki := fields["PKI_ENVIRONMENT"]; pki != nil && (pki["value"] != environment || pki["valueFrom"] != nil) {
+			return bad()
+		}
+		found = true
+	}
+	if !found {
+		return bad()
+	}
+	return nil
+}
+
 func renderEnvironmentResourceCatalog(env map[string]string, bindings environmentIdentityBindings, release environmentRelease, intent *environmentCreateDependencyRender, support ...[]deploymentplan.Definition) ([]deploymentplan.Definition, error) {
 	if env["SUPPORT_TICKETS_ENABLED"] == "true" && (len(support) != 1 || len(support[0]) == 0) {
 		return nil, zammadBlocker("deployment.target.support", "", "enabled Zammad chart target is unavailable")
@@ -71,6 +106,7 @@ func renderEnvironmentResourceCatalog(env map[string]string, bindings environmen
 		return nil, &deploymentplan.Blocker{ID: "deployment.target.identity", Cause: "target managed consumers have no existing verifiable identity references: " + strings.Join(names, ","), Next: "qualify the required new managed identity initialization as a deployment stage; preflight cannot invent future identity or resource UIDs"}
 	}
 	var definitions []deploymentplan.Definition
+	var bootstrapAPI deploymentplan.Object
 	seen := map[string]bool{}
 	seenObjects := map[string]deploymentplan.Object{}
 	add := func(manifest string) error {
@@ -93,6 +129,11 @@ func renderEnvironmentResourceCatalog(env map[string]string, bindings environmen
 			}
 			id := deploymentplan.ID(object)
 			if intent != nil && intent.outputs[id] != "" {
+				// The dependency graph replaces this Deployment with its
+				// producer. Keep the real template for environment validation.
+				if id == "Deployment/"+env["CLOUD_STACK_NAME"]+"-video-cloud/video-cloud-api" {
+					bootstrapAPI = object
+				}
 				continue // A separately qualified bootstrap producer owns this object.
 			}
 			if object["kind"] == "Ingress" {
@@ -420,6 +461,13 @@ func renderEnvironmentResourceCatalog(env map[string]string, bindings environmen
 		if err != nil {
 			return nil, err
 		}
+	}
+	scopeDefs := definitions
+	if bootstrapAPI != nil {
+		scopeDefs = append(scopeDefs, deploymentplan.Definition{Object: bootstrapAPI})
+	}
+	if err := validateCoreAPIEnvironment(env["CLOUD_ENV_NAME"], scopeDefs); err != nil {
+		return nil, err
 	}
 	sort.Slice(definitions, func(i, j int) bool {
 		return deploymentplan.ID(definitions[i].Object) < deploymentplan.ID(definitions[j].Object)

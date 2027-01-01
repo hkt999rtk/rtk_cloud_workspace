@@ -117,6 +117,12 @@ func readEnvironmentCreateStageProgress(store secretStore, e *environmentCreateE
 			}
 			return j, true, nil
 		}
+		if stage == "workload" && jsonRawObject(entry.Receipt)["schema"] == applicationWorkloadSchema {
+			if err := validateApplicationWorkloadReceipt(store, e, p, j, entry.Receipt); err != nil {
+				return j, false, err
+			}
+			return j, true, nil
+		}
 		if stage == "workload" && workloadImageForwardReceiptMatches(entry.Receipt) {
 			if err := validateWorkloadImageForwardReceipt(store, e, p, j, entry.Receipt); err != nil {
 				return j, false, err

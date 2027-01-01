@@ -116,6 +116,16 @@ func verifyFailedOriginalKeyRenewal(ctx context.Context, cfg deploymentConfig, b
 func acceptedCreateStage(store secretStore, e *environmentCreateExecution, key string) (*deploymentplan.Plan, deploymentplan.Journal, error) {
 	if key == "kubernetes/workload" {
 		entry := createOpenBaoACKCompletionEntry(e.Journal, key)
+		if entry != nil && entry.State == "completed" && jsonRawObject(entry.Receipt)["schema"] == applicationWorkloadSchema {
+			source, err := readEnvironmentCreateStageInput(store, e, "workload")
+			if err != nil || source == nil {
+				return nil, deploymentplan.Journal{}, productHistoryError("missing original workload")
+			}
+			if _, exists, err := readEnvironmentCreateStageProgress(store, e, "workload", source); err != nil || !exists {
+				return nil, deploymentplan.Journal{}, productHistoryError("invalid workload successor")
+			}
+			return acceptedCreateStage(store, e, "kubernetes/"+applicationWorkloadStage)
+		}
 		if entry != nil && entry.State == "completed" && workloadImageForwardReceiptMatches(entry.Receipt) {
 			original, err := readEnvironmentCreateStageInput(store, e, "workload")
 			if err != nil || original == nil {

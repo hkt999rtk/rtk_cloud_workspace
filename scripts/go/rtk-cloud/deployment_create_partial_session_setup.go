@@ -159,6 +159,11 @@ func verifyPartialSessionOpenBaoTrust(ctx context.Context, store secretStore, e 
 // Verify the accepted namespace copies against the original PVC, signed leaf
 // and CSR. Only digests leave this read-only check.
 func verifyRecordedBootstrapCustody(ctx context.Context, e *environmentCreateExecution, b environmentKubernetesBackend, service environmentCreateServiceCeremony, intent createServiceSessionIntent, observed createServiceSessionObserved, state managedSessionState, stage, certPath string, expired bool) (string, string, error) {
+	return verifyRecordedBootstrapCustodyAt(ctx, e, b, service, intent, observed, state, stage, certPath, expired, time.Now().UTC())
+}
+
+// Evaluate the recorded certificate and session against one observation time.
+func verifyRecordedBootstrapCustodyAt(ctx context.Context, e *environmentCreateExecution, b environmentKubernetesBackend, service environmentCreateServiceCeremony, intent createServiceSessionIntent, observed createServiceSessionObserved, state managedSessionState, stage, certPath string, expired bool, now time.Time) (string, string, error) {
 	bad := func() error {
 		return createProviderRecoveryBlock("recorded bootstrap credential owners, key, certificate or CSR changed")
 	}
@@ -191,7 +196,7 @@ func verifyRecordedBootstrapCustody(ctx context.Context, e *environmentCreateExe
 		}
 	}
 	csrPEM, err := b.command(ctx, nil, "--namespace", intent.Namespaces[0], "exec", "deployment/"+reader, "--container", "custody", "--", "cat", "/run/pki-bootstrap/bootstrap.csr")
-	if err != nil || !partialSessionCertificateValid(key, cert, ca, csrPEM, service, state, time.Now().UTC(), expired) {
+	if err != nil || !partialSessionCertificateValid(key, cert, ca, csrPEM, service, state, now, expired) {
 		return "", "", bad()
 	}
 
