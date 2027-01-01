@@ -266,6 +266,10 @@ func TestCreateDeviceBridge(t *testing.T) {
 			for k, v := range map[string]string{"PKI_ENVIRONMENT": env, "OPENBAO_AUTH_METHOD": "kubernetes", "OPENBAO_ADDR": "https://original-openbao:8200", "OPENBAO_CACERT": "/original-ca/roots.pem", "OPENBAO_KUBERNETES_ROLE": "original-role", "OPENBAO_SERVICE_ACCOUNT_TOKEN_FILE": "/original-auth/token", "OPENBAO_SERVER_BUNDLE_ROOT_SHA256": root.RootFingerprint, "PKI_STATE_OPENBAO_SERVER_PKI_ROOT_SHA256": root.RootFingerprint, "UNRELATED_SECRET": "never-copy"} {
 				fields = append(fields, map[string]string{"name": k, "value": v})
 			}
+			if tc.legacy {
+				// managed-complete-issuer retains the bundle and adds the direct pin.
+				fields = append(fields, map[string]string{"name": "OPENBAO_SERVER_PKI_ROOT_SHA256", "value": root.RootFingerprint})
+			}
 			spec := map[string]any{"serviceAccountName": "pki-controller", "containers": []any{map[string]any{"name": "pki-controller", "image": image, "env": fields, "volumeMounts": []any{map[string]any{"name": "ca", "mountPath": "/original-ca", "readOnly": true}, map[string]any{"name": "auth", "mountPath": "/original-auth", "readOnly": true}, map[string]string{"name": "identity", "mountPath": "/private"}}}}, "volumes": []any{map[string]any{"name": "ca", "configMap": map[string]string{"name": "original-ca"}}, map[string]any{"name": "auth", "projected": map[string]any{"sources": []any{map[string]any{"serviceAccountToken": map[string]any{"audience": "openbao", "path": "token", "expirationSeconds": 3600}}}}}, map[string]any{"name": "identity", "persistentVolumeClaim": map[string]string{"claimName": "do-not-mount"}}}}
 			original := map[string]any{"spec": map[string]any{"template": map[string]any{"spec": spec}}}
 
@@ -328,6 +332,9 @@ func TestCreateDeviceBridge(t *testing.T) {
 			if err != nil || !strings.Contains(string(h), "/work/transport.pem") || !strings.Contains(string(h), "original-role") || strings.Contains(string(h), "do-not-mount") || strings.Contains(string(h), "never-copy") {
 				t.Fatal("scoped helper", err)
 			}
+			if tc.legacy {
+				testDeviceTransportPins(t, b, d)
+			}
 			b.CA.Environment = "foreign"
 			if _, err := b.manifest(cfg, image, raw); err == nil {
 				t.Fatal("foreign transport accepted")
@@ -354,12 +361,41 @@ func TestCreateDeviceBridge(t *testing.T) {
 				if len(input) != 0 || !strings.HasPrefix(query, "SELECT ") {
 					t.Fatal("unexpected write")
 				}
+				if strings.Contains(query, "pki_certificate_bindings") {
+					return json.Marshal(createRootCRLNativeSnapshot{Prior: record})
+				}
 				if strings.Contains(query, "pki_crl_acknowledgments") {
+					if !strings.Contains(query, record.Digest) {
+						t.Fatal("queried ACKs for a different CRL")
+					}
 					return json.Marshal(map[string][]string{root.ID: acks})
 				}
 				return json.Marshal([]createRootCRLRecord{record})
 			}
 			if tc.legacy {
+				prior := signedRootCRLFixture(t, root, key, createRootCRLRequest{root.ID, root.RootFingerprint, "5", start.Add(-55 * time.Hour), start.Add(17 * time.Hour), nil})
+				record = signedRootCRLFixture(t, root, key, createRootCRLRequest{root.ID, root.RootFingerprint, "7", start.Add(-7 * time.Hour), start.Add(65 * time.Hour), nil})
+				b.Digest, b.Number, b.NextUpdate = prior.Digest, prior.Number, prior.NextUpdate
+				r.device, r.lease = &b, maintenanceTestLease{}
+				r.renewBefore = start.Add(24 * time.Hour)
+				r.ensureImage = func(context.Context) (string, error) {
+					t.Fatal("already published Device CRL must not request a signing helper")
+					return "", nil
+				}
+				item := crlMaintenanceIssuer{Issuer: root, Snapshot: createRootCRLNativeSnapshot{Prior: prior}}
+				records := map[string]createRootCRLRecord{}
+				if err := r.recoverOnline(t.Context(), crlMaintenanceInventory{Issuers: []crlMaintenanceIssuer{item}}, records); err != nil || records[root.ID].Digest != record.Digest {
+					t.Fatal("did not reuse the current Device CRL", err)
+				}
+				acks = acks[:1]
+				if err := r.confirmDeviceRenewal(t.Context(), root, records[root.ID]); err == nil || b.Number != "5" {
+					t.Fatal("advanced the heartbeat without both current ACKs")
+				}
+				acks = append(acks, "video-cloud-api")
+				if err := r.confirmDeviceRenewal(t.Context(), root, records[root.ID]); err != nil || b.Number != "7" || b.Digest != record.Digest || !b.NextUpdate.Equal(record.NextUpdate) {
+					t.Fatal("failed to confirm the published Device CRL", err)
+				}
+				r.device, r.lease = nil, nil
 				testPinnedDeviceBridge(t, e, r, root, d, b, &acks)
 				return
 			}
@@ -602,6 +638,43 @@ func TestCreateDeviceWatchRejectsForeignOwner(t *testing.T) {
 		}
 		if _, err := createWatchOwner(e.Store); err == nil {
 			t.Fatal("foreign owner accepted")
+		}
+	}
+}
+
+func testDeviceTransportPins(t *testing.T, b deviceBridge, d deploymentplan.Object) {
+	t.Helper()
+	const bundle = "OPENBAO_SERVER_BUNDLE_ROOT_SHA256"
+	const direct = "OPENBAO_SERVER_PKI_ROOT_SHA256"
+	const state = "PKI_STATE_OPENBAO_SERVER_PKI_ROOT_SHA256"
+	pin := func(name string) any { return map[string]any{"name": name, "value": b.CA.RootFingerprint} }
+	check := func(want bool, fields ...any) {
+		t.Helper()
+		copy := deploymentplan.Clone(d)
+		c := managedNamedField(environmentPKIPod(copy)["containers"], "pki-controller")
+		c["env"] = fields
+		if err := b.checkTransport(copy); (err == nil) != want {
+			t.Fatalf("transport pins %v, want accepted=%t, got %v", fields, want, err)
+		}
+	}
+	check(true, pin(state), pin(direct))
+	check(true, pin(state), pin(bundle))
+	check(true, pin(state), pin(bundle), pin(direct))
+	check(false, pin(state))
+	check(false, pin(bundle), pin(direct))
+	for _, name := range []string{state, direct, bundle} {
+		fields := []any{pin(state), pin(bundle), pin(direct)}
+		check(false, append(fields, pin(name))...)
+		for _, f := range fields {
+			v := deploymentplan.Map(f)
+			if v["name"] != name {
+				continue
+			}
+			v["value"] = deploymentplan.Digest("foreign")
+			check(false, fields...)
+			v["value"] = b.CA.RootFingerprint
+			v["valueFrom"] = map[string]any{"fieldRef": map[string]any{"fieldPath": "metadata.name"}}
+			check(false, fields...)
 		}
 	}
 }
