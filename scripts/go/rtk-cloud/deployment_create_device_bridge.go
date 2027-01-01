@@ -361,14 +361,33 @@ func (b *deviceBridge) sameController(d deploymentplan.Object) bool {
 	return b.UID != "" && deploymentplan.Map(d["metadata"])["uid"] == b.UID && deploymentplan.Digest(d["spec"]) == b.Spec
 }
 
+// The managed issuer adds a direct pin without removing the bundle pin.
+// Require the state pin and at least one server pin, all explicit and identical.
+func deviceTransportPinsMatch(c deploymentplan.Object, root string) bool {
+	const bundle = "OPENBAO_SERVER_BUNDLE_ROOT_SHA256"
+	const direct = "OPENBAO_SERVER_PKI_ROOT_SHA256"
+	const state = "PKI_STATE_OPENBAO_SERVER_PKI_ROOT_SHA256"
+	seen := map[string]bool{}
+	for _, raw := range certIssuerObjectList(c["env"]) {
+		field := deploymentplan.Map(raw)
+		name := deploymentplan.String(field["name"])
+		if name != bundle && name != direct && name != state {
+			continue
+		}
+		if seen[name] || field["valueFrom"] != nil || field["value"] != root {
+			return false
+		}
+		seen[name] = true
+	}
+	return seen[state] && (seen[bundle] || seen[direct])
+}
+
 func (b *deviceBridge) checkTransport(d deploymentplan.Object) error {
 	ca := b.CA
 	c := managedNamedField(environmentPKIPod(d)["containers"], "pki-controller")
 	block, rest := pem.Decode([]byte(ca.Certificate))
 	bad := errors.New("original active OpenBao TLS anchor required")
-	bundle, pin := mqttFoundationEnv(c, "OPENBAO_SERVER_BUNDLE_ROOT_SHA256"), mqttFoundationEnv(c, "OPENBAO_SERVER_PKI_ROOT_SHA256")
-	anchored := bundle == ca.RootFingerprint && pin == "" || bundle == "" && pin == ca.RootFingerprint
-	if !anchored || ca.Environment != b.Environment || ca.Domain != "openbao_tls" || ca.Kind != "root" || ca.Status != "active" || block == nil || block.Type != "CERTIFICATE" || len(rest) > 0 || mqttFoundationEnv(c, "PKI_STATE_OPENBAO_SERVER_PKI_ROOT_SHA256") != ca.RootFingerprint {
+	if !deviceTransportPinsMatch(c, ca.RootFingerprint) || ca.Environment != b.Environment || ca.Domain != "openbao_tls" || ca.Kind != "root" || ca.Status != "active" || block == nil || block.Type != "CERTIFICATE" || len(rest) > 0 {
 		return bad
 	}
 	cert, err := x509.ParseCertificate(block.Bytes)
