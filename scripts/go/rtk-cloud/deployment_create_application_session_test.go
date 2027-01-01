@@ -466,9 +466,9 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 			t.Setenv("RTK_HANDOFF_DATA", fixture)
 			deploymentRuntimeTestKubectl(t, applicationSessionKubectlFixture)
 			original := a.source
-			var factory managedSessionState
+			var factory, product managedSessionState
 			syncFixture := func() {
-				data := map[string]any{"objects": b.objects, "old": original, "factory": factory, "current": current, "clients": rows, "material": material, "policy": environmentCreateOpenBaoIssuerPolicies{Environment: env, IssuerID: intent.IssuerID, ServiceClientSignerPolicy: "test-only"}}
+				data := map[string]any{"objects": b.objects, "old": original, "factory": factory, "product": product, "current": current, "clients": rows, "material": material, "policy": environmentCreateOpenBaoIssuerPolicies{Environment: env, IssuerID: intent.IssuerID, ServiceClientSignerPolicy: "test-only"}}
 				if err := os.WriteFile(fixture, mustProviderRecoveryJSON(data), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -604,6 +604,9 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 				}
 				current.Session = r.RenewedIntent.SessionID
 				original.Status, original.OtherActive = "expired", 1
+				if a.expiredProduct != nil {
+					product.Status, product.OtherActive = "expired", 1
+				}
 				if a.prior != nil {
 					factory.Status, factory.OtherActive = "expired", 1
 				}
@@ -655,15 +658,38 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 				if len(e.Journal.Entries) != 178 {
 					t.Fatalf("unexpected application handoff: %d", len(e.Journal.Entries))
 				}
-				for _, k := range []string{"kubernetes/native-app-routing-profile", "native-app-routing-profile-proof"} {
-					phase := "bootstrap"
-					if strings.HasPrefix(k, "kubernetes/") {
-						phase = "native-app-routing-profile"
+				recordStage := func(name string) {
+					if name == "managed-complete-issuer" {
+						envMap, ctrl, _ := cleanupDiagnosticFixture(t, env)
+						defs, err := applyEnvironmentBootstrapCleanup(envMap, ctrl, next.CleanupBinding)
+						if err != nil {
+							t.Fatal(err)
+						}
+						defs = append(defs, deploymentplan.Definition{Object: ctrl, Phase: "workload"})
+						for _, service := range []string{"account-manager", "certissuer"} {
+							dep := deploymentplan.Clone(ctrl)
+							meta := deploymentplan.Map(dep["metadata"])
+							meta["name"] = service
+							if service == "account-manager" {
+								meta["namespace"] = stack + "-account-manager"
+							}
+							defs = append(defs, deploymentplan.Definition{Object: dep, Phase: "workload"})
+						}
+						if err = stage(ctx, name, defs); err != nil {
+							t.Fatal(err)
+						}
+						return
 					}
-					data := mustProviderRecoveryJSON(map[string]string{"id": k})
-					if e.BeginEntry(k, phase, data, time.Now()) != nil || e.RecordReceipt(k, data) != nil || e.CompleteEntry(k, time.Now()) != nil {
-						t.Fatal("routing fixture")
+					d := deploymentplan.Definition{Phase: "configuration", Object: deploymentplan.Object{"apiVersion": "v1", "kind": "ConfigMap", "metadata": deploymentplan.Object{"namespace": ns, "name": "fixture-" + deploymentplan.Digest(name)[:12]}, "data": deploymentplan.Object{"stage": name}}}
+					if err := stage(ctx, name, []deploymentplan.Definition{d}); err != nil {
+						t.Fatal(err)
 					}
+				}
+				recordStage("native-app-routing-profile")
+				k := "native-app-routing-profile-proof"
+				data := mustProviderRecoveryJSON(map[string]string{"id": k})
+				if e.BeginEntry(k, "bootstrap", data, time.Now()) != nil || e.RecordReceipt(k, data) != nil || e.CompleteEntry(k, time.Now()) != nil {
+					t.Fatal("routing fixture")
 				}
 				review := applicationRoutingReview(e.Journal)
 				if review != r.Review {
@@ -736,6 +762,12 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 						t.Fatal("product renewal lineage")
 					}
 					plan.ConfigurationSHA256 = deploymentplan.Digest(cfg)
+					admissionPlan.Image = image.Reference
+					for i := range admissionPlan.Domains {
+						if admissionPlan.Domains[i].Domain == "service" {
+							admissionPlan.Domains[i].ServiceClientIDs = slices.Clone(intent.Subjects)
+						}
+					}
 					plan.Bootstrap = admissionPlan
 					app.publicCRLReview = deploymentplan.Digest("public-crls")
 					app.routingSHA = deploymentplan.Digest("routing")
@@ -798,7 +830,11 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 					// Cross the actual second activation with a new recovery object. Only
 					// downstream publication receipts are synthetic. The three Secrets,
 					// accepted reader and native session rows come from the handoff above.
-					seedApplicationProductPublications(t, e)
+					l := &createNormalTailProductLifecycle{ParentSHA256: parent, OwnerSHA256: deploymentplan.Digest(e.owner), Root: service.Root, Bootstrap: p}
+					for _, subject := range want {
+						l.Outputs = append(l.Outputs, environmentCreateProductIdentity{Subject: subject})
+					}
+					seedApplicationProductStages(t, e, productIdentityScope(l), recordStage)
 					resumed = &createApplicationResume{routed: true, products: completedApplicationProducts(e.Journal), count: 217, prefixSHA: deploymentplan.Digest(e.Journal.Entries), clients: app.clients}
 					if resumed.products == nil {
 						t.Fatal("product checkpoint did not recognize original session grants")
@@ -819,10 +855,110 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 					if starts != 1 || nativeWrites != deploymentplan.Digest(b.writes) || snapshot != deploymentplan.Digest(e.Journal) {
 						t.Fatal("217 replayed signing or configuration")
 					}
-					runtime.applicationResume = resumed
-					a = resumed.renewal
+					// Expire the product authorization in the isolated registry while
+					// retaining all nine ACKs and the previously accepted reader.
+					original.OtherActive, factory.OtherActive = 0, 0
+					current.Expires = now.Add(-time.Second)
+					material[r.RenewedCertPath] = leaf(&current, 103)
+					for _, n := range intent.Namespaces {
+						obj := b.objects["Secret/"+n+"/"+next.BootstrapCredentialSecret]
+						if fields := deploymentplan.Map(obj["stringData"]); fields != nil {
+							fields["tls.crt"] = material[r.RenewedCertPath]
+						} else {
+							deploymentplan.Map(obj["data"])["tls.crt"] = base64.StdEncoding.EncodeToString([]byte(material[r.RenewedCertPath]))
+						}
+					}
+					path = filepath.Join(e.Store.Root, base, "session-renewal", r.Review, "observed.json")
+					if err = readExecutionJSON(path, &recorded); err != nil {
+						t.Fatal(err)
+					}
+					recorded.Session = mustProviderRecoveryJSON(current)
+					if err = os.WriteFile(path, mustProviderRecoveryJSON(recorded), 0600); err != nil {
+						t.Fatal(err)
+					}
+					product = current
+					syncFixture()
+					if _, err = restore(); err != nil || resumed.renewal.expiredProduct == nil {
+						t.Fatal("217 elapsed", err)
+					}
+					if deploymentplan.Digest(b.writes) != nativeWrites || deploymentplan.Digest(e.Journal) != snapshot {
+						t.Fatal("recovery wrote during inspection")
+					}
+					app, a = resumed, resumed.renewal
+					app.execute = runtime.applicationResume.execute
+					runtime.applicationResume = app
 					r = &a.recovery
-					next = inherited
+					for i, subject := range want {
+						key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+						if err != nil {
+							t.Fatal(err)
+						}
+						name := pkix.Name{CommonName: subject}
+						request, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: name}, key)
+						csr := encode("CERTIFICATE REQUEST", request, err)
+						body, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(int64(120 + i)), Subject: name, NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, ca, &key.PublicKey, signer)
+						rows = append(rows, managedSessionClient{Subject: subject, Caller: "service:deployment-bootstrap", Request: subject, Issuer: intent.IssuerID, Status: "succeeded", CSR: csr, Certificate: encode("CERTIFICATE", body, err), Fingerprint: environmentPreflightBytesSHA256(body)})
+					}
+					app.allClients = deploymentplan.Digest(rows)
+					syncFixture()
+					if err = a.prepare(ctx, cfg, &plan, runtime, priorService, app.allClients, io.Discard); err != nil {
+						t.Fatal("217 prepare", err)
+					}
+					if err = a.qualify(ctx, cfg, &plan, runtime, nil); err != nil {
+						t.Fatal("217 qualify", err)
+					}
+					if !slices.Equal(r.RenewedIntent.Subjects, want) || r.OriginalKeySHA != previous.OriginalKeySHA || r.OriginalCSRSHA != previous.OriginalCSRSHA || len(r.StaleSeeds) != 2 || r.RenewedIntent.SessionID == product.Session {
+						t.Fatal("wrong ACK successor")
+					}
+					keep, prefix = 217, app.prefixSHA
+					current = managedSessionState{Session: r.RenewedIntent.SessionID, Subjects: slices.Clone(want), Status: "active", Expires: now.Add(time.Hour)}
+					newPEM = leaf(&current, 104)
+					starts = 0
+					app.proof = deploymentplan.Digest(r.Candidate)
+					a.authorized = app.proof
+					product.Installed = []string{want[0]}
+					syncFixture()
+					if err = activate(); err == nil || starts != 0 || a.authorized != "" || nativeWrites != deploymentplan.Digest(b.writes) {
+						t.Fatal("competing product installation", err)
+					}
+					product.Installed = nil
+					syncFixture()
+					runtime.ServiceCeremony = &inherited
+					installed := &environmentProductIdentitySession{Schema: productIdentitySessionSchema, ParentSHA256: parent, OwnerSHA256: l.OwnerSHA256, PlanSHA256: productIdentityScope(l), Ceremony: inherited}
+					for _, row := range rows[len(rows)-5:] {
+						installed.Outputs = append(installed.Outputs, environmentProductIdentityReceipt{Subject: row.Subject, CertificateSHA256: row.Fingerprint})
+					}
+					if _, err = writeProductArtifact(e.Store, productIdentitySessionPath(l), installed); err != nil {
+						t.Fatal(err)
+					}
+					app.records = &applicationProductRecords{installed: installed, readerSHA: a.expiredProduct.Birth.PlanSHA256}
+					app.crls = &applicationCRLs{digests: map[string]string{"service": deploymentplan.Digest("crl")}}
+					app.publicCRLReview, app.routingSHA = deploymentplan.Digest("public"), deploymentplan.Digest("routing")
+					bindings := environmentIdentityBindings{ProductIdentities: &environmentFreshProductBinding{ParentSHA256: parent, ScopeSHA256: app.products.scope, SessionID: product.Session, IssuerID: intent.IssuerID}}
+					if err = app.authorizeProductWorkload(ctx, runtime, &plan, bindings, ""); err != nil {
+						t.Fatal("217 proof", err)
+					}
+					if err = app.authorizeProductWorkload(ctx, runtime, &plan, bindings, app.proof); err != nil {
+						t.Fatal("217 readback", err)
+					}
+					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, stage); err != nil || !ok {
+						t.Fatal("217 activate", err)
+					}
+					if ok, err := resumeApplicationProducts(ctx, cfg, &plan, e, &runtime, stage); err == nil || ok || starts != 1 || deploymentplan.Digest(rows) != app.allClients {
+						t.Fatal("duplicate product activation")
+					}
+					next = *runtime.ServiceCeremony
+					effective, err := workloadProductSession(withEnvironmentCreateBootstrapRuntime(ctx, runtime), e.Store, e, l)
+					if err != nil || effective.EnrollmentSessionID != product.Session || effective.Ceremony.BootstrapSessionID != current.Session || deploymentplan.Digest(effective.Outputs) != deploymentplan.Digest(installed.Outputs) {
+						t.Fatal("workload lost enrollment bindings", err)
+					}
+					birthRecord, err := readProductInstalled(e.Store, l)
+					if err != nil || deploymentplan.Digest(birthRecord) != deploymentplan.Digest(installed) {
+						t.Fatal("original installation changed", err)
+					}
+					if _, err = a.ackReader(e, next); err != nil {
+						t.Fatal("ACK reader", err)
+					}
 					current.Installed = slices.Clone(want)
 					factory.Installed = nil
 					syncFixture()
@@ -881,8 +1017,17 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 				}
 			}
 			for id, n := range b.writes {
-				if n != 1 && id != "Deployment/"+ns+"/"+service.CustodyReader {
-					t.Fatal("repeated write", id, n)
+				if id == "Deployment/"+ns+"/"+service.CustodyReader {
+					continue
+				}
+				want := 1
+				// The original core creates these owners. The ACK handoff updates
+				// only the controller mount and the Role's single allowed Secret.
+				if tc.twice && (id == "Deployment/"+ns+"/pki-controller" || id == "Role/"+ns+"/bootstrap-cleanup") {
+					want = 2
+				}
+				if n != want {
+					t.Fatal("unexpected writes", id, n, "want", want)
 				}
 			}
 		})
@@ -910,7 +1055,7 @@ elif args[0]=="create" and "--dry-run=server" in args:
     print(json.dumps(job))
 elif args[0]=="get":
     kind,name=args[1:3]
-    if kind.lower()=="job" and not any(k.endswith("/"+name) for k in d["objects"]):sys.exit(0)
+    if kind.lower() in ("job","configmap") and not any(k.endswith("/"+name) for k in d["objects"]):sys.exit(0)
     ns=args[args.index("--namespace")+1] if "--namespace" in args else ""
     if kind.lower()=="namespace": obj={"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"uid":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"}}
     elif name=="pki-verifier-database": obj={"apiVersion":"v1","kind":"Secret","metadata":{"name":name,"namespace":ns,"uid":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"},"data":{"test":"dGVzdA=="}}
@@ -934,7 +1079,7 @@ elif "registry-read SELECT " in cmd and "default_transaction_read_only=on" in cm
     if "NOT EXISTS" in cmd: result={"absent":fault!="session"}
     elif "pki_service_client_issuances" in cmd: result=d["clients"]
     else:
-        result=next(d[k] for k in ["old","current","factory"] if d.get(k,{}).get("session_id") and d[k]["session_id"] in cmd)
+        result=next(d[k] for k in ["old","current","factory","product"] if d.get(k,{}).get("session_id") and d[k]["session_id"] in cmd)
         if "installed_subjects" in cmd and "other_active" not in cmd:
             result["installed"]=result.pop("installed_subjects")
             result.pop("other_active",None)

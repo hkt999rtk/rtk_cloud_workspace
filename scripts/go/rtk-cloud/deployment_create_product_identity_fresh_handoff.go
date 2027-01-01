@@ -147,7 +147,23 @@ func freshProductFinalizerRuntime(ctx context.Context, cfg deploymentConfig, l *
 		if !exists || original.applicationResume == nil || original.applicationResume.renewal == nil || l.FreshResume != nil {
 			return bad()
 		}
-		binding, err := bindApplicationProductReader(e, s, original.applicationResume.renewal)
+		app := original.applicationResume
+		var binding *applicationProductBinding
+		var err error
+		if app.ackSession != nil {
+			if app.records == nil || app.records.installed == nil || app.renewal.expiredProduct == nil || deploymentplan.Digest(s) != deploymentplan.Digest(*app.ackSession) {
+				return bad()
+			}
+			if _, err := app.renewal.ackReader(e, s); err != nil {
+				return bad()
+			}
+			binding, err = applicationProductBirth(e.Journal, app.records.installed.Ceremony, l.ApplicationSession)
+			if binding == nil || *binding != app.renewal.expiredProduct.Birth {
+				return bad()
+			}
+		} else {
+			binding, err = bindApplicationProductReader(e, s, app.renewal)
+		}
 		if err != nil || binding == nil || l.ApplicationSession != nil && *binding != *l.ApplicationSession {
 			return bad()
 		}

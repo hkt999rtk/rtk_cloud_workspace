@@ -29,7 +29,16 @@ func reconcileProductFinalization(ctx context.Context, cfg deploymentConfig, run
 	stage := "kubernetes/service-custody-reader"
 	var freshCustodyPlan string
 	if runtime.ProductIdentityScope == "" {
-		reader, sha, err := productReaderBinding(e, l, s)
+		var reader, sha string
+		if app := runtime.applicationResume; app != nil && app.ackSession != nil && app.renewal != nil && app.renewal.expiredProduct != nil {
+			b, err := app.renewal.ackReader(e, s)
+			if err != nil {
+				return err
+			}
+			reader, sha = b.stage(), b.PlanSHA256
+		} else {
+			reader, sha, err = productReaderBinding(e, l, s)
+		}
 		if err != nil {
 			return err
 		}

@@ -266,7 +266,12 @@ only the Factory Enroll ACK on the first successor uses a distinct
 `bootstrap/service/session-renewal/<review>/` directory under the same parent.
 Execution writes the product-only `intent.json` and `observed.json` there.
 Qualification verifies the two earlier observations, key, CSR and certificate
-copies. Their directories and ACK ownership remain unchanged. Failed and
+copies. After product enrollment, a distinct review uses the same private paths for
+an ACK-only successor. The application reader verifies all three earlier
+observations and their Secret UIDs. Execution preserves the original product
+program and installed receipts. The cleanup reader validates all expired
+ancestors and their exact ACK sets before retiring temporary credentials.
+Their directories and ACK ownership remain unchanged. Failed and
 replacement children use the
 ordinary private stage inputs and `deployment/rollback/<child>/` journals.
 The managed renewal producer writes `managed-clients-preserved.json` in that

@@ -127,12 +127,15 @@ func (r *createApplicationResume) restoreApplicationCredentials(ctx context.Cont
 	}
 	// Account for the one active product session while reconstructing
 	// the two historical rows. verifyPair re-reads all three before use.
+	productActive := old.OtherActive
 	if r.products != nil {
-		if old.OtherActive != 1 || current.OtherActive != 1 || current.Status != "expired" {
+		// Both historical rows must see the same zero or one active session.
+		// restoreProductSession independently authenticates it and its expiry.
+		if productActive < 0 || productActive > 1 || current.OtherActive != productActive || current.Status != "expired" {
 			return bad()
 		}
-		old.OtherActive--
-		current.OtherActive--
+		old.OtherActive -= productActive
+		current.OtherActive -= productActive
 	}
 	a, err := routedSessionPair(cfg, review, e.Journal.PlanSHA256, intent, next, first, second, old, current, time.Now().UTC())
 	if err != nil {
@@ -165,7 +168,7 @@ func (r *createApplicationResume) restoreApplicationCredentials(ctx context.Cont
 	}
 	r.renewal = a
 	if r.products != nil {
-		return r.restoreProductSession(ctx, cfg, runtime, s)
+		return r.restoreProductSession(ctx, cfg, runtime, s, productActive)
 	}
 	return s, r.check(ctx, e)
 }

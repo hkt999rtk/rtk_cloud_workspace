@@ -263,13 +263,27 @@ func applicationReceiptFixture(e *environmentCreateExecution) func(string, deplo
 
 func seedApplicationProductPublications(t *testing.T, e *environmentCreateExecution) {
 	t.Helper()
+	seedApplicationProductStages(t, e, deploymentplan.Digest("approved-program"), nil)
+}
+
+func seedApplicationProductStages(t *testing.T, e *environmentCreateExecution, scope string, stage func(string)) {
+	t.Helper()
 	if len(e.Journal.Entries) != 187 {
 		t.Fatalf("unexpected session boundary %d", len(e.Journal.Entries))
 	}
-	add := applicationReceiptFixture(e)
+	record := applicationReceiptFixture(e)
+	add := func(k string, v deploymentplan.Object) {
+		if stage != nil && strings.HasPrefix(k, "kubernetes/") {
+			if err := e.save(); err != nil {
+				t.Fatal(err)
+			}
+			stage(strings.TrimPrefix(k, "kubernetes/"))
+			return
+		}
+		record(k, v)
+	}
 	add("kubernetes/service-core-openbao-public-crls", nil)
 	add("kubernetes/managed-complete-issuer", nil)
-	scope := deploymentplan.Digest("approved-program")
 	add("product-identities/fresh", deploymentplan.Object{"program_sha256": scope})
 	add("kubernetes/product-identities-"+scope[:12]+"-enrollment-network", nil)
 	for _, role := range []string{"mqtt", "ota", "shadow", "video-storage", "webrtc"} {
@@ -549,7 +563,7 @@ func TestApplicationProductsUntrustedHistory(t *testing.T) {
 	if _, err := r.restoreRoutedSession(ctx, cfg, &environmentCreatePlan{}, rt, s); err == nil {
 		t.Fatal("missing source")
 	}
-	if _, err := r.restoreProductSession(ctx, cfg, rt, s); err == nil {
+	if _, err := r.restoreProductSession(ctx, cfg, rt, s, 1); err == nil {
 		t.Fatal("missing renewal records")
 	}
 	if _, err := readApplicationProductRecords(e, r.products, nil); err == nil {

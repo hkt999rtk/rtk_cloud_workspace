@@ -229,6 +229,9 @@ func (a *applicationSessionRenewal) recheckPlacement(ctx context.Context, cfg de
 			return err
 		}
 	}
+	if err := a.verifyExpiredProduct(ctx, cfg, runtime, false, false); err != nil {
+		return err
+	}
 	return a.proveUnissued(ctx, cfg, runtime)
 }
 
