@@ -99,6 +99,7 @@ func TestProductRetainedCRL(t *testing.T) {
 				}
 			}
 
+			var pair []deploymentplan.Definition
 			for _, name := range []string{"video-cloud-mqttfoundation", "video-cloud-shadowworker"} {
 				t.Run(name, func(t *testing.T) {
 					worker := mqttFoundationTarget(defs, "Deployment", name)
@@ -174,6 +175,7 @@ func TestProductRetainedCRL(t *testing.T) {
 					if err != nil || len(jobs) != 1 {
 						t.Fatalf("jobs=%d err=%v", len(jobs), err)
 					}
+					pair = append(pair, expected...)
 					rt.ServiceCeremony = &s
 					rt.applicationResume.productCRLSHA = productCRLProof(expected)
 					parent := &environmentCreatePlan{Bootstrap: p}
@@ -223,6 +225,60 @@ func TestProductRetainedCRL(t *testing.T) {
 			if deploymentplan.Digest(e.Journal) != journalBefore || backend.writes[deploymentplan.ID(cm)] != 1 {
 				t.Fatal("replayed managed owner stage")
 			}
+			parent := &environmentCreatePlan{Bootstrap: p, Stack: p.Stack, Environment: env}
+			seedApplicationACKCustody(t, cfg, p, &rt, s.Root.Certificate)
+			rt.ServiceCeremony = &s
+			ctx := withEnvironmentCreateBootstrapRuntime(t.Context(), rt)
+			app := rt.applicationResume
+			bind := func() error { return app.bindProductCRLJobs(ctx, cfg, parent, rt, pair) }
+			if err := bind(); err != nil || app.productCRLSHA != productCRLProof(pair) {
+				t.Fatal("first apply changed", err)
+			}
+			app.products.interrupted = true
+			if err := bind(); err == nil || app.productCRLSHA != "" {
+				t.Fatal("missing receipt")
+			}
+			projected, err := projectEnvironmentCreateCustodyStage(ctx, cfg, e.Store, parent, e, pair, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			compiled, err := deploymentplan.Compile(source, projected, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app.workload = &applicationWorkloadRecovery{CRLs: compiled}
+			snapshot := createBootstrapStateSnapshot(t, e.Store.Root)
+			recorded := productInitializerJobs(environmentCreateDefinitions(compiled))
+			if len(recorded) != 2 || len(projected) <= 2 || productCRLProof(pair) == productCRLProof(recorded) {
+				t.Fatal("missing custody projection")
+			}
+			if err := bind(); err != nil || app.productCRLSHA != productCRLProof(recorded) {
+				t.Fatal("completed initializer", err)
+			}
+			for i := range compiled.Resources {
+				d := compiled.Resources[i].Desired
+				if d["kind"] != "Job" {
+					continue
+				}
+				for _, field := range []string{"serviceAccountName", "command", "image", "securityContext", "volumes"} {
+					changed := deploymentplan.Clone(d)
+					pod := environmentPKIPod(changed)
+					if field == "command" || field == "image" {
+						pod = managedNamedField(pod["containers"], "enroll")
+					}
+					pod[field] = "foreign"
+					compiled.Resources[i].Desired = changed
+					if err := bind(); err == nil || app.productCRLSHA != "" {
+						t.Fatal("accepted changed " + field)
+					}
+					compiled.Resources[i].Desired = d
+				}
+			}
+			rt.OpenBao.CACertPath += ".foreign"
+			if err := bind(); err == nil || app.productCRLSHA != "" {
+				t.Fatal("wrong foundation authority")
+			}
+			ciOpenBaoAssertReadOnly(t, e.Store, snapshot)
 		})
 	}
 }
