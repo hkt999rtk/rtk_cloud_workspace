@@ -627,7 +627,7 @@ func executeEnvironmentCreateWithRuntime(ctx context.Context, cfg deploymentConf
 		if err != nil {
 			return err
 		}
-		if err = executeCompiledEnvironmentCreateStage(bootstrapCtx, cfg, store, plan, execution, applicationWorkloadStage, next, runtime.Backend, out); err != nil {
+		if err = executeCompiledEnvironmentCreateStage(bootstrapCtx, cfg, store, plan, execution, app.workload.stage(), next, runtime.Backend, out); err != nil {
 			return err
 		}
 		if err = app.completeWorkload(bootstrapCtx, execution, next); err != nil {

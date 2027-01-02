@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"encoding/json"
@@ -298,20 +299,32 @@ func (r *deploymentCheckRuntime) managedRegistrationListener(ctx context.Context
 	if err != nil || listener == nil {
 		return nil, errors.New("registration listener TLS material unavailable")
 	}
-	if publicCRL {
-		// Validate the candidate exporter independently. Its image need not
-		// already be running in the current Deployment.
-		if r.preflightPlan != nil {
-			manager := managedNamedField(environmentPKIPod(target)["containers"], "pkimanagement")
-			want, e := environmentAccountRegistrationCRLRefreshDefinition(cfg, target, deploymentplan.String(manager["image"]))
-			if e != nil || deploymentplan.Digest(deploymentplan.Projection(want.Object)) != deploymentplan.Digest(deploymentplan.Projection(target)) {
-				return nil, errors.New("candidate registration CRL exporter differs from the managed profile")
-			}
-		}
-		listener, err = readAccountRegistrationPublicListener(ctx, cfg, store, account, listener, at, reader.read, func(ctx context.Context, args ...string) ([]byte, error) { return reader.command(ctx, nil, args...) })
+	if supportsPKIMaintenance(cfg.Environment) {
+		mounted, _, err := mountedRegistrationCRL(ctx, ns, account, reader.read, func(ctx context.Context, args ...string) ([]byte, error) { return reader.command(ctx, nil, args...) })
 		if err != nil {
 			return nil, err
 		}
+		if publicCRL {
+			// Validate the candidate exporter independently. Its image need not
+			// already be running in the current Deployment.
+			if r.preflightPlan != nil {
+				manager := managedNamedField(environmentPKIPod(target)["containers"], "pkimanagement")
+				want, e := environmentAccountRegistrationCRLRefreshDefinition(cfg, target, deploymentplan.String(manager["image"]))
+				if e != nil || deploymentplan.Digest(deploymentplan.Projection(want.Object)) != deploymentplan.Digest(deploymentplan.Projection(target)) {
+					return nil, errors.New("candidate registration CRL exporter differs from the managed profile")
+				}
+			}
+			listener, err = readAccountRegistrationPublicListener(ctx, cfg, store, account, listener, at, reader.read, func(ctx context.Context, args ...string) ([]byte, error) { return reader.command(ctx, nil, args...) })
+			if err != nil {
+				return nil, err
+			}
+		}
+		raw, err := kubernetesSecretBytes(listener, "client.crl")
+		if err != nil || !bytes.Equal(raw, mounted) {
+			return nil, accountRegistrationCRLBlock("listener and selected source differ [CRL_NOT_PROJECTED]")
+		}
+	} else if publicCRL {
+		return nil, accountRegistrationCRLBlock("unsupported environment")
 	}
 	return listener, nil
 }

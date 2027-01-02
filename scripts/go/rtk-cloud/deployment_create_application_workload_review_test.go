@@ -450,6 +450,7 @@ func checkRecordedWorkloadGrant(t *testing.T, j environmentCreateJournal) {
 		}
 	}
 	cp := applicationProductCheckpoint(j)
+	checkRegistrationCheckpoint(t, j)
 	if cp == nil || cp.currentReview() != review || cp.needsGrant() || cp.ackReview != h.ackReview {
 		t.Fatal("missing recorded grant")
 	}

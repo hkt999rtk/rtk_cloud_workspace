@@ -73,7 +73,7 @@ func environmentAccountRegistrationCRLRefreshDefinition(cfg deploymentConfig, or
 	fail := func() (deploymentplan.Definition, error) {
 		return deploymentplan.Definition{}, fmt.Errorf("managed Account registration CRL profile does not match its original owned socket, listener or public seed")
 	}
-	if cfg.Environment != "dev" || !immutableEnvironmentImage.MatchString(image) || deploymentplan.ID(original) != "Deployment/"+cfg.Values["CLOUD_STACK_NAME"]+"-account-manager/account-manager" {
+	if !supportsPKIMaintenance(cfg.Environment) || cfg.Values["CLOUD_STACK_NAME"] != "video-cloud-"+cfg.Environment || !immutableEnvironmentImage.MatchString(image) || deploymentplan.ID(original) != "Deployment/"+cfg.Values["CLOUD_STACK_NAME"]+"-account-manager/account-manager" {
 		return fail()
 	}
 	o := deploymentplan.Clone(original)
