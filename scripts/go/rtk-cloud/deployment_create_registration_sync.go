@@ -259,7 +259,52 @@ func (r *createApplicationResume) inspectRegistration(ctx context.Context, cfg d
 	if r.workload == nil {
 		return nil
 	}
+	if !managed && r.workload.Forward != nil && bytes.Equal(mounted, target) {
+		return r.workload.bindPublishedRegistration(listener, uid, mounted, r.crls, s, now)
+	}
 	return r.workload.bindRegistration(listener, uid, mounted, target)
+}
+
+// A maintenance run can finish while the MQTT rollout is interrupted.
+// Reproduce its exact public projection from the recorded issuer order and
+// the signed registry. Never adopt unrelated fields from the live Secret.
+func (w *applicationWorkloadRecovery) bindPublishedRegistration(listener deploymentplan.Object, uid string, mounted []byte, crls *applicationCRLs, s environmentCreateServiceCeremony, now time.Time) error {
+	old, err := accountRegistrationCRLResource(w.Plan)
+	if err != nil {
+		return err
+	}
+	if w.Forward == nil || old.UID != w.Journal.Owners[old.ID] || old.Baseline["immutable"] == true || deploymentplan.Map(listener["metadata"])["deletionTimestamp"] != nil {
+		return accountRegistrationCRLBlock("original listener owner or mutability changed")
+	}
+	prior, err := kubernetesSecretBytes(old.Baseline, "client.crl")
+	if err != nil || bytes.Equal(prior, mounted) {
+		return accountRegistrationCRLBlock("missing registration CRL transition")
+	}
+	// Check the predecessor against the same lineage, versions and revocations.
+	if _, err := crls.registrationBundle(w.Plan.Environment, s, prior, now); err != nil {
+		return err
+	}
+	order, err := maintenanceBundleIssuers(prior, map[string]environmentCreateRegisteredIssuer{s.Root.ID: s.Root, s.Intermediate.ID: s.Intermediate})
+	if err != nil {
+		return accountRegistrationCRLBlock("original listener issuer order")
+	}
+	expected, err := maintenancePublicBundle(maintenancePublicCRL{Issuers: order}, crls.records)
+	if err != nil || expected != string(mounted) {
+		return accountRegistrationCRLBlock("listener differs from signed maintenance projection")
+	}
+	secret := registrationSecretWithCRL(old.Baseline, mounted)
+	if deploymentplan.Digest(secret) != deploymentplan.Digest(deploymentplan.Projection(listener)) {
+		return accountRegistrationCRLBlock("listener changed outside client.crl")
+	}
+	digest := environmentPreflightBytesSHA256(mounted)
+	w.Registration = &registrationCRLSync{SecretSHA: deploymentplan.Digest(secret), PodUID: uid, MountedSHA: digest, TargetSHA: digest, Bundle: bytes.Clone(mounted)}
+	return nil
+}
+
+func registrationSecretWithCRL(baseline deploymentplan.Object, bundle []byte) deploymentplan.Object {
+	secret := deploymentplan.Clone(baseline)
+	deploymentplan.Map(secret["data"])["client.crl"] = base64.StdEncoding.EncodeToString(bundle)
+	return secret
 }
 
 func (w *applicationWorkloadRecovery) bindRegistration(listener deploymentplan.Object, uid string, mounted, target []byte) error {
@@ -282,6 +327,19 @@ func (w *applicationWorkloadRecovery) bindRegistration(listener deploymentplan.O
 		return accountRegistrationCRLBlock("MQTT interruption has no eligible registration repair")
 	}
 	w.Registration = sync
+	return nil
+}
+
+// Recheck the qualified Secret before the five pending ACKs can receive
+// another grant. The original workload intent can omit Secret data.
+func (s *registrationCRLSync) checkListener(ctx context.Context, stack string, read registrationRead) error {
+	listener, err := read(ctx, createNormalTailAccountRegistrationCRLID(stack))
+	if err != nil {
+		return err
+	}
+	if listener == nil || deploymentplan.Map(listener["metadata"])["deletionTimestamp"] != nil || deploymentplan.Digest(deploymentplan.Projection(listener)) != s.SecretSHA {
+		return accountRegistrationCRLBlock("listener changed before ACK handoff")
+	}
 	return nil
 }
 

@@ -292,11 +292,17 @@ func TestRegistrationSyncV5(t *testing.T) {
 				t.Fatal("cross-environment")
 			}
 			checkRegistrationForward(t, env, stale, fresh)
+			three := maintenanceSign(t, *root, f.rootKey, createRootCRLRequest{IssuerID: root.ID, Number: "3", ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(time.Hour)})
+			renewed, err := checkApplicationCRLs(env, []environmentCreateRegisteredIssuer{*root, *ica}, []createRootCRLRecord{three, five}, now, now.Add(40*time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkPublishedRegistration(t, env, s, renewed, stale, []byte(three.PEM+five.PEM), now)
 		})
 	}
 }
 
-func checkRegistrationForward(t *testing.T, env string, stale, fresh []byte) {
+func registrationForwardFixture(env string, stale []byte) *applicationWorkloadRecovery {
 	type obj = deploymentplan.Object
 	stack := "video-cloud-" + env
 	p := deploymentplan.Plan{Inputs: deploymentplan.Inputs{Environment: env, Stack: stack, Operation: "scoped", ReleaseSHA256: deploymentplan.Digest("original")}}
@@ -342,6 +348,95 @@ func checkRegistrationForward(t *testing.T, env string, stale, fresh []byte) {
 	fj.PlanSHA256 = previous.SHA256()
 	fj.Failed = fj.Completed[364]
 	w.Forward = &completedRecordedSuccessorStage{Plan: &previous, Journal: fj, Written: true}
+	return w
+}
+
+func checkPublishedRegistration(t *testing.T, env string, s environmentCreateServiceCeremony, crls *applicationCRLs, stale, fresh []byte, now time.Time) {
+	t.Helper()
+	w := registrationForwardFixture(env, stale)
+	before := deploymentplan.Digest([]any{w.Plan, w.Journal, w.Forward})
+	listener := registrationSecretWithCRL(w.Plan.Resources[214].Baseline, fresh)
+	bind := func(o deploymentplan.Object, raw []byte) error {
+		return w.bindPublishedRegistration(o, "pod", raw, crls, s, now)
+	}
+	for _, field := range []string{"tls.key", "tls.crt", "client-ca.crt", "extra", "uid", "labels", "annotations", "deletionTimestamp", "immutable", "type"} {
+		obj := deploymentplan.Clone(listener)
+		switch field {
+		case "uid", "labels", "annotations", "deletionTimestamp":
+			deploymentplan.Map(obj["metadata"])[field] = "changed"
+		case "immutable", "type":
+			obj[field] = true
+		default:
+			deploymentplan.Map(obj["data"])[field] = "changed"
+		}
+		if bind(obj, fresh) == nil || w.Registration != nil {
+			t.Fatal("accepted drift", field)
+		}
+	}
+	for _, raw := range [][]byte{stale, append([]byte("injected\n"), fresh...), fresh[:len(fresh)/2]} {
+		if bind(registrationSecretWithCRL(listener, raw), raw) == nil {
+			t.Fatal("accepted non-current bundle")
+		}
+	}
+	if err := bind(listener, fresh); err != nil {
+		t.Fatal(err)
+	}
+	next, err := w.registrationPlan(w.Forward.Plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var live []deploymentplan.Object
+	for i, x := range next.Resources {
+		if i >= 365 {
+			if deploymentplan.Digest(x) != deploymentplan.Digest(w.Plan.Resources[i]) {
+				t.Fatal("routing drift")
+			}
+			continue
+		}
+		if x.Action != "retain" || x.UID != w.Journal.Owners[x.ID] {
+			t.Fatal("replayed resource", i)
+		}
+		o := deploymentplan.Clone(w.Forward.Plan.Resources[i].Desired)
+		deploymentplan.Map(o["metadata"])["uid"] = x.UID
+		if i == 214 {
+			o = deploymentplan.Clone(listener)
+			if deploymentplan.Digest(x.Baseline) != deploymentplan.Digest(o) || !deploymentplan.Matches(x.Desired, o) {
+				t.Fatal("retained stale CRLs")
+			}
+		}
+		live = append(live, o)
+	}
+	read := func(ctx context.Context, id string) (deploymentplan.Object, error) {
+		if id != deploymentplan.ID(listener) {
+			t.Fatal("unexpected read", id)
+		}
+		return live[214], nil
+	}
+	if err = w.Registration.checkListener(t.Context(), next.Stack, read); err != nil {
+		t.Fatal(err)
+	}
+	if err = w.bindOwners(t.Context(), next, live, nil); err != nil {
+		t.Fatal(err)
+	}
+	deploymentplan.Map(live[214]["metadata"])["annotations"] = deploymentplan.Object{"injected": "true"}
+	if w.Registration.checkListener(t.Context(), next.Stack, read) == nil {
+		t.Fatal("accepted metadata drift before grant")
+	}
+	if w.bindOwners(t.Context(), next, live, nil) == nil {
+		t.Fatal("accepted metadata drift after handoff")
+	}
+	w.Registration.Bundle[0] ^= 1
+	if _, err = w.registrationPlan(w.Forward.Plan); err == nil {
+		t.Fatal("changed proof")
+	}
+	if before != deploymentplan.Digest([]any{w.Plan, w.Journal, w.Forward}) {
+		t.Fatal("rewrote history")
+	}
+}
+
+func checkRegistrationForward(t *testing.T, env string, stale, fresh []byte) {
+	w := registrationForwardFixture(env, stale)
+	p, j, previous, fj := *w.Plan, w.Journal, *w.Forward.Plan, w.Forward.Journal
 	before := deploymentplan.Digest([]any{p, j, previous, fj})
 	listener := p.Resources[214].Baseline
 	drift := deploymentplan.Clone(listener)
@@ -547,19 +642,29 @@ func TestRegistrationSyncReceipt(t *testing.T) {
 	}
 }
 
-func TestRegistrationSyncPreflight(t *testing.T) {
+func registrationSyncFixture(t *testing.T) (*registrationFixture, environmentCreateServiceCeremony, *applicationCRLs, []byte, []byte) {
+	t.Helper()
 	f := newRegistrationFixture(t)
 	root := environmentCreateRegisteredIssuer{ID: "11111111-1111-4111-8111-111111111111", Environment: "dev", Domain: "service", Kind: "root", Status: "active", RootFingerprint: f.binding.ServiceRootSHA256, Certificate: string(f.root)}
 	issuer := environmentCreateRegisteredIssuer{ID: "22222222-2222-4222-8222-222222222222", Environment: "dev", Domain: "service", Kind: "intermediate", Status: "active", RootFingerprint: root.RootFingerprint, Certificate: strings.TrimSuffix(f.rows[0]["chain"], string(f.root)), Document: map[string]any{"parent_issuer_id": root.ID, "certificate_fingerprint_sha256": environmentPreflightBytesSHA256(f.issuer.Raw)}}
 	service := environmentCreateServiceCeremony{Root: root, Intermediate: issuer}
 	now := f.now
-	rootCRL := maintenanceSign(t, root, f.rootKey, createRootCRLRequest{IssuerID: root.ID, Number: "2", ThisUpdate: now.Add(-time.Hour), NextUpdate: now.Add(time.Hour)})
+	previousRoot := maintenanceSign(t, root, f.rootKey, createRootCRLRequest{IssuerID: root.ID, Number: "2", ThisUpdate: now.Add(-time.Hour), NextUpdate: now.Add(-time.Minute)})
+	rootCRL := maintenanceSign(t, root, f.rootKey, createRootCRLRequest{IssuerID: root.ID, Number: "3", ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(time.Hour)})
 	older := maintenanceSign(t, issuer, f.key, createRootCRLRequest{IssuerID: issuer.ID, Number: "3", ThisUpdate: now.Add(-time.Hour), NextUpdate: now.Add(-time.Minute)})
 	current := maintenanceSign(t, issuer, f.key, createRootCRLRequest{IssuerID: issuer.ID, Number: "5", ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(time.Hour)})
 	crls, err := checkApplicationCRLs("dev", []environmentCreateRegisteredIssuer{root, issuer}, []createRootCRLRecord{rootCRL, current}, now, now.Add(5*time.Minute))
 	if err != nil {
 		t.Fatal(err)
 	}
+	raw := []byte(previousRoot.PEM + older.PEM)
+	healthy := []byte(rootCRL.PEM + current.PEM)
+	return f, service, crls, raw, healthy
+}
+
+func TestRegistrationSyncPreflight(t *testing.T) {
+	f, service, crls, raw, healthy := registrationSyncFixture(t)
+	root, issuer := service.Root, service.Intermediate
 	installed := &environmentProductIdentitySession{}
 	var clients []managedSessionClient
 	for _, row := range f.rows {
@@ -570,8 +675,6 @@ func TestRegistrationSyncPreflight(t *testing.T) {
 		installed.Outputs = append(installed.Outputs, environmentProductIdentityReceipt{Subject: row["subject"], CertificateSHA256: environmentPreflightBytesSHA256(leaf.Raw)})
 		clients = append(clients, managedSessionClient{Subject: row["subject"], Certificate: row["leaf"], Issuer: issuer.ID})
 	}
-	raw := []byte(rootCRL.PEM + older.PEM)
-	healthy := []byte(rootCRL.PEM + current.PEM)
 	deploymentplan.Map(f.listener["data"])["client.crl"] = base64.StdEncoding.EncodeToString(raw)
 	uid := "33333333-3333-4333-8333-333333333333"
 	f.listener["kind"] = "Secret"
@@ -656,6 +759,13 @@ func TestRegistrationSyncPreflight(t *testing.T) {
 	deploymentplan.Map(f.listener["data"])["client.crl"] = base64.StdEncoding.EncodeToString(healthy)
 	if err := check(); err != nil {
 		t.Fatal("current listener", err)
+	}
+	r.workload = w
+	if err := check(); err != nil {
+		t.Fatal("maintained listener v3/v5 rejected", err)
+	}
+	if w.Registration == nil || w.Registration.MountedSHA != w.Registration.TargetSHA || w.Registration.SecretSHA != deploymentplan.Digest(f.listener) {
+		t.Fatal("current registration listener was not bound")
 	}
 	original := reader.commandOverride
 	reader.commandOverride = func(ctx context.Context, in []byte, args ...string) ([]byte, error) {

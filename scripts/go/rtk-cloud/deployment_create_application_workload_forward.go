@@ -289,6 +289,9 @@ func (w *applicationWorkloadRecovery) bindOwners(ctx context.Context, next *depl
 			return productHistoryError("workload changed after ACK handoff: " + x.ID)
 		}
 		x.Baseline = deploymentplan.Projection(current)
+		if w.Registration != nil && x.ID == createNormalTailAccountRegistrationCRLID(next.Stack) && deploymentplan.Digest(x.Baseline) != w.Registration.SecretSHA {
+			return accountRegistrationCRLBlock("listener changed after ACK handoff")
+		}
 	}
 	return nil
 }
