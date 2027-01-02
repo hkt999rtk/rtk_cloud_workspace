@@ -542,7 +542,11 @@ func compileRenderedEnvironmentDeploymentTarget(ctx context.Context, cfg deploym
 	if err := bindFleetValkeyAllocations(definitions, live, bindings); err != nil {
 		return nil, err
 	}
-	if err := validateConfiguredEnvironmentPKITransition(cfg, rendered.Snapshot.Operator, definitions, live); err != nil {
+	transition, err := applicationACKTransition(ctx, cfg, operation, live)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateConfiguredEnvironmentPKITransition(cfg, rendered.Snapshot.Operator, definitions, transition); err != nil {
 		return nil, err
 	}
 	if err := validateEnvironmentDurableStorageTransition(definitions, live); err != nil {

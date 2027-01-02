@@ -155,7 +155,7 @@ func resumeApplicationProducts(ctx context.Context, cfg deploymentConfig, plan *
 		return false, sessionBlock("identity", "product ACK execution lost its original journal")
 	}
 	ctx = withEnvironmentCreateBootstrapRuntime(ctx, *rt)
-	if h.ackReview != "" && !h.interrupted {
+	if h.ackReview != "" && !h.needsGrant() {
 		return r.resumeRecordedACK(ctx, cfg, plan, rt)
 	}
 	if err := r.checkProductCandidate(e, rt.ServiceCeremony); err != nil {

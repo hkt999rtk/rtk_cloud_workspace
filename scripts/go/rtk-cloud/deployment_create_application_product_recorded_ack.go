@@ -28,7 +28,7 @@ func (r *createApplicationResume) checkACKWindow(now time.Time) error {
 	if r.products == nil {
 		return nil
 	}
-	if r.products.interrupted {
+	if r.products.needsGrant() {
 		if r.workload == nil || r.renewal == nil || r.renewal.expiredACK == nil || r.recordedACK == nil || r.recordedACK.State.Expires.After(now) {
 			return sessionBlock("identity", "missing expired workload grant")
 		}
@@ -71,17 +71,33 @@ func (a *applicationSessionRenewal) useRecordedACK(review string, intent createS
 }
 
 func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg deploymentConfig, rt environmentCreateBootstrapRuntime, birth environmentCreateServiceCeremony, now time.Time) error {
+	h := r.products
+	if err := r.restoreACKGrant(ctx, cfg, rt, birth, now, h.ackReview, h.interrupted, false); err != nil {
+		return err
+	}
+	if h.forwardReview == "" {
+		return nil
+	}
+	r.workload.Previous = r.recordedACK
+	r.recordedACK = nil
+	return r.restoreACKGrant(ctx, cfg, rt, birth, now, h.forwardReview, false, true)
+}
+
+func (r *createApplicationResume) restoreACKGrant(ctx context.Context, cfg deploymentConfig, rt environmentCreateBootstrapRuntime, birth environmentCreateServiceCeremony, now time.Time, review string, expired, successor bool) error {
 	// Preserve the birth session for enrollment and cleanup observation.
 	// Switch only after the current workload bindings have been validated.
 	e, a, h := rt.Execution, *r.renewal, r.products
 	p := a.expiredProduct
+	if successor {
+		p = a.expiredACK
+	}
 	bad := func() error {
 		return sessionBlock("identity", "recorded product ACK grant differs from its original authorization")
 	}
-	if p == nil || a.recovery.StaleRenewal == nil || p.review(r.allClients) != h.ackReview || r.records == nil || r.records.readerSHA != p.Birth.PlanSHA256 {
+	if p == nil || a.recovery.StaleRenewal == nil || p.review(r.allClients) != review || r.records == nil || r.records.readerSHA != a.expiredProduct.Birth.PlanSHA256 {
 		return bad()
 	}
-	dir := filepath.Join(e.Store.Root, "deployment/create", e.Journal.PlanSHA256, "bootstrap/service/session-renewal", h.ackReview)
+	dir := filepath.Join(e.Store.Root, "deployment/create", e.Journal.PlanSHA256, "bootstrap/service/session-renewal", review)
 	var intent createServiceSessionIntent
 	var saved createServiceSessionObserved
 	var state managedSessionState
@@ -89,7 +105,7 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 		return bad()
 	}
 	expected := p.Intent
-	expected.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, h.ackReview, h.session)
+	expected.SessionID = sessionRenewalUUID(e.Journal.PlanSHA256, review, p.Intent.SessionID)
 	if deploymentplan.Digest(expected) != deploymentplan.Digest(intent) || !slices.Equal(intent.Subjects, a.pending) || len(a.pending) != 5 || saved.Reader != birth.CustodyReader || len(saved.UIDs) != len(intent.Namespaces) || validateEnvironmentBootstrapCleanupBinding(&saved.Cleanup, cfg.Environment) != nil {
 		return bad()
 	}
@@ -103,14 +119,23 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 		return bad()
 	}
 	rec := &a.recovery
-	a.useRecordedACK(h.ackReview, intent)
+	a.useRecordedACK(review, intent)
+	if successor {
+		a.recovery.StaleSeeds = append(a.recovery.StaleSeeds, p.Observed)
+	}
 	if state.Status != "active" || len(state.Installed) != 0 {
 		return bad()
 	}
-	if h.interrupted {
+	if expired {
 		current, _, err := readManagedSessionState(ctx, cfg, rt, intent.SessionID)
 		if err != nil {
 			return err
+		}
+		if h.forwardReview != "" {
+			if current.OtherActive != 1 || current.Status != "expired" {
+				return bad()
+			}
+			current.OtherActive--
 		}
 		if r.workload == nil || !issuerEnrollmentSessionExpired(intent, state, now) || !issuerEnrollmentSessionExpired(intent, current, now) || !partialSessionOriginalStatePreserved(state, current, now) || current.Fingerprint == p.State.Fingerprint || current.Fingerprint == a.source.Fingerprint || a.prior == nil || current.Fingerprint == a.prior.State.Fingerprint || len(current.Installed) != 0 || current.OtherActive != 0 {
 			return bad()
@@ -124,7 +149,7 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 			return err
 		}
 	}
-	for _, name := range []string{a.stage(), "service-custody-reader-renewal-" + h.ackReview, "service-credential-secrets-renewal-" + h.ackReview} {
+	for _, name := range []string{a.stage(), "service-custody-reader-renewal-" + review, "service-credential-secrets-renewal-" + review} {
 		child, err := verifyAcceptedStageAfterRecordedHistory(ctx, e.Store, e, rt.Backend, "kubernetes/"+name)
 		if err != nil {
 			return err
@@ -134,7 +159,7 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 				return bad()
 			}
 			job := child.Resources[0]
-			if job.Action != "create" || job.ID != "Job/"+e.Journal.Stack+"-video-cloud/pki-bootstrap-renew-"+h.ackReview[:12] {
+			if job.Action != "create" || job.ID != "Job/"+e.Journal.Stack+"-video-cloud/pki-bootstrap-renew-"+review[:12] {
 				return bad()
 			}
 			cs := certIssuerObjectList(environmentPKIPod(job.Desired)["containers"])
@@ -164,7 +189,7 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 	if err != nil {
 		return err
 	}
-	key, csr, err := verifyRecordedBootstrapCustodyAt(ctx, e, rt.Backend, next, intent, saved, state, "kubernetes/service-credential-secrets-renewal-"+h.ackReview, "renew-"+h.ackReview[:12]+"/bootstrap.crt", h.interrupted, now)
+	key, csr, err := verifyRecordedBootstrapCustodyAt(ctx, e, rt.Backend, next, intent, saved, state, "kubernetes/service-credential-secrets-renewal-"+review, "renew-"+review[:12]+"/bootstrap.crt", expired, now)
 	if err != nil || key != rec.OriginalKeySHA || csr != rec.OriginalCSRSHA {
 		return bad()
 	}
@@ -189,7 +214,7 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 			return err
 		}
 	}
-	if h.interrupted {
+	if expired {
 		r.renewal.expiredACK = &expiredProductSession{*reader, intent, state, saved}
 	}
 	r.recordedACK = g
@@ -222,7 +247,13 @@ func (r *createApplicationResume) qualifyRecordedACK(ctx context.Context, cfg de
 		rt.Custody.Generation != rt.ExecutionSHA256 || rt.applicationResume != r {
 		return productHistoryError("missing recorded authorization or original custody generation")
 	}
-	r.renewal.useRecordedACK(r.products.ackReview, r.recordedACK.Intent)
+	r.renewal.useRecordedACK(r.products.currentReview(), r.recordedACK.Intent)
+	if r.products.forwardReview != "" {
+		if r.renewal.expiredACK == nil {
+			return productHistoryError("missing previous grant")
+		}
+		r.renewal.recovery.StaleSeeds = append(r.renewal.recovery.StaleSeeds, r.renewal.expiredACK.Observed)
+	}
 	if r.products.cleanupDone {
 		child := r.recordedACK.Cleanup
 		if child == nil || child.ReleaseSHA256 != deploymentplan.Digest(plan.Release) || child.ConfigurationSHA256 != plan.ConfigurationSHA256 {
@@ -300,9 +331,17 @@ func (r *createApplicationResume) checkRecordedACK(e *environmentCreateExecution
 		return bad()
 	}
 	p := a.expiredProduct
-	if p.review(r.allClients) != h.ackReview || a.recovery.Review != h.ackReview || p.Birth.Review != h.review || p.Birth.SessionID != h.session || p.Birth.PlanSHA256 != r.records.readerSHA ||
+	previous := h.session
+	if h.forwardReview != "" {
+		prior := a.expiredACK
+		if prior == nil || r.workload == nil || r.workload.Previous == nil || prior.review(r.allClients) != h.forwardReview || prior.Birth.Review != h.ackReview || prior.Intent.SessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.ackReview, h.session) || deploymentplan.Digest(r.workload.Previous.Intent) != deploymentplan.Digest(prior.Intent) {
+			return bad()
+		}
+		previous = prior.Intent.SessionID
+	}
+	if p.review(r.allClients) != h.ackReview || a.recovery.Review != h.currentReview() || p.Birth.Review != h.review || p.Birth.SessionID != h.session || p.Birth.PlanSHA256 != r.records.readerSHA ||
 		birth.BootstrapSessionID != h.session || deploymentplan.Digest(*birth) != deploymentplan.Digest(r.records.installed.Ceremony) ||
-		g.Ceremony.BootstrapSessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.ackReview, h.session) ||
+		g.Ceremony.BootstrapSessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.currentReview(), previous) ||
 		g.Cleanup.Environment != e.Journal.Environment || g.Cleanup.Stack != e.Journal.Stack {
 		return bad()
 	}

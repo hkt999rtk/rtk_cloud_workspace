@@ -26,15 +26,7 @@ func (w *applicationWorkloadRecovery) project(l *createNormalTailProductLifecycl
 		}
 		outputs[o.ID] = o
 	}
-	base := make([]activeTransportRenewalResource, len(j.Completed))
-	for i, id := range j.Completed {
-		x := p.Resources[i]
-		if x.ID != id || deploymentplan.ID(x.Desired) != id || !environmentBootstrapOwnerUUID.MatchString(j.Owners[id]) || x.UID != "" && x.UID != j.Owners[id] {
-			return bad()
-		}
-		base[i] = activeTransportRenewalResource{ID: id, UID: j.Owners[id], Before: x.Desired, Desired: x.Desired}
-	}
-	owners, err := foldCompletedRecordedSuccessors(base, stages)
+	owners, err := workloadWrittenOwners(p, j, stages)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +93,7 @@ func (r *createApplicationResume) workloadProof() (string, error) {
 	if len(jobs) != 2 || productCRLProof(jobs) != r.productCRLSHA {
 		return "", productHistoryError("product initializer Pods differ from the completed CRL receipt")
 	}
-	old := r.recordedACK.Ceremony
+	old := r.originalWorkloadSession()
 	next := old
 	next.BootstrapSessionID = a.recovery.RenewedIntent.SessionID
 	projected, err := w.project(r.records.lifecycle, old, next, nil)
@@ -116,21 +108,15 @@ func (r *createApplicationResume) forwardWorkload(ctx context.Context, rt enviro
 	if r.ackSession == nil || a == nil || !environmentPreflightDigest.MatchString(r.proof) || a.authorized != "" || r.check(ctx, e) != nil || r.ackSession.BootstrapSessionID != a.recovery.RenewedIntent.SessionID {
 		return nil, productHistoryError("workload lost its authorized ACK handoff")
 	}
-	var stages []completedRecordedSuccessorStage
-	for _, name := range []string{"service-custody-reader-renewal-" + a.recovery.Review, "service-credential-secrets-renewal-" + a.recovery.Review, productACKStage(a)} {
-		p, j, err := managedTransportPostAcceptedStage(e.Store, e, "kubernetes/"+name)
-		if err != nil {
-			return nil, err
-		}
-		if name == productACKStage(a) {
-			grant := &applicationRecordedACK{Ceremony: *r.ackSession}
-			if err = grant.acceptCleanup(e.Journal.Stack, p); err != nil {
-				return nil, err
-			}
-		}
-		stages = append(stages, completedRecordedSuccessorStage{Plan: p, Journal: j})
+	stages, err := workloadGrantStages(e, a.recovery.Review)
+	if err != nil {
+		return nil, err
 	}
-	next, err := w.project(r.records.lifecycle, r.recordedACK.Ceremony, *r.ackSession, stages)
+	grant := &applicationRecordedACK{Ceremony: *r.ackSession}
+	if err = grant.acceptCleanup(e.Journal.Stack, stages[2].Plan); err != nil {
+		return nil, err
+	}
+	next, err := w.project(r.records.lifecycle, r.originalWorkloadSession(), *r.ackSession, stages)
 	if err != nil {
 		return nil, err
 	}
@@ -169,7 +155,11 @@ func (r *createApplicationResume) completeWorkload(ctx context.Context, e *envir
 		return err
 	}
 	source, exists, err := readEnvironmentCreateStageProgress(e.Store, e, "workload", p)
-	if err != nil || !exists || deploymentplan.Digest(source) != deploymentplan.Digest(j) || e.Journal.Entries[r.count-1].Key != "kubernetes/workload" {
+	index := r.count - 1
+	if r.products != nil && r.products.forwardReview != "" {
+		index -= 8
+	}
+	if err != nil || !exists || deploymentplan.Digest(source) != deploymentplan.Digest(j) || index < 0 || e.Journal.Entries[index].Key != "kubernetes/workload" || e.Journal.Entries[index].State != "pending" {
 		return productHistoryError("failed workload history changed")
 	}
 	if err = e.RecordReceipt("kubernetes/workload", raw); err != nil {
@@ -208,4 +198,98 @@ func (w *applicationWorkloadRecovery) bindOwners(ctx context.Context, next *depl
 		x.Baseline = deploymentplan.Projection(current)
 	}
 	return nil
+}
+
+func workloadWrittenOwners(p *deploymentplan.Plan, j deploymentplan.Journal, stages []completedRecordedSuccessorStage) ([]activeTransportRenewalResource, error) {
+	base := make([]activeTransportRenewalResource, len(j.Completed))
+	for i, id := range j.Completed {
+		x := p.Resources[i]
+		if x.ID != id || deploymentplan.ID(x.Desired) != id || !environmentBootstrapOwnerUUID.MatchString(j.Owners[id]) || x.UID != "" && x.UID != j.Owners[id] {
+			return nil, productHistoryError("invalid original workload owner")
+		}
+		base[i] = activeTransportRenewalResource{ID: id, UID: j.Owners[id], Before: x.Desired, Desired: x.Desired}
+	}
+	return foldCompletedRecordedSuccessors(base, stages)
+}
+func workloadGrantStages(e *environmentCreateExecution, review string) ([]completedRecordedSuccessorStage, error) {
+	var stages []completedRecordedSuccessorStage
+	for _, prefix := range []string{"service-custody-reader-renewal-", "service-credential-secrets-renewal-", "application-product-ack-cleanup-"} {
+		p, j, err := managedTransportPostAcceptedStage(e.Store, e, "kubernetes/"+prefix+review)
+		if err != nil {
+			return nil, err
+		}
+		stages = append(stages, completedRecordedSuccessorStage{Plan: p, Journal: j})
+	}
+	return stages, nil
+}
+func (r *createApplicationResume) originalWorkloadSession() environmentCreateServiceCeremony {
+	if r.workload.Previous != nil {
+		return r.workload.Previous.Ceremony
+	}
+	return r.recordedACK.Ceremony
+}
+
+// Compare only the five verified ACK consumers with the authorized new
+// session. The actual inventory, compiler baselines and write fences stay
+// untouched. All other PKI fields still pass the ordinary transition check.
+func applicationACKTransition(ctx context.Context, cfg deploymentConfig, operation string, live []deploymentplan.Object) ([]deploymentplan.Object, error) {
+	rt, ok := ctx.Value(environmentCreateBootstrapRuntimeKey{}).(environmentCreateBootstrapRuntime)
+	r := rt.applicationResume
+	if operation != "create" || !ok || r == nil || r.workload == nil || r.ackSession == nil {
+		return live, nil
+	}
+	e := rt.Execution
+	if e == nil || r.check(ctx, e) != nil || e.Journal.Environment != cfg.Environment || rt.ExecutionSHA256 != e.Journal.PlanSHA256 || r.renewal == nil || r.records == nil || r.recordedACK == nil {
+		return nil, productHistoryError("unverified workload handoff")
+	}
+	if entry := createOpenBaoACKCompletionEntry(e.Journal, "kubernetes/workload"); entry != nil && entry.State == "completed" {
+		// Final steady-state compilation uses ordinary validation, with no ACK substitution.
+		return live, nil
+	}
+	h := interruptedApplicationWorkload(e.Journal)
+	if h == nil || h.forwardReview == "" || h.forwardReview != r.renewal.recovery.Review || r.ackSession.BootstrapSessionID != r.renewal.recovery.RenewedIntent.SessionID || r.originalWorkloadSession().BootstrapSessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.ackReview, h.session) || r.ackSession.BootstrapSessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.forwardReview, r.originalWorkloadSession().BootstrapSessionID) {
+		return nil, productHistoryError("workload grant has no recorded handoff")
+	}
+	return r.workload.ackTransitionSources(r.records.lifecycle, r.originalWorkloadSession(), *r.ackSession, live)
+}
+func (w *applicationWorkloadRecovery) ackTransitionSources(l *createNormalTailProductLifecycle, old, next environmentCreateServiceCeremony, live []deploymentplan.Object) ([]deploymentplan.Object, error) {
+	projected, err := w.project(l, old, next, nil)
+	if err != nil {
+		return nil, err
+	}
+	changes := map[string]deploymentplan.Resource{}
+	for _, x := range projected.Resources {
+		if x.Action == "update" && x.ID != w.Journal.Failed {
+			changes[x.ID] = x
+		}
+	}
+	out := append([]deploymentplan.Object(nil), live...)
+	outputs := map[string]environmentCreateProductIdentity{}
+	for _, o := range l.Outputs {
+		outputs[o.ID] = o
+	}
+	consumers := map[string]int{}
+	for i, obj := range live {
+		id := deploymentplan.ID(obj)
+		x, ok := changes[id]
+		if !ok {
+			continue
+		}
+		m := deploymentplan.Map(obj["metadata"])
+		if m["uid"] != x.UID || m["deletionTimestamp"] != nil || !deploymentplan.Matches(x.Baseline, obj) {
+			return nil, productHistoryError("ACK consumer owner or baseline changed: " + id)
+		}
+		out[i] = deploymentplan.Clone(obj)
+		if err := productSessionForwardACKInPlace(out[i], outputs, consumers, old, next); err != nil {
+			return nil, err
+		}
+		if !deploymentplan.Matches(x.Desired, out[i]) {
+			return nil, productHistoryError("ACK projection changed: " + id)
+		}
+		delete(changes, id)
+	}
+	if len(changes) != 0 || len(consumers) != 5 {
+		return nil, productHistoryError("incomplete ACK consumers")
+	}
+	return out, nil
 }

@@ -123,7 +123,7 @@ func (a *applicationSessionRenewal) selectSuccessor(e *environmentCreateExecutio
 		routing := applicationRoutingReview(e.Journal)
 		if a.expiredProduct != nil {
 			h := applicationProductCheckpoint(e.Journal)
-			if h == nil || h.interrupted != (a.expiredACK != nil) || h.ackReview != "" && (!h.interrupted || h.ackReview != a.expiredACK.Birth.Review || h.ackReview != a.expiredProduct.review(clients)) || h.review != f.productReview() || h.session != a.expiredProduct.Intent.SessionID {
+			if h == nil || h.forwardReview != "" || h.interrupted != (a.expiredACK != nil) || h.ackReview != "" && (!h.interrupted || h.ackReview != a.expiredACK.Birth.Review || h.ackReview != a.expiredProduct.review(clients)) || h.review != f.productReview() || h.session != a.expiredProduct.Intent.SessionID {
 				return sessionBlock("identity", "original product checkpoint changed")
 			}
 			routing = h.routing
