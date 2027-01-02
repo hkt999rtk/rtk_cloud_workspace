@@ -100,6 +100,7 @@ func TestProductRetainedCRL(t *testing.T) {
 			}
 
 			var pair []deploymentplan.Definition
+			frozen := &deploymentplan.Plan{}
 			for _, name := range []string{"video-cloud-mqttfoundation", "video-cloud-shadowworker"} {
 				t.Run(name, func(t *testing.T) {
 					worker := mqttFoundationTarget(defs, "Deployment", name)
@@ -175,6 +176,10 @@ func TestProductRetainedCRL(t *testing.T) {
 					if err != nil || len(jobs) != 1 {
 						t.Fatalf("jobs=%d err=%v", len(jobs), err)
 					}
+					if len(frozen.Resources) == 0 {
+						frozen.Resources = append(frozen.Resources, plan.Resources[0])
+					}
+					frozen.Resources = append(frozen.Resources, plan.Resources[1])
 					pair = append(pair, expected...)
 					rt.ServiceCeremony = &s
 					rt.applicationResume.productCRLSHA = productCRLProof(expected)
@@ -247,7 +252,43 @@ func TestProductRetainedCRL(t *testing.T) {
 				t.Fatal(err)
 			}
 			app.workload = &applicationWorkloadRecovery{CRLs: compiled}
+			rt.AcceptedIssuerEnrollment = &s
+			check := func(obj deploymentplan.Object) error { return app.reviewProductInitializers(ctx, cfg, parent, rt, obj) }
+			if err := check(cm); err == nil {
+				t.Fatal("missing management authority")
+			}
+			if err := e.Store.write("deployment/create/material/"+e.Journal.PlanSHA256+"/management-transport/ca.crt", []byte(rt.TransportCAPEM), false); err != nil {
+				t.Fatal(err)
+			}
 			snapshot := createBootstrapStateSnapshot(t, e.Store.Root)
+			if err := check(cm); err == nil {
+				t.Fatal("missing original workload")
+			}
+			app.workload.Plan = frozen
+			if err := check(cm); err != nil {
+				t.Fatal("scoped review", err)
+			}
+			scoped := app.productCRLSHA
+			if err := app.qualifyProductCRLs(ctx, cfg, parent, rt, environmentIdentityBindings{}, live); err != nil || scoped != app.productCRLSHA {
+				t.Fatal("scoped/preflight proof differs", err)
+			}
+			if err := check(stub); err == nil || app.productCRLSHA != "" {
+				t.Fatal("trust drift")
+			}
+			for i := 1; i < len(frozen.Resources); i++ {
+				orig := frozen.Resources[i].Desired
+				changed := deploymentplan.Clone(orig)
+				security := deploymentplan.Map(environmentPKIPod(changed)["securityContext"])
+				security["fsGroup"] = float64(10001)
+				frozen.Resources[i].Desired = changed
+				if err := check(cm); err == nil || app.productCRLSHA != "" {
+					t.Fatal("changed fsGroup and token mode")
+				}
+				frozen.Resources[i].Desired = orig
+			}
+			if err := check(cm); err != nil || app.productCRLSHA != scoped {
+				t.Fatal("unstable frozen inputs", err)
+			}
 			recorded := productInitializerJobs(environmentCreateDefinitions(compiled))
 			if len(recorded) != 2 || len(projected) <= 2 || productCRLProof(pair) == productCRLProof(recorded) {
 				t.Fatal("missing custody projection")

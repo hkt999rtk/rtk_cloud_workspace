@@ -15,6 +15,23 @@ const productMQTTTrust = "pki-create-mqtt-consumer-trust"
 // original allocation observations, never allocate or refresh them here.
 func (r *createApplicationResume) qualifyProductCRLs(ctx context.Context, cfg deploymentConfig, parent *environmentCreatePlan, rt environmentCreateBootstrapRuntime, b environmentIdentityBindings, live []deploymentplan.Object) error {
 	r.productCRLSHA = ""
+	// A completed initializer was rendered from the compiled workload.
+	// Re-rendering from current observation bindings can invent an fsGroup
+	// and a different token mode. Authenticate both the live trust and the
+	// exact frozen consumer inputs before comparing the complete Pod specs.
+	if r.products != nil && r.products.interrupted {
+		if r.workload == nil || r.workload.Plan == nil || rt.Execution == nil || rt.applicationResume != r || rt.ServiceCeremony == nil {
+			return productHistoryError("missing original product workload for CRL verification")
+		}
+		if _, err := verifiedProductMQTTTrust(rt.Execution, r, live); err != nil {
+			return err
+		}
+		defs, err := compiledProductCRLInputs(parent.Bootstrap, rt, r.workload.Plan)
+		if err != nil {
+			return err
+		}
+		return r.verifyProductCRLJobs(ctx, cfg, parent, rt, defs)
+	}
 	store := rt.Execution.Store
 	snapshot, err := readEnvironmentDeploymentSnapshot(cfg, store)
 	if err != nil {
@@ -45,6 +62,10 @@ func (r *createApplicationResume) qualifyProductCRLs(ctx context.Context, cfg de
 	if err != nil {
 		return err
 	}
+	return r.verifyProductCRLJobs(ctx, cfg, parent, rt, defs)
+}
+
+func (r *createApplicationResume) verifyProductCRLJobs(ctx context.Context, cfg deploymentConfig, parent *environmentCreatePlan, rt environmentCreateBootstrapRuntime, defs []deploymentplan.Definition) error {
 	jobs, err := renderCreateProductPublicCRLs(ctx, cfg, parent.Bootstrap, rt, *rt.ServiceCeremony, defs)
 	if err != nil {
 		return err
@@ -228,4 +249,26 @@ func (r *createApplicationResume) verifyMQTTManifest(manifest string) error {
 		}
 	}
 	return nil
+}
+
+func (r *createApplicationResume) reviewProductInitializers(ctx context.Context, cfg deploymentConfig, parent *environmentCreatePlan, rt environmentCreateBootstrapRuntime, trust deploymentplan.Object) error {
+	e := rt.Execution
+	ca, pem, err := readIssuerEnrollmentInitialTrust(e.Store, e.Journal.PlanSHA256)
+	if err != nil {
+		return err
+	}
+	cert, err := parseFirstCertificatePEM([]byte(pem))
+	if err != nil {
+		return err
+	}
+	rt.OpenBao.CACertPath = ca
+	rt.TransportTrustConfigMap = "pki-create-transport-trust"
+	rt.TransportCAPEM = pem
+	rt.TransportRootSHA256 = environmentPreflightBytesSHA256(cert.Raw)
+	rt.TransportSecrets = map[string]string{}
+	for _, role := range []string{"pki-controller", "certissuer", "account-manager"} {
+		rt.TransportSecrets[role] = "pki-create-" + role + "-transport"
+	}
+	rt.ServiceCeremony = rt.AcceptedIssuerEnrollment
+	return r.qualifyProductCRLs(ctx, cfg, parent, rt, environmentIdentityBindings{}, []deploymentplan.Object{trust})
 }

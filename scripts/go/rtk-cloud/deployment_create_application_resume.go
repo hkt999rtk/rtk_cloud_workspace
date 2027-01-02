@@ -224,7 +224,12 @@ func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *envir
 			if err != nil {
 				return err
 			}
-			if _, err = verifiedProductMQTTTrust(e, r, []deploymentplan.Object{trust}); err != nil {
+			if r.workload != nil {
+				if err := r.reviewProductInitializers(ctx, cfg, parent, runtime, trust); err != nil {
+					return err
+				}
+				fmt.Fprintln(out, "product_initializers=verified")
+			} else if _, err = verifiedProductMQTTTrust(e, r, []deploymentplan.Object{trust}); err != nil {
 				return err
 			}
 			fmt.Fprintln(out, "controller_cleanup=retained product_mqtt_manifest=verified issuers=2")
