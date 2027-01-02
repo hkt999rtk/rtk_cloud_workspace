@@ -199,7 +199,7 @@ func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *envir
 			return err
 		}
 		runtime.applicationResume = r
-		if r.workload != nil && r.products.needsGrant() {
+		if r.workload != nil && r.needsACKGrant() && !r.products.registrationRetry {
 			if err := r.renewal.prepare(ctx, cfg, parent, runtime, r.renewal.recovery.Ceremony, r.allClients, out); err != nil {
 				return err
 			}
@@ -228,7 +228,11 @@ func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *envir
 				if err := r.reviewProductInitializers(ctx, cfg, parent, runtime, trust); err != nil {
 					return err
 				}
-				if r.products.forwardReview != "" {
+				if r.products.registrationRetry && r.needsACKGrant() {
+					if err := r.reviewElapsedRegistration(ctx, cfg, parent, runtime, operator, out); err != nil {
+						return err
+					}
+				} else if r.products.forwardReview != "" {
 					if err := r.reviewRetainedWorkload(ctx, cfg, parent, runtime, operator); err != nil {
 						return err
 					}
@@ -454,7 +458,7 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 			if r.records == nil || deploymentplan.Digest(r.records.installed.Ceremony) != deploymentplan.Digest(next) {
 				return productHistoryError("installed session differs from recorded ceremony")
 			}
-			if r.workload != nil && r.products.needsGrant() {
+			if r.workload != nil && r.needsACKGrant() {
 				fmt.Fprintln(out, "session=expired product_ack_renewal=required execution_required=true")
 			} else if r.recordedACK != nil {
 				fmt.Fprintln(out, "session=verified product_ack_renewal=retained execution_required=true")
@@ -774,6 +778,10 @@ func (r *createApplicationResume) reviewRetainedWorkload(ctx context.Context, cf
 	if _, err := r.workloadProof(); err != nil {
 		return err
 	}
+	return r.compileRecordedWorkload(ctx, cfg, parent, rt, operator)
+}
+
+func (r *createApplicationResume) compileRecordedWorkload(ctx context.Context, cfg deploymentConfig, parent *environmentCreatePlan, rt environmentCreateBootstrapRuntime, operator map[string]string) error {
 	live, err := rt.Backend.Inventory(ctx, parent.Stack)
 	if err != nil {
 		return err

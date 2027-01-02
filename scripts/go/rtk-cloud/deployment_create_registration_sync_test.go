@@ -409,6 +409,28 @@ func checkRegistrationCheckpoint(t *testing.T, j environmentCreateJournal) {
 	if len(j.Entries) != 236 || h == nil || !h.registrationRetry || h.needsGrant() || !h.cleanupDone || h.forwardReview == "" {
 		t.Fatal("unexpected registration checkpoint", len(j.Entries))
 	}
+	old := sessionRenewalUUID(j.PlanSHA256, h.ackReview, h.session)
+	forward := sessionRenewalUUID(j.PlanSHA256, h.forwardReview, old)
+	review := deploymentplan.Digest("registration-only ACK grant")
+	next := sessionRenewalUUID(j.PlanSHA256, review, forward)
+	prefix := deploymentplan.Digest(j)
+	granted := appendTestACKGrant(t, j, h.ackReview, review, old, next)
+	cp := applicationProductCheckpoint(granted)
+	if cp == nil || cp.registrationReview != review || cp.currentReview() != review || cp.forwardReview != h.forwardReview || !cp.registrationRetry || deploymentplan.Digest(j) != prefix {
+		t.Fatal("lost registration checkpoint after handoff")
+	}
+	r := createApplicationResume{products: cp, renewal: &applicationSessionRenewal{expiredForward: &expiredProductSession{}}}
+	if r.needsACKGrant() {
+		t.Fatal("signing after an accepted handoff")
+	}
+	for i := 236; i < 244; i++ {
+		bad := granted
+		bad.Entries = append([]environmentCreateJournalEntry(nil), granted.Entries...)
+		bad.Entries[i].State = "pending"
+		if applicationProductCheckpoint(bad) != nil {
+			t.Fatal("partial registration handoff", i)
+		}
+	}
 	for _, field := range []string{"phase", "state", "intent", "time", "receipt", "ack", "duplicate"} {
 		bad := j
 		bad.Entries = append([]environmentCreateJournalEntry(nil), j.Entries...)

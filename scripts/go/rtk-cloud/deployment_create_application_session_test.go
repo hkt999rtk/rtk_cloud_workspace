@@ -1247,8 +1247,8 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 					if _, err = a.ackReader(e, next); err != nil {
 						t.Fatal("ACK reader", err)
 					}
-					// Continue this isolated registry after checking the normal 225 path.
-					if env == "staging" {
+					// Exercise the same interrupted history in both isolated registries.
+					{
 						defer func() {
 							if t.Failed() {
 								return
@@ -1372,6 +1372,7 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 							if len(rec.StaleSeeds) != 3 || rec.RenewedIntent.SessionID == current.Session || rec.OriginalKeySHA != previous.OriginalKeySHA || rec.OriginalCSRSHA != previous.OriginalCSRSHA || !slices.Equal(rec.RenewedIntent.Subjects, want) || len(original.Installed) != 8 || len(factory.Installed) != 1 || before != deploymentplan.Digest(b.writes) || prefix != deploymentplan.Digest(e.Journal.Entries) {
 								t.Fatal("unsafe 227 grant")
 							}
+							checkElapsedRegistrationCandidate(t, e.Journal, *resumed, inherited)
 							rec.RenewedIntent.SessionID = current.Session
 							if resumed.checkProductCandidate(e, &inherited) == nil {
 								t.Fatal("expired grant replayed")

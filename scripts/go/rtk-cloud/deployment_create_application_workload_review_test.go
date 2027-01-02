@@ -203,6 +203,7 @@ func TestApplicationWorkloadForward(t *testing.T) {
 	j.PlanSHA256 = p.SHA256()
 	w := &applicationWorkloadRecovery{Plan: &p, Journal: j}
 	before := deploymentplan.Digest(w)
+	checkRegistrationGrantProjection(t, f, w, old, next)
 	got, err := w.project(f.l, old, next, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -242,6 +243,10 @@ func TestApplicationWorkloadForward(t *testing.T) {
 	h := &applicationProducts{interrupted: true, forwardReview: deploymentplan.Digest("accepted grant")}
 	if verifyRecordedWorkloadConsumers(h, &p, f.l, old, state) == nil {
 		t.Fatal("absent grant")
+	}
+	h.registrationRetry = true
+	if err := verifyRecordedWorkloadConsumers(h, &p, f.l, old, state); err != nil {
+		t.Fatal("236 must authenticate the elapsed successor separately", err)
 	}
 	state.OtherActive = 2
 	if verifyRecordedWorkloadConsumers(h, &p, f.l, old, state) == nil {
@@ -426,29 +431,8 @@ func checkRecordedWorkloadGrant(t *testing.T, j environmentCreateJournal) {
 	prev := sessionRenewalUUID(j.PlanSHA256, h.ackReview, h.session)
 	review := deploymentplan.Digest("one approved grant")
 	sid := sessionRenewalUUID(j.PlanSHA256, review, prev)
-	replace := strings.NewReplacer(h.ackReview, review, prev, sid)
 	before := len(j.Entries)
-	for i, row := range j.Entries[217:225] {
-		row.Key = replace.Replace(row.Key)
-		row.Phase = replace.Replace(row.Phase)
-		row.StartedAt = j.Entries[before-1].StartedAt.Add(time.Duration(i) * time.Second)
-		row.CompletedAt = row.StartedAt
-		if i == 0 || i == 1 || i == 5 || i == 6 {
-			obj := jsonRawObject([]byte(replace.Replace(string(row.Receipt))))
-			if i == 6 {
-				obj["policies"] = environmentCreateControllerPolicies(environmentCreateBootstrapRuntime{Execution: &environmentCreateExecution{Journal: j}})
-			}
-			row.Receipt = mustProviderRecoveryJSON(obj)
-			row.IntentSHA256 = activeTransportJournalDigest(jsonRawObject(row.Receipt))
-			if i == 1 || i == 6 {
-				row.Key = row.Key[:len(row.Key)-12] + row.IntentSHA256[:12]
-			}
-		}
-		j.Entries = append(j.Entries, row)
-		if i < 7 && applicationProductCheckpoint(j) != nil {
-			t.Fatal("partial grant", i)
-		}
-	}
+	j = appendTestACKGrant(t, j, h.ackReview, review, prev, sid)
 	cp := applicationProductCheckpoint(j)
 	checkRegistrationCheckpoint(t, j)
 	if cp == nil || cp.currentReview() != review || cp.needsGrant() || cp.ackReview != h.ackReview {
@@ -534,4 +518,34 @@ func checkApplicationTransition(t *testing.T, w *applicationWorkloadRecovery, l 
 	if got, err := applicationACKTransition(ctx, deploymentConfig{}, "upgrade", live); err != nil || deploymentplan.Digest(got) != digest {
 		t.Fatal("upgrade changed", err)
 	}
+}
+
+func appendTestACKGrant(t *testing.T, j environmentCreateJournal, source, review, prev, sid string) environmentCreateJournal {
+	t.Helper()
+	j.Entries = slices.Clone(j.Entries)
+	replace := strings.NewReplacer(source, review, prev, sid)
+	before := len(j.Entries)
+	for i, row := range j.Entries[217:225] {
+		row.Key = replace.Replace(row.Key)
+		row.Phase = replace.Replace(row.Phase)
+		row.StartedAt = j.Entries[before-1].StartedAt.Add(time.Duration(i) * time.Second)
+		row.CompletedAt = row.StartedAt
+		if i == 0 || i == 1 || i == 5 || i == 6 {
+			obj := jsonRawObject([]byte(replace.Replace(string(row.Receipt))))
+			if i == 6 {
+				obj["policies"] = environmentCreateControllerPolicies(environmentCreateBootstrapRuntime{Execution: &environmentCreateExecution{Journal: j}})
+			}
+			row.Receipt = mustProviderRecoveryJSON(obj)
+			row.IntentSHA256 = activeTransportJournalDigest(jsonRawObject(row.Receipt))
+			if i == 1 || i == 6 {
+				row.Key = row.Key[:len(row.Key)-12] + row.IntentSHA256[:12]
+			}
+		}
+		j.Entries = append(j.Entries, row)
+		if i < 7 && applicationProductCheckpoint(j) != nil {
+			t.Fatal("partial grant", i)
+		}
+	}
+
+	return j
 }

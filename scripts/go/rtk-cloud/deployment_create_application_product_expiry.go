@@ -49,6 +49,9 @@ func (p *expiredProductSession) review(clients string) string {
 // Recheck the unused third session under the write fence and after registration.
 // Registration may change only its elapsed active status to expired.
 func (a *applicationSessionRenewal) verifyExpiredProduct(ctx context.Context, cfg deploymentConfig, runtime environmentCreateBootstrapRuntime, registered, active bool) error {
+	if err := a.verifyExpiredGrant(ctx, cfg, runtime, a.expiredForward, registered, active); err != nil {
+		return err
+	}
 	if err := a.verifyExpiredGrant(ctx, cfg, runtime, a.expiredACK, registered, active); err != nil {
 		return err
 	}
@@ -111,10 +114,20 @@ func (r *createApplicationResume) checkProductCandidate(e *environmentCreateExec
 		return bad()
 	}
 	if h.interrupted {
-		if a.expiredACK == nil || r.workload == nil || r.recordedACK == nil || a.expiredACK.Birth.Review != h.ackReview || a.expiredACK.Intent.SessionID != r.recordedACK.Intent.SessionID || h.ackReview != p.review(r.allClients) {
+		if a.expiredACK == nil || r.workload == nil || r.recordedACK == nil || a.expiredACK.Birth.Review != h.ackReview || h.ackReview != p.review(r.allClients) {
 			return bad()
 		}
 		p = a.expiredACK
+		if h.registrationRetry {
+			f := a.expiredForward
+			if !r.workload.forwardElapsed || h.registrationReview != "" || f == nil || p.review(r.allClients) != h.forwardReview || f.Birth.Review != h.forwardReview || f.Intent.SessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.forwardReview, p.Intent.SessionID) || !issuerEnrollmentSessionExpired(f.Intent, f.State, time.Now().UTC()) || len(f.State.Installed) != 0 {
+				return bad()
+			}
+			p = f
+		}
+		if p.Intent.SessionID != r.recordedACK.Intent.SessionID {
+			return bad()
+		}
 	}
 	if b.Review != p.review(r.allClients) || b.Candidate == nil || len(b.Candidate.Resources) != 1 ||
 		b.Candidate.Environment != e.Journal.Environment || b.Candidate.Stack != e.Journal.Stack || a.failed != nil {
@@ -155,7 +168,7 @@ func resumeApplicationProducts(ctx context.Context, cfg deploymentConfig, plan *
 		return false, sessionBlock("identity", "product ACK execution lost its original journal")
 	}
 	ctx = withEnvironmentCreateBootstrapRuntime(ctx, *rt)
-	if h.ackReview != "" && !h.needsGrant() {
+	if h.ackReview != "" && !r.needsACKGrant() {
 		return r.resumeRecordedACK(ctx, cfg, plan, rt)
 	}
 	if err := r.checkProductCandidate(e, rt.ServiceCeremony); err != nil {
@@ -171,7 +184,18 @@ func resumeApplicationProducts(ctx context.Context, cfg deploymentConfig, plan *
 			return false, err
 		}
 		w := r.workload
-		if err = checkApplicationWorkloadOwners(ctx, w.Plan, w.Journal, live, rt.Backend.Read); err != nil {
+		var stages []completedRecordedSuccessorStage
+		if h.registrationRetry {
+			stages, err = workloadGrantStages(e, h.forwardReview)
+			if err != nil {
+				return false, err
+			}
+			if err := r.verifyRegistrationProjection(); err != nil {
+				return false, err
+			}
+			stages = append(stages, *w.Forward)
+		}
+		if err = checkApplicationWorkloadOwners(ctx, w.Plan, w.Journal, live, rt.Backend.Read, stages...); err != nil {
 			return false, err
 		}
 	}

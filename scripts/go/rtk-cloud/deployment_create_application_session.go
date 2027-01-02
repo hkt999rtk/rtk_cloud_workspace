@@ -20,6 +20,7 @@ const factoryACKSubject = "service:factory-enroll"
 type applicationSessionRenewal struct {
 	expiredProduct *expiredProductSession
 	expiredACK     *expiredProductSession
+	expiredForward *expiredProductSession
 	prior          *applicationFactorySession
 	pending        []string
 	source         managedSessionState
@@ -123,7 +124,13 @@ func (a *applicationSessionRenewal) selectSuccessor(e *environmentCreateExecutio
 		routing := applicationRoutingReview(e.Journal)
 		if a.expiredProduct != nil {
 			h := applicationProductCheckpoint(e.Journal)
-			if h == nil || h.forwardReview != "" || h.interrupted != (a.expiredACK != nil) || h.ackReview != "" && (!h.interrupted || h.ackReview != a.expiredACK.Birth.Review || h.ackReview != a.expiredProduct.review(clients)) || h.review != f.productReview() || h.session != a.expiredProduct.Intent.SessionID {
+			if h == nil || h.registrationReview != "" || (h.forwardReview != "") != (a.expiredForward != nil) {
+				return sessionBlock("identity", "unexpected recorded ACK grant")
+			}
+			if h.forwardReview != "" && (!h.registrationRetry || a.expiredACK == nil || h.forwardReview != a.expiredACK.review(clients) || h.forwardReview != a.expiredForward.Birth.Review) {
+				return sessionBlock("identity", "interrupted MQTT grant changed")
+			}
+			if h.interrupted != (a.expiredACK != nil) || h.ackReview != "" && (!h.interrupted || h.ackReview != a.expiredACK.Birth.Review || h.ackReview != a.expiredProduct.review(clients)) || h.review != f.productReview() || h.session != a.expiredProduct.Intent.SessionID {
 				return sessionBlock("identity", "original product checkpoint changed")
 			}
 			routing = h.routing
@@ -137,7 +144,10 @@ func (a *applicationSessionRenewal) selectSuccessor(e *environmentCreateExecutio
 			previous = p.Intent.SessionID
 			r.Review = p.review(clients)
 			r.StaleSeeds = []createServiceSessionObserved{*r.StaleRenewal, p.Observed}
-			if ack := a.expiredACK; ack != nil {
+			for _, ack := range []*expiredProductSession{a.expiredACK, a.expiredForward} {
+				if ack == nil {
+					continue
+				}
 				previous = ack.Intent.SessionID
 				r.Review = ack.review(clients)
 				r.StaleSeeds = append(r.StaleSeeds, ack.Observed)
@@ -419,7 +429,7 @@ func (a *applicationSessionRenewal) checkSuccessor(s environmentCreateServiceCer
 		return sessionBlock("identity", "successor differs from its exact pending subjects or credential")
 	}
 	intent := a.recovery.RenewedIntent
-	if s.BootstrapSessionID != intent.SessionID || s.Root.RootFingerprint != intent.RootSHA || s.Intermediate.ID != intent.IssuerID || current.OtherActive != 0 || current.Fingerprint == a.source.Fingerprint || a.expiredACK != nil && current.Fingerprint == a.expiredACK.State.Fingerprint || a.expiredProduct != nil && current.Fingerprint == a.expiredProduct.State.Fingerprint || a.prior != nil && current.Fingerprint == a.prior.State.Fingerprint || !environmentPreflightDigest.MatchString(current.Fingerprint) || !slices.Equal(intent.Subjects, a.pending) || current.Expires.IsZero() {
+	if s.BootstrapSessionID != intent.SessionID || s.Root.RootFingerprint != intent.RootSHA || s.Intermediate.ID != intent.IssuerID || current.OtherActive != 0 || current.Fingerprint == a.source.Fingerprint || a.expiredForward != nil && current.Fingerprint == a.expiredForward.State.Fingerprint || a.expiredACK != nil && current.Fingerprint == a.expiredACK.State.Fingerprint || a.expiredProduct != nil && current.Fingerprint == a.expiredProduct.State.Fingerprint || a.prior != nil && current.Fingerprint == a.prior.State.Fingerprint || !environmentPreflightDigest.MatchString(current.Fingerprint) || !slices.Equal(intent.Subjects, a.pending) || current.Expires.IsZero() {
 		return bad()
 	}
 	if !done && len(current.Installed) == 0 && issuerEnrollmentSessionExpired(intent, current, now) {

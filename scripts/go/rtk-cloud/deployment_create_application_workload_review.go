@@ -21,6 +21,7 @@ type applicationWorkloadRecovery struct {
 	Forward               *completedRecordedSuccessorStage
 	Registration          *registrationCRLSync
 	qualifiedRegistration string
+	forwardElapsed        bool // Historical count only. The recorded successor must independently prove expiry.
 }
 
 func applicationProductCheckpoint(j environmentCreateJournal) *applicationProducts {
@@ -31,6 +32,9 @@ func applicationProductCheckpoint(j environmentCreateJournal) *applicationProduc
 }
 func (h *applicationProducts) needsGrant() bool { return h.interrupted && h.forwardReview == "" }
 func (h *applicationProducts) currentReview() string {
+	if h.registrationReview != "" {
+		return h.registrationReview
+	}
 	if h.forwardReview != "" {
 		return h.forwardReview
 	}
@@ -38,6 +42,29 @@ func (h *applicationProducts) currentReview() string {
 }
 
 func interruptedApplicationWorkload(j environmentCreateJournal) *applicationProducts {
+	n := len(j.Entries)
+	// A complete handoff after the failed MQTT rollout is reusable. Never
+	// infer authorization from a partial grant or a second appended grant.
+	if n >= 19 && j.Entries[n-9].Key == "kubernetes/"+applicationWorkloadStage {
+		prefix := j
+		prefix.Entries = j.Entries[:n-8]
+		h := workloadCheckpoint(prefix)
+		if h == nil || !h.registrationRetry {
+			return nil
+		}
+		previous := sessionRenewalUUID(j.PlanSHA256, h.ackReview, h.session)
+		previous = sessionRenewalUUID(j.PlanSHA256, h.forwardReview, previous)
+		review := recordedWorkloadGrant(j, h, previous)
+		if review == "" {
+			return nil
+		}
+		h.registrationReview = review
+		return h
+	}
+	return workloadCheckpoint(j)
+}
+
+func workloadCheckpoint(j environmentCreateJournal) *applicationProducts {
 	n := len(j.Entries)
 	retry := n >= 11 && j.Entries[n-1].Key == "kubernetes/"+applicationWorkloadStage
 	if retry {
@@ -62,36 +89,45 @@ func interruptedApplicationWorkload(j environmentCreateJournal) *applicationProd
 	if h == nil {
 		return nil
 	}
-	tail := j.Entries[n-8:]
-	review := strings.TrimPrefix(tail[2].Phase, applicationRenewalPrefix)
-	if !environmentPreflightDigest.MatchString(review) || review == h.ackReview || review == h.review || review == h.routing {
-		return nil
-	}
 	previous := sessionRenewalUUID(j.PlanSHA256, h.ackReview, h.session)
-	sid := sessionRenewalUUID(j.PlanSHA256, review, previous)
-	keys := applicationGrantKeys(j, n-8, sid, review)
-	if len(keys) != 7 {
+	review := recordedWorkloadGrant(j, h, previous)
+	if review == "" {
 		return nil
-	}
-	keys = append(keys, "kubernetes/application-product-ack-cleanup-"+review)
-	seen := map[string]bool{}
-	for _, x := range prefix.Entries {
-		if x.Key == "kubernetes/"+applicationWorkloadStage {
-			return nil
-		}
-		seen[x.Key] = true
-	}
-	at := prefix.Entries[n-9].StartedAt
-	for i, x := range tail {
-		if x.Key != keys[i] || seen[x.Key] || x.State != "completed" || x.StartedAt.Before(at) || x.CompletedAt.Before(x.StartedAt) || len(x.Receipt) == 0 || !environmentPreflightDigest.MatchString(x.IntentSHA256) || strings.HasPrefix(x.Key, "kubernetes/") && x.Phase != strings.TrimPrefix(x.Key, "kubernetes/") {
-			return nil
-		}
-		seen[x.Key] = true
-		at = x.CompletedAt
 	}
 	h.registrationRetry = retry
 	h.forwardReview = review
 	return h
+}
+
+func recordedWorkloadGrant(j environmentCreateJournal, h *applicationProducts, previous string) string {
+	n := len(j.Entries)
+	tail := j.Entries[n-8:]
+	review := strings.TrimPrefix(tail[2].Phase, applicationRenewalPrefix)
+	if !environmentPreflightDigest.MatchString(review) || review == h.ackReview || review == h.review || review == h.routing || review == h.forwardReview {
+		return ""
+	}
+	sid := sessionRenewalUUID(j.PlanSHA256, review, previous)
+	keys := applicationGrantKeys(j, n-8, sid, review)
+	if len(keys) != 7 {
+		return ""
+	}
+	keys = append(keys, "kubernetes/application-product-ack-cleanup-"+review)
+	seen := map[string]bool{}
+	for i, x := range j.Entries[:n-8] {
+		if x.Key == "kubernetes/"+applicationWorkloadStage && (!h.registrationRetry || i != n-9) {
+			return ""
+		}
+		seen[x.Key] = true
+	}
+	at := j.Entries[n-9].StartedAt
+	for i, x := range tail {
+		if x.Key != keys[i] || seen[x.Key] || x.State != "completed" || x.StartedAt.Before(at) || x.CompletedAt.Before(x.StartedAt) || len(x.Receipt) == 0 || !environmentPreflightDigest.MatchString(x.IntentSHA256) || strings.HasPrefix(x.Key, "kubernetes/") && x.Phase != strings.TrimPrefix(x.Key, "kubernetes/") {
+			return ""
+		}
+		seen[x.Key] = true
+		at = x.CompletedAt
+	}
+	return review
 }
 func originalInterruptedWorkload(j environmentCreateJournal) *applicationProducts {
 	n := len(j.Entries)
@@ -243,7 +279,15 @@ func (w *applicationWorkloadRecovery) inspect(ctx context.Context, cfg deploymen
 		if err = w.checkForward(expected); err != nil {
 			return err
 		}
+		w.forwardElapsed = h.registrationReview == "" && state.OtherActive == 0
 		stages = append(stages, *w.Forward)
+		if h.registrationReview != "" {
+			more, err := workloadGrantStages(e, h.registrationReview)
+			if err != nil {
+				return err
+			}
+			stages = append(stages, more...)
+		}
 	}
 	if err = checkApplicationWorkloadOwners(ctx, p, j, live, rt.Backend.Read, stages...); err != nil {
 		return err
@@ -336,10 +380,10 @@ func verifyWorkloadConsumers(p *deploymentplan.Plan, l *createNormalTailProductL
 
 func verifyRecordedWorkloadConsumers(h *applicationProducts, p *deploymentplan.Plan, l *createNormalTailProductLifecycle, s environmentCreateServiceCeremony, state managedSessionState) error {
 	if h.forwardReview != "" {
-		if state.OtherActive != 1 || state.Status != "expired" {
+		if state.OtherActive != 1 && !(h.registrationRetry && h.registrationReview == "" && state.OtherActive == 0) || state.Status != "expired" {
 			return sessionBlock("identity", "expected one recorded successor to the expired workload grant")
 		}
-		state.OtherActive-- // The sole active successor is independently authenticated before use.
+		state.OtherActive = 0 // The successor and its exact expiration are authenticated before use.
 	}
 	return verifyWorkloadConsumers(p, l, s, state)
 }

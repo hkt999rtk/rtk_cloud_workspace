@@ -21,6 +21,11 @@ type applicationRecordedACK struct {
 	qualifiedSHA string
 }
 
+func (r *createApplicationResume) needsACKGrant() bool {
+	h := r.products
+	return h != nil && (h.needsGrant() || h.registrationRetry && h.registrationReview == "" && r.renewal != nil && r.renewal.expiredForward != nil)
+}
+
 // A GO for an existing product session must cover the whole selected
 // execution window. Execution is anchored to qualification, never restarted
 // by a later invocation. A prospective grant has no lifetime to borrow.
@@ -28,8 +33,8 @@ func (r *createApplicationResume) checkACKWindow(now time.Time) error {
 	if r.products == nil {
 		return nil
 	}
-	if r.products.needsGrant() {
-		if r.workload == nil || r.renewal == nil || r.renewal.expiredACK == nil || r.recordedACK == nil || r.recordedACK.State.Expires.After(now) {
+	if r.needsACKGrant() {
+		if r.workload == nil || r.renewal == nil || r.renewal.expiredACK == nil || r.recordedACK == nil || r.recordedACK.State.Expires.IsZero() || r.recordedACK.State.Expires.After(now) {
 			return sessionBlock("identity", "missing expired workload grant")
 		}
 		return nil
@@ -80,7 +85,15 @@ func (r *createApplicationResume) restoreProductACK(ctx context.Context, cfg dep
 	}
 	r.workload.Previous = r.recordedACK
 	r.recordedACK = nil
-	return r.restoreACKGrant(ctx, cfg, rt, birth, now, h.forwardReview, false, true)
+	elapsed := h.registrationRetry && (r.workload.forwardElapsed || h.registrationReview != "")
+	if err := r.restoreACKGrant(ctx, cfg, rt, birth, now, h.forwardReview, elapsed, true); err != nil {
+		return err
+	}
+	if h.registrationReview == "" {
+		return nil
+	}
+	r.recordedACK = nil
+	return r.restoreACKGrant(ctx, cfg, rt, birth, now, h.registrationReview, false, true)
 }
 
 func (r *createApplicationResume) restoreACKGrant(ctx context.Context, cfg deploymentConfig, rt environmentCreateBootstrapRuntime, birth environmentCreateServiceCeremony, now time.Time, review string, expired, successor bool) error {
@@ -90,6 +103,9 @@ func (r *createApplicationResume) restoreACKGrant(ctx context.Context, cfg deplo
 	p := a.expiredProduct
 	if successor {
 		p = a.expiredACK
+		if review == h.registrationReview {
+			p = a.expiredForward
+		}
 	}
 	bad := func() error {
 		return sessionBlock("identity", "recorded product ACK grant differs from its original authorization")
@@ -121,7 +137,10 @@ func (r *createApplicationResume) restoreACKGrant(ctx context.Context, cfg deplo
 	rec := &a.recovery
 	a.useRecordedACK(review, intent)
 	if successor {
-		a.recovery.StaleSeeds = append(a.recovery.StaleSeeds, p.Observed)
+		a.recovery.StaleSeeds = append(a.recovery.StaleSeeds, a.expiredACK.Observed)
+		if p == a.expiredForward {
+			a.recovery.StaleSeeds = append(a.recovery.StaleSeeds, p.Observed)
+		}
 	}
 	if state.Status != "active" || len(state.Installed) != 0 {
 		return bad()
@@ -131,14 +150,8 @@ func (r *createApplicationResume) restoreACKGrant(ctx context.Context, cfg deplo
 		if err != nil {
 			return err
 		}
-		if h.forwardReview != "" {
-			if current.OtherActive != 1 || current.Status != "expired" {
-				return bad()
-			}
-			current.OtherActive--
-		}
-		if r.workload == nil || !issuerEnrollmentSessionExpired(intent, state, now) || !issuerEnrollmentSessionExpired(intent, current, now) || !partialSessionOriginalStatePreserved(state, current, now) || current.Fingerprint == p.State.Fingerprint || current.Fingerprint == a.source.Fingerprint || a.prior == nil || current.Fingerprint == a.prior.State.Fingerprint || len(current.Installed) != 0 || current.OtherActive != 0 {
-			return bad()
+		if err := a.verifyElapsedACK(h, r.workload, review, intent, state, &current, now); err != nil {
+			return err
 		}
 		state = current
 	} else {
@@ -215,10 +228,40 @@ func (r *createApplicationResume) restoreACKGrant(ctx context.Context, cfg deplo
 		}
 	}
 	if expired {
-		r.renewal.expiredACK = &expiredProductSession{*reader, intent, state, saved}
+		prior := &expiredProductSession{*reader, intent, state, saved}
+		if successor {
+			r.renewal.expiredForward = prior
+		} else {
+			r.renewal.expiredACK = prior
+		}
 	}
 	r.recordedACK = g
 	return r.check(ctx, e)
+}
+
+// The registry may still label an elapsed grant active until its successor
+// registers. Require both observations to agree, including the exact deadline.
+func (a *applicationSessionRenewal) verifyElapsedACK(h *applicationProducts, w *applicationWorkloadRecovery, review string, intent createServiceSessionIntent, saved managedSessionState, current *managedSessionState, now time.Time) error {
+	bad := func() error {
+		return sessionBlock("identity", "recorded ACK history, pending subjects or successor count changed")
+	}
+	if w == nil || a.prior == nil || a.expiredProduct == nil || saved.Status != "active" || len(saved.Installed) != 0 || len(current.Installed) != 0 || len(intent.Subjects) != 5 || !slices.Equal(intent.Subjects, a.pending) {
+		return bad()
+	}
+	if h.forwardReview != "" {
+		expected := 1
+		if h.registrationRetry && h.registrationReview == "" && w.forwardElapsed {
+			expected = 0
+		}
+		if current.OtherActive != expected || (review != h.forwardReview || expected != 0) && current.Status != "expired" {
+			return bad()
+		}
+		current.OtherActive = 0
+	}
+	if !issuerEnrollmentSessionExpired(intent, saved, now) || !issuerEnrollmentSessionExpired(intent, *current, now) || !partialSessionOriginalStatePreserved(saved, *current, now) || current.Fingerprint == a.expiredProduct.State.Fingerprint || current.Fingerprint == a.source.Fingerprint || current.Fingerprint == a.prior.State.Fingerprint || review == h.forwardReview && a.expiredACK != nil && current.Fingerprint == a.expiredACK.State.Fingerprint {
+		return bad()
+	}
+	return nil
 }
 
 func (g *applicationRecordedACK) verifyCleanup(ctx context.Context, e *environmentCreateExecution, b deploymentplan.Backend, stage string) error {
@@ -253,6 +296,12 @@ func (r *createApplicationResume) qualifyRecordedACK(ctx context.Context, cfg de
 			return productHistoryError("missing previous grant")
 		}
 		r.renewal.recovery.StaleSeeds = append(r.renewal.recovery.StaleSeeds, r.renewal.expiredACK.Observed)
+		if r.products.registrationReview != "" {
+			if r.renewal.expiredForward == nil {
+				return productHistoryError("missing recorded MQTT grant")
+			}
+			r.renewal.recovery.StaleSeeds = append(r.renewal.recovery.StaleSeeds, r.renewal.expiredForward.Observed)
+		}
 	}
 	if r.products.cleanupDone {
 		child := r.recordedACK.Cleanup
@@ -338,6 +387,13 @@ func (r *createApplicationResume) checkRecordedACK(e *environmentCreateExecution
 			return bad()
 		}
 		previous = prior.Intent.SessionID
+		if h.registrationReview != "" {
+			f := a.expiredForward
+			if f == nil || f.review(r.allClients) != h.registrationReview || f.Birth.Review != h.forwardReview || f.Intent.SessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.forwardReview, previous) {
+				return bad()
+			}
+			previous = f.Intent.SessionID
+		}
 	}
 	if p.review(r.allClients) != h.ackReview || a.recovery.Review != h.currentReview() || p.Birth.Review != h.review || p.Birth.SessionID != h.session || p.Birth.PlanSHA256 != r.records.readerSHA ||
 		birth.BootstrapSessionID != h.session || deploymentplan.Digest(*birth) != deploymentplan.Digest(r.records.installed.Ceremony) ||
