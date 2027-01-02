@@ -31,6 +31,7 @@ type registrationFixture struct {
 	root              []byte
 	listener, account deploymentplan.Object
 	issuer            *x509.Certificate
+	rootKey           *ecdsa.PrivateKey
 	key               *ecdsa.PrivateKey
 	now               time.Time
 	queries           int
@@ -72,7 +73,7 @@ func newRegistrationFixture(t *testing.T) *registrationFixture {
 		t.Fatal(err)
 	}
 	chain := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})) + string(root)
-	f := &registrationFixture{cfg: cfg, binding: b, states: map[string][]environmentCustodyPublicState{}, root: root, listener: ca.listener, issuer: issuer, key: key, now: ca.now, plan: &deploymentplan.Plan{Inputs: deploymentplan.Inputs{Operation: "upgrade", Environment: "dev", Stack: "video-cloud-dev"}}}
+	f := &registrationFixture{rootKey: ca.issuerKey, cfg: cfg, binding: b, states: map[string][]environmentCustodyPublicState{}, root: root, listener: ca.listener, issuer: issuer, key: key, now: ca.now, plan: &deploymentplan.Plan{Inputs: deploymentplan.Inputs{Operation: "upgrade", Environment: "dev", Stack: "video-cloud-dev"}}}
 	f.crl(t, ca.now, nil)
 	var defs []deploymentplan.Definition
 	for i, p := range products {
@@ -121,7 +122,7 @@ func newRegistrationFixture(t *testing.T) *registrationFixture {
 		f.live = append(f.live, live)
 		f.plan.Resources = append(f.plan.Resources, deploymentplan.Resource{ID: deploymentplan.ID(live), UID: uid, Action: "update", Desired: d.Object})
 	}
-	c := obj{"name": "app", "volumeMounts": []any{environmentCreateServiceMount("tls", "/etc/rtk-account-manager/service-registration", true)}}
+	c := obj{"name": "app", "env": environmentCreateEnv(map[string]string{"ACCOUNT_MANAGER_SERVICE_REGISTRATION_CLIENT_CRL": staticRegistrationCRLPath}), "volumeMounts": []any{environmentCreateServiceMount("tls", "/etc/rtk-account-manager/service-registration", true)}}
 	pod := obj{"containers": []any{c}, "volumes": []any{environmentCreateServiceVolume("tls", "secret", serviceRegistrationTLSSecretName)}}
 	f.account = obj{"kind": "Deployment", "metadata": obj{"namespace": "video-cloud-dev-account-manager", "name": "account-manager", "uid": "account"}, "spec": obj{"template": obj{"spec": pod}}}
 	f.plan.Resources = append(f.plan.Resources, deploymentplan.Resource{ID: deploymentplan.ID(f.account), Action: "retain", UID: "account", Desired: deploymentplan.Clone(f.account)})
@@ -135,8 +136,13 @@ func (f *registrationFixture) runtime(t *testing.T, upgrade bool) *deploymentChe
 	r := newDeploymentCheckRuntime(t.Context(), "dev")
 	r.custodyRequired = true
 	r.custodyReader = &maintenanceRuntime{cfg: f.cfg}
+	pod := registrationTestPod(f.account)
 	r.custodyReader.readOverride = func(_ context.Context, id string) (deploymentplan.Object, error) {
 		switch id {
+		case deploymentplan.ID(pod):
+			return pod, nil
+		case "ReplicaSet/video-cloud-dev-account-manager/account-rs":
+			return registrationTestRS(deploymentplan.String(deploymentplan.Map(f.account["metadata"])["uid"])), nil
 		case "ConfigMap/video-cloud-dev-video-cloud/pki-create-service-trust":
 			return deploymentplan.Object{"data": deploymentplan.Object{"root.pem": string(f.root)}}, nil
 		case "Deployment/video-cloud-dev-account-manager/account-manager":
@@ -149,6 +155,12 @@ func (f *registrationFixture) runtime(t *testing.T, upgrade bool) *deploymentChe
 		}
 	}
 	r.custodyReader.commandOverride = func(_ context.Context, _ []byte, args ...string) ([]byte, error) {
+		if args[len(args)-1] == "json" && strings.Contains(strings.Join(args, " "), "get pods") {
+			return json.Marshal(map[string]any{"items": []any{pod}})
+		}
+		if args[len(args)-1] == staticRegistrationCRLPath {
+			return kubernetesSecretBytes(f.listener, "client.crl")
+		}
 		f.queries++
 		q := args[len(args)-1]
 		if !strings.HasPrefix(q, "SELECT ") || !strings.Contains(q, "c.revoked_at IS NULL") || !strings.Contains(q, "c.status='succeeded'") || strings.Contains(q, "private_key") {
@@ -484,8 +496,14 @@ func TestManagedRegistrationOTAApproval(t *testing.T) {
 
 func TestManagedRegistrationPublicExporterOnUpgrade(t *testing.T) {
 	f := newRegistrationPublicHealthFixture(t)
+	deploymentplan.Map(f.pod["metadata"])["uid"] = "a1234567-0000-4000-8000-000000000001"
 	r := newDeploymentCheckRuntime(t.Context(), "dev")
-	r.custodyReader = &maintenanceRuntime{cfg: f.cfg, readOverride: f.read, commandOverride: func(ctx context.Context, _ []byte, args ...string) ([]byte, error) { return f.command(ctx, args...) }}
+	r.custodyReader = &maintenanceRuntime{cfg: f.cfg, readOverride: f.read, commandOverride: func(ctx context.Context, _ []byte, args ...string) ([]byte, error) {
+		if len(args) == 9 && args[5] == "app" && args[8] == accountRegistrationCRLBundlePath {
+			return f.public, nil
+		}
+		return f.command(ctx, args...)
+	}}
 	f.objects["Secret/video-cloud-dev-account-manager/"+serviceRegistrationTLSSecretName] = f.listener
 	target := deploymentplan.Clone(f.account)
 	app := managedNamedField(environmentPKIPod(target)["containers"], "app")

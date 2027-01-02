@@ -14,10 +14,13 @@ import (
 // Recognizing this boundary never authorizes writes. Both qualification and
 // execution re-read the frozen child, its Lease, every owner and grant.
 type applicationWorkloadRecovery struct {
-	Plan     *deploymentplan.Plan
-	Journal  deploymentplan.Journal
-	CRLs     *deploymentplan.Plan
-	Previous *applicationRecordedACK
+	Plan                  *deploymentplan.Plan
+	Journal               deploymentplan.Journal
+	CRLs                  *deploymentplan.Plan
+	Previous              *applicationRecordedACK
+	Forward               *completedRecordedSuccessorStage
+	Registration          *registrationCRLSync
+	qualifiedRegistration string
 }
 
 func applicationProductCheckpoint(j environmentCreateJournal) *applicationProducts {
@@ -36,6 +39,18 @@ func (h *applicationProducts) currentReview() string {
 
 func interruptedApplicationWorkload(j environmentCreateJournal) *applicationProducts {
 	n := len(j.Entries)
+	retry := n >= 11 && j.Entries[n-1].Key == "kubernetes/"+applicationWorkloadStage
+	if retry {
+		x := j.Entries[n-1]
+		if x.Phase != applicationWorkloadStage || x.State != "pending" || x.StartedAt.IsZero() || x.StartedAt.Before(j.Entries[n-2].CompletedAt) || !x.CompletedAt.IsZero() || len(x.Receipt) != 0 || !environmentPreflightDigest.MatchString(x.IntentSHA256) {
+			return nil
+		}
+		n--
+		j.Entries = j.Entries[:n]
+		if j.Entries[n-9].Key != "kubernetes/workload" {
+			return nil
+		}
+	}
 	if n < 10 || j.Entries[n-9].Key != "kubernetes/workload" {
 		return originalInterruptedWorkload(j)
 	}
@@ -61,6 +76,9 @@ func interruptedApplicationWorkload(j environmentCreateJournal) *applicationProd
 	keys = append(keys, "kubernetes/application-product-ack-cleanup-"+review)
 	seen := map[string]bool{}
 	for _, x := range prefix.Entries {
+		if x.Key == "kubernetes/"+applicationWorkloadStage {
+			return nil
+		}
 		seen[x.Key] = true
 	}
 	at := prefix.Entries[n-9].StartedAt
@@ -71,6 +89,7 @@ func interruptedApplicationWorkload(j environmentCreateJournal) *applicationProd
 		seen[x.Key] = true
 		at = x.CompletedAt
 	}
+	h.registrationRetry = retry
 	h.forwardReview = review
 	return h
 }
@@ -209,6 +228,23 @@ func (w *applicationWorkloadRecovery) inspect(ctx context.Context, cfg deploymen
 			return err
 		}
 	}
+	if h.registrationRetry {
+		w.Plan, w.Journal = p, j
+		w.Forward, err = readInterruptedForward(e)
+		if err != nil {
+			return err
+		}
+		next := s
+		next.BootstrapSessionID = sessionRenewalUUID(e.Journal.PlanSHA256, h.forwardReview, s.BootstrapSessionID)
+		expected, err := w.project(l, s, next, stages)
+		if err != nil {
+			return err
+		}
+		if err = w.checkForward(expected); err != nil {
+			return err
+		}
+		stages = append(stages, *w.Forward)
+	}
 	if err = checkApplicationWorkloadOwners(ctx, p, j, live, rt.Backend.Read, stages...); err != nil {
 		return err
 	}
@@ -259,6 +295,13 @@ func includeApplicationWorkloadWrites(e *environmentCreateExecution, out map[str
 		return productHistoryError("original workload write history changed")
 	}
 	out[key] = completedRecordedSuccessorStage{Plan: p, Journal: j, Written: true}
+	if h := interruptedApplicationWorkload(e.Journal); h != nil && h.registrationRetry {
+		stage, err := readInterruptedForward(e)
+		if err != nil {
+			return err
+		}
+		out["kubernetes/"+applicationWorkloadStage] = *stage
+	}
 	return nil
 }
 

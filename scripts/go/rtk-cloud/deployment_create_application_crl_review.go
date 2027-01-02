@@ -12,6 +12,8 @@ import (
 // The public registry is readable even when the workstation may not create
 // verifier Jobs. Check every original authority before qualifying a renewal.
 type applicationCRLs struct {
+	records map[string]createRootCRLRecord
+	until   time.Time
 	digests map[string]string
 	revoked map[string]map[string]bool
 }
@@ -61,7 +63,7 @@ func checkApplicationCRLs(env string, issuers []environmentCreateRegisteredIssue
 		}
 		byID[record.IssuerID] = record
 	}
-	a := &applicationCRLs{map[string]string{}, map[string]map[string]bool{}}
+	a := &applicationCRLs{records: map[string]createRootCRLRecord{}, until: until, digests: map[string]string{}, revoked: map[string]map[string]bool{}}
 	var failures []string
 	for _, issuer := range issuers {
 		record, ok := byID[issuer.ID]
@@ -80,6 +82,7 @@ func checkApplicationCRLs(env string, issuers []environmentCreateRegisteredIssue
 			failures = append(failures, label+" next_update="+crl.NextUpdate.UTC().Format(time.RFC3339)+" [CRL_WINDOW]")
 			continue
 		}
+		a.records[issuer.ID] = record
 		a.digests[issuer.ID] = record.Digest
 		a.revoked[issuer.ID] = map[string]bool{}
 		for _, entry := range crl.RevokedCertificateEntries {

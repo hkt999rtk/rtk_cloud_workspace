@@ -420,6 +420,15 @@ func executeCompiledEnvironmentCreateStage(ctx context.Context, cfg deploymentCo
 			}
 			ownerProof = []map[string]string{owners}
 		}
+		if stage == registrationForwardStage || stage == applicationWorkloadStage {
+			runtime, ok := ctx.Value(environmentCreateBootstrapRuntimeKey{}).(environmentCreateBootstrapRuntime)
+			if !ok || runtime.applicationResume == nil || runtime.applicationResume.workload == nil || runtime.applicationResume.workload.Registration == nil {
+				return accountRegistrationCRLBlock("missing preflight mount evidence")
+			}
+			if err := runtime.applicationResume.workload.Registration.verifyMount(ctx, p.Stack, native); err != nil {
+				return err
+			}
+		}
 		return acceptEnvironmentCreateStageWorkloads(ctx, native.RolloutTimeout, time.Second, p, backend.completedPreparations, ownerProof, native.TargetCreateStageWorkloadInventory, func(ctx context.Context, image string) (map[string]bool, error) {
 			return environmentRuntimeImageDigests(ctx, store, image)
 		})

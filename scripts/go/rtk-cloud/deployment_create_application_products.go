@@ -94,6 +94,7 @@ func bindApplicationProductReader(e *environmentCreateExecution, s environmentCr
 type applicationProducts struct {
 	routing, review, session, scope string
 	ackReview, forwardReview        string
+	registrationRetry               bool
 	cleanupDone                     bool
 	interrupted                     bool
 	originCount                     int

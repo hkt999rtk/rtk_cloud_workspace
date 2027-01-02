@@ -258,9 +258,13 @@ func reportApplicationReview(ctx context.Context, e *environmentCreateExecution,
 			next = "application-product-ack-cleanup"
 		}
 	}
-	if interruptedApplicationWorkload(e.Journal) != nil {
+	if h := interruptedApplicationWorkload(e.Journal); h != nil {
 		completed--
 		next = "workload"
+		if h.registrationRetry {
+			completed--
+			next = registrationForwardStage
+		}
 	} else if applicationPendingReview(e.Journal) != "" {
 		completed--
 		next = "service-session-original-key-renewal-rwo"
@@ -353,6 +357,9 @@ func (r *createApplicationResume) historyReader(ctx context.Context, cfg deploym
 				if err != nil {
 					return "", err
 				}
+				if err = r.qualifyRegistration(ctx, cfg, b, s, clients); err != nil {
+					return "", err
+				}
 				r.allClients = deploymentplan.Digest(clients)
 				clients = slices.DeleteFunc(clients, func(c managedSessionClient) bool { return !slices.Contains(core, c.Subject) })
 			}
@@ -419,6 +426,10 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 	fmt.Fprintln(out, "prior_owners=verified clients=verified")
 	if r.products != nil && r.records != nil {
 		fmt.Fprintln(out, "product_certificates=5 original_receipts=verified")
+		if r.workload != nil && r.workload.Registration != nil {
+			sync := r.workload.Registration
+			fmt.Fprintf(out, "account_registration_crl=verified issuer=%s mounted_sha256=%s target_sha256=%s sync_required=%t signing=false\n", s.Intermediate.ID, sync.MountedSHA, sync.TargetSHA, sync.Bundle != nil)
+		}
 	}
 	service, err := read.session(s.Root, len(plan.Bootstrap.ProductIdentities) > 0)
 	if err != nil {

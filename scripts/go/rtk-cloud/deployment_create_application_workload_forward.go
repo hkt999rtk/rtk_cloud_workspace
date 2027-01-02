@@ -100,7 +100,18 @@ func (r *createApplicationResume) workloadProof() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return deploymentplan.Digest([]any{w.Plan.SHA256(), w.Journal, w.CRLs.SHA256(), projected.SHA256(), r.recordedACK, a.expiredACK}), nil
+	if w.Forward != nil {
+		if r.products == nil || !r.products.registrationRetry || w.Registration == nil || w.Registration.Bundle == nil {
+			return "", accountRegistrationCRLBlock("missing listener sync proof")
+		}
+		repair, err := w.registrationPlan(w.Forward.Plan)
+		if err != nil {
+			return "", err
+		}
+		w.qualifiedRegistration = repair.SHA256()
+		return deploymentplan.Digest([]any{registrationForwardStage, w.qualifiedRegistration, w.Plan.SHA256(), w.Journal, w.CRLs.SHA256(), w.Forward.Plan.SHA256(), w.Forward.Journal, w.Registration, r.recordedACK, a.expiredACK}), nil
+	}
+	return deploymentplan.Digest([]any{w.Registration, w.Plan.SHA256(), w.Journal, w.CRLs.SHA256(), projected.SHA256(), r.recordedACK, a.expiredACK}), nil
 }
 
 func (r *createApplicationResume) forwardWorkload(ctx context.Context, rt environmentCreateBootstrapRuntime) (*deploymentplan.Plan, error) {
@@ -120,6 +131,13 @@ func (r *createApplicationResume) forwardWorkload(ctx context.Context, rt enviro
 	if err != nil {
 		return nil, err
 	}
+	next, err = w.registrationPlan(next)
+	if err != nil {
+		return nil, err
+	}
+	if w.Forward != nil && next.SHA256() != w.qualifiedRegistration {
+		return nil, accountRegistrationCRLBlock("successor differs from reviewed listener update")
+	}
 	live, err := rt.Backend.Inventory(ctx, next.Stack)
 	if err != nil {
 		return nil, err
@@ -131,18 +149,50 @@ func (r *createApplicationResume) forwardWorkload(ctx context.Context, rt enviro
 }
 
 func applicationWorkloadReceipt(p *deploymentplan.Plan, j deploymentplan.Journal, next *deploymentplan.Plan) createWorkloadImageForwardReceipt {
-	return createWorkloadImageForwardReceipt{Schema: applicationWorkloadSchema, OriginalPlan: p.SHA256(), OriginalJournal: deploymentplan.Digest(j), ForwardStage: "kubernetes/" + applicationWorkloadStage, ForwardPlan: next.SHA256(), Qualification: deploymentplan.Digest([]any{applicationWorkloadSchema, p.SHA256(), j, next.SHA256()})}
+	return workloadReceiptTo(p, j, next, applicationWorkloadStage)
+}
+func workloadReceiptTo(p *deploymentplan.Plan, j deploymentplan.Journal, next *deploymentplan.Plan, stage string) createWorkloadImageForwardReceipt {
+	return createWorkloadImageForwardReceipt{Schema: applicationWorkloadSchema, OriginalPlan: p.SHA256(), OriginalJournal: deploymentplan.Digest(j), ForwardStage: "kubernetes/" + stage, ForwardPlan: next.SHA256(), Qualification: deploymentplan.Digest([]any{applicationWorkloadSchema, p.SHA256(), j, next.SHA256()})}
 }
 
 func validateApplicationWorkloadReceipt(store secretStore, e *environmentCreateExecution, p *deploymentplan.Plan, j deploymentplan.Journal, raw []byte) error {
-	next, _, err := managedTransportPostAcceptedStage(store, e, "kubernetes/"+applicationWorkloadStage)
+	stage := applicationReceiptStage(raw)
+	if stage == registrationForwardStage {
+		if p == nil || j.AcceptanceStarted || j.InFlight != "" || j.Owners[j.Failed] == "" || len(j.Completed) != len(j.Owners) {
+			return productHistoryError("invalid registration recovery source")
+		}
+		if j.Failed == "Deployment/"+p.Stack+"-video-cloud/video-cloud-api" {
+			prior, err := readEnvironmentCreateStageInput(store, e, applicationWorkloadStage)
+			if err != nil || prior == nil {
+				return productHistoryError("missing original MQTT successor")
+			}
+			prev := createOpenBaoACKCompletionEntry(e.Journal, "kubernetes/"+applicationWorkloadStage)
+			if prev == nil || prev.State != "completed" || applicationReceiptStage(prev.Receipt) != registrationForwardStage || jsonRawObject(prev.Receipt)["schema"] != applicationWorkloadSchema {
+				return productHistoryError("missing completed MQTT successor")
+			}
+			old, ok, err := readEnvironmentCreateStageProgress(store, e, applicationWorkloadStage, prior)
+			if err != nil || !ok || old.Failed != "Deployment/"+p.Stack+"-video-cloud/video-cloud-mqttfoundation" || deploymentplan.Digest(old.Owners) != deploymentplan.Digest(j.Owners) {
+				return productHistoryError("invalid MQTT successor receipt")
+			}
+		} else if j.Failed != "Deployment/"+p.Stack+"-video-cloud/video-cloud-mqttfoundation" {
+			return productHistoryError("unexpected registration failure")
+		}
+	}
+	next, _, err := managedTransportPostAcceptedStage(store, e, "kubernetes/"+stage)
 	if err != nil {
 		return err
 	}
-	if p == nil || p.Environment != next.Environment || p.Stack != next.Stack || p.ReleaseSHA256 != next.ReleaseSHA256 || p.ConfigurationSHA256 != next.ConfigurationSHA256 || j.PlanSHA256 != p.SHA256() || j.Accepted || j.Failed == "" || !samePersistedJSONReceipt(raw, mustProviderRecoveryJSON(applicationWorkloadReceipt(p, j, next))) {
+	if p == nil || p.Environment != next.Environment || p.Stack != next.Stack || p.ReleaseSHA256 != next.ReleaseSHA256 || p.ConfigurationSHA256 != next.ConfigurationSHA256 || j.PlanSHA256 != p.SHA256() || j.Accepted || j.Failed == "" || !samePersistedJSONReceipt(raw, mustProviderRecoveryJSON(workloadReceiptTo(p, j, next, stage))) {
 		return productHistoryError("workload successor receipt changed")
 	}
 	return nil
+}
+
+func applicationReceiptStage(raw []byte) string {
+	if jsonRawObject(raw)["actual_qualified_forward_stage"] == "kubernetes/"+registrationForwardStage {
+		return registrationForwardStage
+	}
+	return applicationWorkloadStage
 }
 
 func (r *createApplicationResume) completeWorkload(ctx context.Context, e *environmentCreateExecution, next *deploymentplan.Plan) error {
@@ -150,23 +200,32 @@ func (r *createApplicationResume) completeWorkload(ctx context.Context, e *envir
 		return err
 	}
 	p, j := r.workload.Plan, r.workload.Journal
-	raw := mustProviderRecoveryJSON(applicationWorkloadReceipt(p, j, next))
-	if err := validateApplicationWorkloadReceipt(e.Store, e, p, j, raw); err != nil {
-		return err
-	}
 	source, exists, err := readEnvironmentCreateStageProgress(e.Store, e, "workload", p)
 	index := r.count - 1
+	if r.workload.Forward != nil {
+		index--
+	}
 	if r.products != nil && r.products.forwardReview != "" {
 		index -= 8
 	}
 	if err != nil || !exists || deploymentplan.Digest(source) != deploymentplan.Digest(j) || index < 0 || e.Journal.Entries[index].Key != "kubernetes/workload" || e.Journal.Entries[index].State != "pending" {
 		return productHistoryError("failed workload history changed")
 	}
-	if err = e.RecordReceipt("kubernetes/workload", raw); err != nil {
-		return err
-	}
-	if err = e.CompleteEntry("kubernetes/workload", time.Now().UTC()); err != nil {
-		return err
+	if r.workload.Forward != nil {
+		if err := r.workload.closeForward(ctx, e, next); err != nil {
+			return err
+		}
+	} else {
+		raw := mustProviderRecoveryJSON(applicationWorkloadReceipt(p, j, next))
+		if err := validateApplicationWorkloadReceipt(e.Store, e, p, j, raw); err != nil {
+			return err
+		}
+		if err = e.RecordReceipt("kubernetes/workload", raw); err != nil {
+			return err
+		}
+		if err = e.CompleteEntry("kubernetes/workload", time.Now().UTC()); err != nil {
+			return err
+		}
 	}
 	r.prefixSHA = deploymentplan.Digest(e.Journal.Entries[:r.count])
 	return r.check(ctx, e)
@@ -249,6 +308,13 @@ func applicationACKTransition(ctx context.Context, cfg deploymentConfig, operati
 	h := interruptedApplicationWorkload(e.Journal)
 	if h == nil || h.forwardReview == "" || h.forwardReview != r.renewal.recovery.Review || r.ackSession.BootstrapSessionID != r.renewal.recovery.RenewedIntent.SessionID || r.originalWorkloadSession().BootstrapSessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.ackReview, h.session) || r.ackSession.BootstrapSessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.forwardReview, r.originalWorkloadSession().BootstrapSessionID) {
 		return nil, productHistoryError("workload grant has no recorded handoff")
+	}
+	if h.registrationRetry {
+		if r.workload.Forward == nil {
+			return nil, productHistoryError("missing recorded registration workload")
+		}
+		// The five session fields are already installed. Validate the unmodified inventory.
+		return live, nil
 	}
 	return r.workload.ackTransitionSources(r.records.lifecycle, r.originalWorkloadSession(), *r.ackSession, live)
 }

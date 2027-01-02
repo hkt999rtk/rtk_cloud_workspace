@@ -81,52 +81,12 @@ func readAccountRegistrationPublicListenerSnapshot(ctx context.Context, cfg depl
 		return fail()
 	}
 	ns := cfg.Values["CLOUD_STACK_NAME"] + "-account-manager"
-	raw, err := command(ctx, "-n", ns, "get", "pods", "-l", "app.kubernetes.io/name=account-manager", "-o", "json")
-	var pods struct {
-		Items []deploymentplan.Object `json:"items"`
-	}
-	if err != nil || json.Unmarshal(raw, &pods) != nil || len(pods.Items) != 1 {
+	pod, err := registrationOwnedPod(ctx, ns, actual, read, command)
+	if err != nil {
 		return fail()
 	}
-	pod := pods.Items[0]
 	pm := deploymentplan.Map(pod["metadata"])
-	ps := deploymentplan.Map(pod["status"])
-	if pm["namespace"] != ns || pm["deletionTimestamp"] != nil || ps["phase"] != "Running" || deploymentplan.String(pm["uid"]) == "" {
-		return fail()
-	}
-	ready := false
-	for _, v := range certIssuerObjectList(ps["conditions"]) {
-		c := deploymentplan.Map(v)
-		ready = ready || c["type"] == "Ready" && c["status"] == "True"
-	}
-	if !ready {
-		return fail()
-	}
-	refs := certIssuerObjectList(pm["ownerReferences"])
-	if len(refs) != 1 {
-		return fail()
-	}
-	ref := deploymentplan.Map(refs[0])
-	if ref["apiVersion"] != "apps/v1" || ref["kind"] != "ReplicaSet" || ref["controller"] != true {
-		return fail()
-	}
-	rsID := "ReplicaSet/" + ns + "/" + deploymentplan.String(ref["name"])
-	rs, err := read(ctx, rsID)
-	if err != nil || deploymentplan.Map(rs["metadata"])["uid"] != ref["uid"] {
-		return fail()
-	}
-	owners := certIssuerObjectList(deploymentplan.Map(rs["metadata"])["ownerReferences"])
-	if len(owners) != 1 {
-		return fail()
-	}
-	owner := deploymentplan.Map(owners[0])
-	if owner["apiVersion"] != "apps/v1" || owner["kind"] != "Deployment" || owner["controller"] != true || owner["uid"] != uid || owner["name"] != "account-manager" {
-		return fail()
-	}
 	declared := environmentPKIPod(actual)
-	if !accountRegistrationPublicPodMatches(declared, pod) {
-		return fail()
-	}
 	public, err := command(ctx, "-n", ns, "exec", "pod/"+deploymentplan.String(pm["name"]), "-c", "pkimanagement", "--", "cat", accountRegistrationCRLBundlePath)
 	if err != nil || len(public) == 0 || len(public) > 1<<20 {
 		return fail()
@@ -409,4 +369,62 @@ func verifyAccountRegistrationPublicCRLForBackend(ctx context.Context, cfg deplo
 		return err
 	}
 	return validateRegistrationServerMaterialAt(current, lkeRegistrationServerDNS(cfg.Values), now)
+}
+
+func registrationOwnedPod(ctx context.Context, ns string, actual deploymentplan.Object, read func(context.Context, string) (deploymentplan.Object, error), command func(context.Context, ...string) ([]byte, error)) (deploymentplan.Object, error) {
+	fail := func() (deploymentplan.Object, error) {
+		return nil, accountRegistrationCRLBlock("Pod or ReplicaSet owner")
+	}
+	uid := deploymentplan.String(deploymentplan.Map(actual["metadata"])["uid"])
+	if uid == "" || deploymentplan.ID(actual) != "Deployment/"+ns+"/account-manager" || deploymentplan.Map(actual["metadata"])["deletionTimestamp"] != nil {
+		return fail()
+	}
+	raw, err := command(ctx, "-n", ns, "get", "pods", "-l", "app.kubernetes.io/name=account-manager", "-o", "json")
+	var pods struct {
+		Items []deploymentplan.Object `json:"items"`
+	}
+	if err != nil || json.Unmarshal(raw, &pods) != nil || len(pods.Items) != 1 {
+		return fail()
+	}
+	pod := pods.Items[0]
+	pm := deploymentplan.Map(pod["metadata"])
+	ps := deploymentplan.Map(pod["status"])
+	if pm["namespace"] != ns || pm["deletionTimestamp"] != nil || ps["phase"] != "Running" || deploymentplan.String(pm["uid"]) == "" {
+		return fail()
+	}
+	ready := false
+	for _, v := range certIssuerObjectList(ps["conditions"]) {
+		c := deploymentplan.Map(v)
+		ready = ready || c["type"] == "Ready" && c["status"] == "True"
+	}
+	if !ready {
+		return fail()
+	}
+	refs := certIssuerObjectList(pm["ownerReferences"])
+	if len(refs) != 1 {
+		return fail()
+	}
+	ref := deploymentplan.Map(refs[0])
+	if ref["apiVersion"] != "apps/v1" || ref["kind"] != "ReplicaSet" || ref["controller"] != true {
+		return fail()
+	}
+	rsID := "ReplicaSet/" + ns + "/" + deploymentplan.String(ref["name"])
+	rs, err := read(ctx, rsID)
+	if err != nil || deploymentplan.Map(rs["metadata"])["uid"] != ref["uid"] {
+		return fail()
+	}
+	owners := certIssuerObjectList(deploymentplan.Map(rs["metadata"])["ownerReferences"])
+	if len(owners) != 1 {
+		return fail()
+	}
+	owner := deploymentplan.Map(owners[0])
+	if owner["apiVersion"] != "apps/v1" || owner["kind"] != "Deployment" || owner["controller"] != true || owner["uid"] != uid || owner["name"] != "account-manager" {
+		return fail()
+	}
+	declared := environmentPKIPod(actual)
+	if !accountRegistrationPublicPodMatches(declared, pod) {
+		return fail()
+	}
+
+	return pod, nil
 }

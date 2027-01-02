@@ -63,7 +63,7 @@ func freshPreparationRuntimePlan(plan *deploymentplan.Plan, owners map[string]st
 // digest-qualified stage form produced by selectedCreateWorkloadImageForward
 // belongs to this family; arbitrary suffixes do not select special readiness.
 func environmentCreateWorkloadStage(stage string) bool {
-	return stage == "workload" || stage == applicationWorkloadStage || stage == createWorkloadImageForwardStage ||
+	return stage == "workload" || stage == applicationWorkloadStage || stage == registrationForwardStage || stage == createWorkloadImageForwardStage ||
 		strings.HasPrefix(stage, createWorkloadImageForwardStage+"-") && environmentPreflightDigest.MatchString(strings.TrimPrefix(stage, createWorkloadImageForwardStage+"-"))
 }
 

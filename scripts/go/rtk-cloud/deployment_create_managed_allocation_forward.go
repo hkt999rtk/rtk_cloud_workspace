@@ -102,7 +102,7 @@ func verifyAcceptedStageAfterRecordedHistory(ctx context.Context, store secretSt
 			if _, _, err := acceptedCreateStage(store, e, key); err != nil {
 				return nil, err
 			}
-			return verifyAcceptedStageAfterRecordedHistory(ctx, store, e, b, "kubernetes/"+applicationWorkloadStage)
+			return verifyAcceptedStageAfterRecordedHistory(ctx, store, e, b, "kubernetes/"+applicationReceiptStage(entry.Receipt))
 		}
 		if entry := createOpenBaoACKCompletionEntry(e.Journal, key); entry != nil && workloadImageForwardReceiptMatches(entry.Receipt) {
 			source, err := readEnvironmentCreateStageInput(store, e, "workload")

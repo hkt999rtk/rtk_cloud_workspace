@@ -124,7 +124,7 @@ func acceptedCreateStage(store secretStore, e *environmentCreateExecution, key s
 			if _, exists, err := readEnvironmentCreateStageProgress(store, e, "workload", source); err != nil || !exists {
 				return nil, deploymentplan.Journal{}, productHistoryError("invalid workload successor")
 			}
-			return acceptedCreateStage(store, e, "kubernetes/"+applicationWorkloadStage)
+			return acceptedCreateStage(store, e, "kubernetes/"+applicationReceiptStage(entry.Receipt))
 		}
 		if entry != nil && entry.State == "completed" && workloadImageForwardReceiptMatches(entry.Receipt) {
 			original, err := readEnvironmentCreateStageInput(store, e, "workload")

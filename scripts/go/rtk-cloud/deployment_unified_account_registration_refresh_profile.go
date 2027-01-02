@@ -6,16 +6,23 @@ import (
 	"strings"
 )
 
-// A dev-only ordinary configuration override selects one existing sidecar.
+// An environment-specific operator profile selects one existing sidecar.
 // Deployment evidence remains the ordinary scoped plan and execution journal;
 // future renders do not replay an unrelated create program's history.
 func accountRegistrationCRLRefreshInputs(environment string, values map[string]string) (string, error) {
+	if values[environmentImagesKey] != "" {
+		_, selected, err := selectedRegistrationCRLOperator(environment, values)
+		if err != nil {
+			return "", err
+		}
+		values = selected
+	}
 	profile, image := values["ACCOUNT_MANAGER_SERVICE_REGISTRATION_CRL_REFRESH_PROFILE"], values["PKI_MANAGEMENT_IMAGE"]
 	if profile == "" && image == "" {
 		return "", nil
 	}
-	if environment != "dev" || profile != accountRegistrationCRLRefreshProfile || !immutableEnvironmentImage.MatchString(image) {
-		return "", errors.New("registration CRL refresh requires the exact dev profile and immutable management image")
+	if !supportsPKIMaintenance(environment) || profile != accountRegistrationCRLRefreshProfile || !immutableEnvironmentImage.MatchString(image) {
+		return "", errors.New("registration CRL refresh requires the exact environment profile and immutable management image")
 	}
 	return image, nil
 }
@@ -65,6 +72,9 @@ func selectedRegistrationCRLOperator(environment string, operator map[string]str
 	if err != nil {
 		return selection, nil, err
 	}
+	if environment == "staging" && operator["ACCOUNT_MANAGER_SERVICE_REGISTRATION_CRL_REFRESH_PROFILE"] != "" && selection.Images["LKE_PKI_MANAGEMENT_IMAGE"].Reference == "" {
+		return selection, nil, errors.New("staging registration CRL refresh requires the selected release management image")
+	}
 	selected := appendMap(operator, nil)
 	for role, image := range selection.Images {
 		selected[strings.TrimPrefix(role, "LKE_")] = image.Reference
@@ -85,7 +95,7 @@ func projectAccountRegistrationCRLRefreshInputs(environment string, operator, va
 		return err
 	}
 	// Clear unselected ambient/configuration inputs too. Only the selected
-	// canonical operator snapshot supplies this optional dev profile.
+	// canonical operator snapshot supplies this optional profile.
 	values["ACCOUNT_MANAGER_SERVICE_REGISTRATION_CRL_REFRESH_PROFILE"] = ""
 	values["PKI_MANAGEMENT_IMAGE"] = ""
 	values["PKI_CONTROLLER_IMAGE"] = ""
