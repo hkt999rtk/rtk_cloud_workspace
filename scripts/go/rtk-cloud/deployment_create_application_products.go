@@ -92,12 +92,12 @@ func bindApplicationProductReader(e *environmentCreateExecution, s environmentCr
 // Identify a fully committed boundary, never a count alone. The application
 // route authenticates the preceding failed Job and its successful RWO child.
 type applicationProducts struct {
-	routing, review, session, scope string
-	ackReview, forwardReview        string
-	registrationRetry               bool
-	cleanupDone                     bool
-	interrupted                     bool
-	originCount                     int
+	routing, review, session, scope              string
+	ackReview, forwardReview, registrationReview string
+	registrationRetry                            bool
+	cleanupDone                                  bool
+	interrupted                                  bool
+	originCount                                  int
 }
 
 func completedApplicationProducts(j environmentCreateJournal) *applicationProducts {
@@ -301,7 +301,7 @@ func (r *createApplicationResume) restoreProductSession(ctx context.Context, cfg
 	// The fourth session, if present, must account for every other active
 	// session seen by the three historical rows. Authenticate it below.
 	if h.ackReview != "" {
-		if current.Status != "expired" || current.OtherActive != productActive {
+		if current.Status != "expired" || current.OtherActive != productActive || h.registrationRetry && (r.workload == nil || r.workload.forwardElapsed != (productActive == 0)) {
 			return empty, sessionBlock("identity", "product session was not superseded by its recorded ACK grant")
 		}
 		current.OtherActive = 0
@@ -405,10 +405,10 @@ func (r *createApplicationResume) prepareProducts(ctx context.Context, cfg deplo
 			return err
 		}
 	}
-	if r.products.cleanupDone && !r.products.needsGrant() {
+	if r.products.cleanupDone && !r.needsACKGrant() {
 		return r.authorizeProductWorkload(ctx, runtime, plan, bindings, expected)
 	}
-	if r.products.ackReview != "" && !r.products.needsGrant() {
+	if r.products.ackReview != "" && !r.needsACKGrant() {
 		if err = r.qualifyRecordedACK(ctx, cfg, plan, runtime, live); err != nil {
 			return err
 		}
@@ -445,7 +445,7 @@ func (r *createApplicationResume) authorizeProductWorkload(ctx context.Context, 
 		return productHistoryError("incomplete product identity bindings")
 	}
 	proof := deploymentplan.Digest([]any{applicationResumeProfile, "workload", e.Journal.PlanSHA256, e.owner, r.prefixSHA, plan, runtime.Custody, r.routingSHA, r.publicCRLReview, r.productCRLSHA, r.crls.digests, r.allClients, a.recovery.RenewedIntent, a.recovery.OriginalKeySHA, a.recovery.OriginalCSRSHA, r.records.readerSHA, r.records.installed, bindings})
-	if r.products.ackReview != "" && !r.products.needsGrant() {
+	if r.products.ackReview != "" && !r.needsACKGrant() {
 		if err := r.checkRecordedACK(e, runtime.ServiceCeremony); err != nil {
 			return err
 		}

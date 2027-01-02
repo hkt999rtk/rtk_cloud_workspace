@@ -86,8 +86,14 @@ func (w *applicationWorkloadRecovery) project(l *createNormalTailProductLifecycl
 
 func (r *createApplicationResume) workloadProof() (string, error) {
 	w, a := r.workload, r.renewal
+	if w != nil {
+		w.qualifiedRegistration = ""
+	}
 	if w == nil || w.CRLs == nil || r.records == nil || r.recordedACK == nil || a == nil || a.expiredACK == nil {
 		return "", productHistoryError("missing workload continuation evidence")
+	}
+	if r.products != nil && r.products.registrationRetry && (w.Forward == nil || w.Previous == nil || (a.expiredForward != nil) != (w.forwardElapsed || r.products.registrationReview != "")) {
+		return "", productHistoryError("missing authenticated MQTT grant history")
 	}
 	jobs := productInitializerJobs(environmentCreateDefinitions(w.CRLs))
 	if len(jobs) != 2 || productCRLProof(jobs) != r.productCRLSHA {
@@ -104,12 +110,12 @@ func (r *createApplicationResume) workloadProof() (string, error) {
 		if r.products == nil || !r.products.registrationRetry || w.Registration == nil || w.Registration.Bundle == nil {
 			return "", accountRegistrationCRLBlock("missing listener sync proof")
 		}
-		repair, err := w.registrationPlan(w.Forward.Plan)
+		repair, err := r.registrationSuccessor(w.Forward.Plan, next)
 		if err != nil {
 			return "", err
 		}
 		w.qualifiedRegistration = repair.SHA256()
-		return deploymentplan.Digest([]any{registrationForwardStage, w.qualifiedRegistration, w.Plan.SHA256(), w.Journal, w.CRLs.SHA256(), w.Forward.Plan.SHA256(), w.Forward.Journal, w.Registration, r.recordedACK, a.expiredACK}), nil
+		return deploymentplan.Digest([]any{registrationForwardStage, w.qualifiedRegistration, w.Plan.SHA256(), w.Journal, w.CRLs.SHA256(), w.Forward.Plan.SHA256(), w.Forward.Journal, w.Registration, r.recordedACK, a.expiredACK, a.expiredForward}), nil
 	}
 	return deploymentplan.Digest([]any{w.Registration, w.Plan.SHA256(), w.Journal, w.CRLs.SHA256(), projected.SHA256(), r.recordedACK, a.expiredACK}), nil
 }
@@ -127,16 +133,18 @@ func (r *createApplicationResume) forwardWorkload(ctx context.Context, rt enviro
 	if err = grant.acceptCleanup(e.Journal.Stack, stages[2].Plan); err != nil {
 		return nil, err
 	}
-	next, err := w.project(r.records.lifecycle, r.originalWorkloadSession(), *r.ackSession, stages)
+	source := *r.ackSession
+	firstStages := stages
+	if prior := a.expiredForward; prior != nil {
+		firstStages, err = workloadGrantStages(e, r.products.forwardReview)
+		if err != nil {
+			return nil, err
+		}
+		source.BootstrapSessionID = prior.Intent.SessionID
+	}
+	next, err := r.projectAuthorizedWorkload(source, firstStages, stages)
 	if err != nil {
 		return nil, err
-	}
-	next, err = w.registrationPlan(next)
-	if err != nil {
-		return nil, err
-	}
-	if w.Forward != nil && next.SHA256() != w.qualifiedRegistration {
-		return nil, accountRegistrationCRLBlock("successor differs from reviewed listener update")
 	}
 	live, err := rt.Backend.Inventory(ctx, next.Stack)
 	if err != nil {
@@ -146,6 +154,29 @@ func (r *createApplicationResume) forwardWorkload(ctx context.Context, rt enviro
 		return nil, err
 	}
 	return next, r.check(ctx, e)
+}
+
+// Reconstruct the approved writes before incorporating any newly
+// accepted controller and reader handoff. Live objects cannot define intent.
+func (r *createApplicationResume) projectAuthorizedWorkload(source environmentCreateServiceCeremony, firstStages, stages []completedRecordedSuccessorStage) (*deploymentplan.Plan, error) {
+	w, a := r.workload, r.renewal
+	next, err := w.project(r.records.lifecycle, r.originalWorkloadSession(), source, firstStages)
+	if err != nil {
+		return nil, err
+	}
+	next, err = r.registrationSuccessor(next, *r.ackSession)
+	if err != nil {
+		return nil, err
+	}
+	if w.Forward != nil && next.SHA256() != w.qualifiedRegistration {
+		return nil, accountRegistrationCRLBlock("successor differs from reviewed listener update")
+	}
+	if a.expiredForward != nil {
+		if err := w.includeRegistrationHandoff(next, stages, r.ackSession.CustodyReader); err != nil {
+			return nil, err
+		}
+	}
+	return next, nil
 }
 
 func applicationWorkloadReceipt(p *deploymentplan.Plan, j deploymentplan.Journal, next *deploymentplan.Plan) createWorkloadImageForwardReceipt {
@@ -207,6 +238,9 @@ func (r *createApplicationResume) completeWorkload(ctx context.Context, e *envir
 	}
 	if r.products != nil && r.products.forwardReview != "" {
 		index -= 8
+		if r.products.registrationReview != "" {
+			index -= 8
+		}
 	}
 	if err != nil || !exists || deploymentplan.Digest(source) != deploymentplan.Digest(j) || index < 0 || e.Journal.Entries[index].Key != "kubernetes/workload" || e.Journal.Entries[index].State != "pending" {
 		return productHistoryError("failed workload history changed")
@@ -305,9 +339,29 @@ func applicationACKTransition(ctx context.Context, cfg deploymentConfig, operati
 		// Final steady-state compilation uses ordinary validation, with no ACK substitution.
 		return live, nil
 	}
-	h := interruptedApplicationWorkload(e.Journal)
-	if h == nil || h.forwardReview == "" || h.forwardReview != r.renewal.recovery.Review || r.ackSession.BootstrapSessionID != r.renewal.recovery.RenewedIntent.SessionID || r.originalWorkloadSession().BootstrapSessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.ackReview, h.session) || r.ackSession.BootstrapSessionID != sessionRenewalUUID(e.Journal.PlanSHA256, h.forwardReview, r.originalWorkloadSession().BootstrapSessionID) {
+	return r.transitionRecordedACK(e.Journal.PlanSHA256, interruptedApplicationWorkload(e.Journal), live)
+}
+
+func (r *createApplicationResume) transitionRecordedACK(parent string, h *applicationProducts, live []deploymentplan.Object) ([]deploymentplan.Object, error) {
+	if h == nil || h.forwardReview == "" || h.currentReview() != r.renewal.recovery.Review || r.ackSession.BootstrapSessionID != r.renewal.recovery.RenewedIntent.SessionID || r.originalWorkloadSession().BootstrapSessionID != sessionRenewalUUID(parent, h.ackReview, h.session) {
 		return nil, productHistoryError("workload grant has no recorded handoff")
+	}
+	previous := sessionRenewalUUID(parent, h.forwardReview, r.originalWorkloadSession().BootstrapSessionID)
+	if h.registrationReview != "" {
+		prior := r.renewal.expiredForward
+		if r.workload.Forward == nil || prior == nil || prior.Intent.SessionID != previous || prior.review(r.allClients) != h.registrationReview || r.ackSession.BootstrapSessionID != sessionRenewalUUID(parent, h.registrationReview, previous) {
+			return nil, productHistoryError("unverified registration handoff")
+		}
+		projected, err := r.registrationSuccessor(r.workload.Forward.Plan, *r.ackSession)
+		if err != nil {
+			return nil, err
+		}
+		old := *r.ackSession
+		old.BootstrapSessionID = previous
+		return transitionACKConsumers(projected, r.records.lifecycle, old, *r.ackSession, live)
+	}
+	if r.ackSession.BootstrapSessionID != previous {
+		return nil, productHistoryError("unexpected ACK grant")
 	}
 	if h.registrationRetry {
 		if r.workload.Forward == nil {
@@ -323,9 +377,13 @@ func (w *applicationWorkloadRecovery) ackTransitionSources(l *createNormalTailPr
 	if err != nil {
 		return nil, err
 	}
+	return transitionACKConsumers(projected, l, old, next, live)
+}
+
+func transitionACKConsumers(projected *deploymentplan.Plan, l *createNormalTailProductLifecycle, old, next environmentCreateServiceCeremony, live []deploymentplan.Object) ([]deploymentplan.Object, error) {
 	changes := map[string]deploymentplan.Resource{}
 	for _, x := range projected.Resources {
-		if x.Action == "update" && x.ID != w.Journal.Failed {
+		if x.Action == "update" && x.Phase == "workload" && x.ID != "Deployment/"+projected.Stack+"-video-cloud/video-cloud-api" {
 			changes[x.ID] = x
 		}
 	}

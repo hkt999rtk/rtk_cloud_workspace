@@ -140,6 +140,11 @@ func (a *applicationSessionRenewal) proveUnissued(ctx context.Context, cfg deplo
 	if a.mount.PodName == "" || !environmentBootstrapOwnerUUID.MatchString(a.mount.PodUID) || !environmentBootstrapOwnerUUID.MatchString(sid) || !environmentPreflightDigest.MatchString(r.Review) || r.RenewedCertPath != "/run/pki-bootstrap/renew-"+r.Review[:12]+"/bootstrap.crt" {
 		return renewalBlock("invalid original renewal target")
 	}
+	if a.expiredForward != nil {
+		if err := checkRegistrationJobAbsent(ctx, e.Journal.Stack, r.Review, b.Read); err != nil {
+			return err
+		}
+	}
 	query := "SELECT json_build_object('absent',NOT EXISTS (SELECT 1 FROM pki_deployment_bootstrap_sessions WHERE environment='" + cfg.Environment + "' AND session_id='" + sid + "'))"
 	raw, err := readEnvironmentCreateRegistryJSON(ctx, cfg, runtime, query)
 	var result struct {
