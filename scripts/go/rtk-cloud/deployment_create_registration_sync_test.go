@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -186,6 +187,62 @@ func TestRegistrationSyncRejectsPodDrift(t *testing.T) {
 			}
 			if _, _, err := mountedRegistrationCRL(t.Context(), ns, d, read, cmd); err == nil {
 				t.Fatal("unverified Pod or file accepted")
+			}
+		})
+	}
+}
+
+func TestRegistrationSyncProjectionDelay(t *testing.T) {
+	old, current := []byte("v3"), []byte("v5")
+	s := registrationCRLSync{PodUID: "original", MountedSHA: environmentPreflightBytesSHA256(old), TargetSHA: environmentPreflightBytesSHA256(current), Bundle: current}
+	for _, name := range []string{"delayed", "pod replaced", "unknown file", "read failure", "canceled", "deadline"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			calls := 0
+			timeout := time.Minute
+			if name == "deadline" {
+				timeout = 50 * time.Millisecond
+			}
+			err := s.waitForProjection(ctx, timeout, time.Millisecond, func(ctx context.Context) ([]byte, string, error) {
+				calls++
+				if calls > 3 {
+					t.Fatal("continued polling")
+				}
+				switch name {
+				case "delayed":
+					if calls == 3 {
+						return current, s.PodUID, nil
+					}
+				case "pod replaced":
+					return current, "other", nil
+				case "unknown file":
+					return []byte("unknown"), s.PodUID, nil
+				case "read failure":
+					return nil, "", io.ErrUnexpectedEOF
+				case "canceled":
+					cancel()
+				case "deadline":
+					if calls > 1 {
+						<-ctx.Done()
+						return current, s.PodUID, nil
+					}
+				}
+				return old, s.PodUID, nil
+			})
+			switch name {
+			case "delayed":
+				if err != nil || calls != 3 {
+					t.Fatal(err, calls)
+				}
+			case "deadline":
+				if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "CRL_NOT_PROJECTED") {
+					t.Fatal(err)
+				}
+			default:
+				if err == nil || calls != 1 || name == "read failure" && !errors.Is(err, io.ErrUnexpectedEOF) || name == "canceled" && !errors.Is(err, context.Canceled) {
+					t.Fatal(err, calls)
+				}
 			}
 		})
 	}

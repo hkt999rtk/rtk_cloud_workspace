@@ -291,12 +291,41 @@ func (s *registrationCRLSync) verifyMount(ctx context.Context, stack string, b e
 	if err != nil {
 		return err
 	}
-	raw, uid, err := mountedRegistrationCRL(ctx, ns, account, b.Read, func(ctx context.Context, args ...string) ([]byte, error) { return b.command(ctx, nil, args...) })
-	if err != nil {
-		return err
+	return s.waitForProjection(ctx, b.RolloutTimeout, 3*time.Second, func(ctx context.Context) ([]byte, string, error) {
+		return mountedRegistrationCRL(ctx, ns, account, b.Read, func(ctx context.Context, args ...string) ([]byte, error) { return b.command(ctx, nil, args...) })
+	})
+}
+
+// Secret updates are asynchronous. Only retry the exact preflight file on
+// the same owned Pod. Never retry a changed identity, unknown file or read error.
+func (s *registrationCRLSync) waitForProjection(ctx context.Context, timeout, interval time.Duration, read func(context.Context) ([]byte, string, error)) error {
+	bounded, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	for bounded.Err() == nil {
+		raw, uid, err := read(bounded)
+		if bounded.Err() != nil {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if uid != s.PodUID {
+			return accountRegistrationCRLBlock("listener Pod identity changed")
+		}
+		digest := environmentPreflightBytesSHA256(raw)
+		if digest == s.TargetSHA {
+			return nil
+		}
+		if digest != s.MountedSHA || len(s.Bundle) == 0 {
+			return accountRegistrationCRLBlock("unexpected listener bundle [CRL_NOT_PROJECTED]")
+		}
+		select {
+		case <-bounded.Done():
+		case <-time.After(interval):
+		}
 	}
-	if uid != s.PodUID || environmentPreflightBytesSHA256(raw) != s.TargetSHA {
-		return accountRegistrationCRLBlock("listener did not load qualified bundle [CRL_NOT_PROJECTED]")
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return nil
+	return fmt.Errorf("%w: %w", accountRegistrationCRLBlock("listener projection timeout [CRL_NOT_PROJECTED]"), bounded.Err())
 }
