@@ -193,6 +193,9 @@ func resumeApplicationProducts(ctx context.Context, cfg deploymentConfig, plan *
 			if err := r.verifyRegistrationProjection(); err != nil {
 				return false, err
 			}
+			if err := w.Registration.checkListener(ctx, plan.Stack, rt.Backend.Read); err != nil {
+				return false, err
+			}
 			stages = append(stages, *w.Forward)
 		}
 		if err = checkApplicationWorkloadOwners(ctx, w.Plan, w.Journal, live, rt.Backend.Read, stages...); err != nil {

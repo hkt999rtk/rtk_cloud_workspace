@@ -76,6 +76,17 @@ func TestRegistrationGrantElapsed(t *testing.T) {
 
 func checkRegistrationGrantProjection(t *testing.T, f *productSessionWorkloadFixture, original *applicationWorkloadRecovery, old, forward environmentCreateServiceCeremony) {
 	t.Helper()
+	for _, published := range []bool{false, true} {
+		name := "repair"
+		if published {
+			name = "already-published"
+		}
+		t.Run(name, func(t *testing.T) { checkRegistrationGrantMode(t, f, original, old, forward, published) })
+	}
+}
+
+func checkRegistrationGrantMode(t *testing.T, f *productSessionWorkloadFixture, original *applicationWorkloadRecovery, old, forward environmentCreateServiceCeremony, published bool) {
+	t.Helper()
 	type obj = deploymentplan.Object
 	p := *original.Plan
 	p.Resources = slices.Clone(p.Resources)
@@ -88,7 +99,7 @@ func checkRegistrationGrantProjection(t *testing.T, f *productSessionWorkloadFix
 	x := &p.Resources[214]
 	uid := j.Owners[x.ID]
 	delete(j.Owners, x.ID)
-	stale, fresh := []byte("v3"), []byte("signed-v5")
+	fixture, service, crls, stale, fresh := registrationSyncFixture(t)
 	secret := obj{"kind": "Secret", "metadata": obj{"name": serviceRegistrationTLSSecretName, "namespace": p.Stack + "-account-manager", "uid": uid}, "data": obj{"client.crl": base64.StdEncoding.EncodeToString(stale), "tls.key": "original"}}
 	*x = deploymentplan.Resource{ID: deploymentplan.ID(secret), Action: "retain", Phase: "configuration", UID: uid, Baseline: secret, Desired: deploymentplan.Clone(secret)}
 	j.Completed[214], j.Owners[x.ID] = x.ID, uid
@@ -120,7 +131,13 @@ func checkRegistrationGrantProjection(t *testing.T, f *productSessionWorkloadFix
 	fj.Failed = "Deployment/" + p.Stack + "-video-cloud/video-cloud-mqttfoundation"
 	fj.PlanSHA256 = prev.SHA256()
 	w.Forward = &completedRecordedSuccessorStage{Plan: prev, Journal: fj, Written: true}
-	if err = w.bindRegistration(secret, "pod", stale, fresh); err != nil {
+	if published {
+		listener := registrationSecretWithCRL(secret, fresh)
+		err = w.bindPublishedRegistration(listener, "pod", fresh, crls, service, fixture.now)
+	} else {
+		err = w.bindRegistration(secret, "pod", stale, fresh)
+	}
+	if err != nil {
 		t.Fatal(err)
 	}
 	next := forward
@@ -157,7 +174,15 @@ func checkRegistrationGrantProjection(t *testing.T, f *productSessionWorkloadFix
 		switch {
 		case i == 214:
 			raw, _ := kubernetesSecretBytes(resource.Desired, "client.crl")
-			if resource.Action != "update" || string(raw) != string(fresh) || deploymentplan.Map(resource.Desired["data"])["tls.key"] != "original" {
+			want := "update"
+			if published {
+				want = "retain"
+				live[i] = registrationSecretWithCRL(o, fresh)
+				if deploymentplan.Digest(live[i]) != deploymentplan.Digest(resource.Baseline) {
+					t.Fatal("stale baseline")
+				}
+			}
+			if resource.Action != want || string(raw) != string(fresh) || deploymentplan.Map(resource.Desired["data"])["tls.key"] != "original" {
 				t.Fatal("CRL repair changed")
 			}
 		case prior.Action == "update" && prior.ID != j.Failed:

@@ -432,7 +432,7 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 		fmt.Fprintln(out, "product_certificates=5 original_receipts=verified")
 		if r.workload != nil && r.workload.Registration != nil {
 			sync := r.workload.Registration
-			fmt.Fprintf(out, "account_registration_crl=verified issuer=%s mounted_sha256=%s target_sha256=%s sync_required=%t signing=false\n", s.Intermediate.ID, sync.MountedSHA, sync.TargetSHA, sync.Bundle != nil)
+			fmt.Fprintf(out, "account_registration_crl=verified issuer=%s mounted_sha256=%s target_sha256=%s sync_required=%t signing=false\n", s.Intermediate.ID, sync.MountedSHA, sync.TargetSHA, sync.MountedSHA != sync.TargetSHA)
 		}
 	}
 	service, err := read.session(s.Root, len(plan.Bootstrap.ProductIdentities) > 0)

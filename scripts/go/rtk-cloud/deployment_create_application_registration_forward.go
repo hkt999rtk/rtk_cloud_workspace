@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
 	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
@@ -89,18 +88,26 @@ func (w *applicationWorkloadRecovery) registrationPlan(p *deploymentplan.Plan) (
 		if x.ID != old.ID {
 			continue
 		}
-		if x.UID != old.UID || x.Action != "retain" || x.Phase != "configuration" || sync.SecretSHA != deploymentplan.Digest(old.Baseline) {
+		if x.UID != old.UID || x.Action != "retain" || x.Phase != "configuration" {
 			return nil, accountRegistrationCRLBlock("listener scope changed")
 		}
 		x.Baseline = old.Baseline
 		if sync.Bundle != nil {
-			if environmentPreflightBytesSHA256(sync.Bundle) != sync.TargetSHA || sync.MountedSHA == sync.TargetSHA {
+			if environmentPreflightBytesSHA256(sync.Bundle) != sync.TargetSHA {
 				return nil, accountRegistrationCRLBlock("qualified public bundle changed")
 			}
-			x.Action = "update"
-			x.Desired = deploymentplan.Clone(old.Baseline)
+			x.Desired = registrationSecretWithCRL(old.Baseline, sync.Bundle)
+			if sync.MountedSHA == sync.TargetSHA {
+				// The signed successor is already mounted. Fence the new
+				// baseline without scheduling a second Secret write.
+				x.Baseline = deploymentplan.Clone(x.Desired)
+			} else {
+				x.Action = "update"
+			}
 			delete(deploymentplan.Map(x.Desired["metadata"]), "uid")
-			deploymentplan.Map(x.Desired["data"])["client.crl"] = base64.StdEncoding.EncodeToString(sync.Bundle)
+		}
+		if sync.SecretSHA != deploymentplan.Digest(x.Baseline) {
+			return nil, accountRegistrationCRLBlock("qualified listener baseline changed")
 		}
 		p.BindingsSHA256 = environmentCreateStageBindingsSHA(w.stage(), environmentCreateDefinitions(p))
 		return p, nil
