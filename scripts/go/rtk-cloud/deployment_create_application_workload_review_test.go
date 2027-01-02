@@ -58,6 +58,28 @@ func TestApplicationWorkloadOwnerReview(t *testing.T) {
 			if err := check(j, live); err != nil || reads != 4 {
 				t.Fatal(err, reads)
 			}
+			update := deploymentplan.Clone(live[0])
+			deploymentplan.Map(update["spec"])["setting"] = "accepted"
+			first := p.Resources[0]
+			first.UID = j.Owners[first.ID]
+			first.Action = "update"
+			first.Baseline = live[0]
+			first.Desired = update
+			child := &deploymentplan.Plan{Resources: []deploymentplan.Resource{first}}
+			stage := completedRecordedSuccessorStage{Plan: child, Journal: deploymentplan.Journal{Accepted: true, PlanSHA256: child.SHA256(), Completed: []string{first.ID}, Owners: map[string]string{first.ID: first.UID}}}
+			obs := slices.Clone(live)
+			obs[0] = update
+			missing := func(context.Context, string) (deploymentplan.Object, error) { return nil, nil }
+			if err := checkApplicationWorkloadOwners(t.Context(), &p, j, obs, missing, stage); err != nil {
+				t.Fatal("successor verification", err)
+			}
+			if err := checkApplicationWorkloadOwners(t.Context(), &p, j, live, missing, stage); err == nil {
+				t.Fatal("rollback")
+			}
+			stage.Journal.Owners[first.ID] = "foreign"
+			if err := checkApplicationWorkloadOwners(t.Context(), &p, j, obs, missing, stage); err == nil {
+				t.Fatal("broken baseline")
+			}
 			for _, field := range []string{"uid", "deletionTimestamp", "setting", "pending-create", "routing-drift", "wrong-failure", "in-flight", "accepting", "lost-owner", "duplicate"} {
 				t.Run(field, func(t *testing.T) {
 					altered := j
@@ -128,6 +150,7 @@ func checkInterruptedApplicationWorkloadFixture(t *testing.T, j environmentCreat
 			t.Fatal("accepted", field)
 		}
 	}
+	checkRecordedWorkloadGrant(t, view)
 	if before != deploymentplan.Digest(j) {
 		t.Fatal("original receipts changed")
 	}
@@ -216,6 +239,19 @@ func TestApplicationWorkloadForward(t *testing.T) {
 	if err = verifyWorkloadConsumers(&p, f.l, old, state); err != nil {
 		t.Fatal(err)
 	}
+	h := &applicationProducts{interrupted: true, forwardReview: deploymentplan.Digest("accepted grant")}
+	if verifyRecordedWorkloadConsumers(h, &p, f.l, old, state) == nil {
+		t.Fatal("absent grant")
+	}
+	state.OtherActive = 2
+	if verifyRecordedWorkloadConsumers(h, &p, f.l, old, state) == nil {
+		t.Fatal("competing grant")
+	}
+	state.OtherActive = 1
+	if err := verifyRecordedWorkloadConsumers(h, &p, f.l, old, state); err != nil {
+		t.Fatal(err)
+	}
+	state.OtherActive = 0
 	state.Installed = subjects[:1]
 	if verifyWorkloadConsumers(&p, f.l, old, state) == nil {
 		t.Fatal("ACK changed")
@@ -264,6 +300,7 @@ func TestApplicationWorkloadForward(t *testing.T) {
 		deploymentplan.Map(obj["metadata"])["uid"] = x.UID
 		live = append(live, obj)
 	}
+	checkApplicationTransition(t, w, f.l, old, next, live)
 	read := func(ctx context.Context, id string) (deploymentplan.Object, error) { return live[0], nil }
 	if err = w.bindOwners(t.Context(), got, live[1:], read); err != nil {
 		t.Fatal(err)
@@ -346,6 +383,14 @@ func TestApplicationWorkloadReceipt(t *testing.T) {
 	if r.completeWorkload(ctx, e, next) == nil {
 		t.Fatal("duplicate completion")
 	}
+	r.renewal = &applicationSessionRenewal{}
+	r.records = &applicationProductRecords{}
+	r.recordedACK = &applicationRecordedACK{}
+	r.ackSession = &environmentCreateServiceCeremony{}
+	rt := environmentCreateBootstrapRuntime{Execution: e, ExecutionSHA256: e.Journal.PlanSHA256, applicationResume: r}
+	if _, err := applicationACKTransition(withEnvironmentCreateBootstrapRuntime(ctx, rt), deploymentConfig{Environment: e.Journal.Environment}, "create", nil); err != nil {
+		t.Fatal("completed workload blocked steady target", err)
+	}
 	restored, accepted, err := acceptedCreateStage(store, e, "kubernetes/workload")
 	if err != nil || restored.SHA256() != next.SHA256() || !accepted.Accepted || accepted.Owners[j.Failed] != j.Owners[j.Failed] {
 		t.Fatal("receipt readback", err)
@@ -373,4 +418,119 @@ func applicationWorkloadTestDefinitions(ns string) []deploymentplan.Definition {
 	api := deploymentplan.Object{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": deploymentplan.Object{"name": "video-cloud-api", "namespace": ns}, "spec": deploymentplan.Object{"replicas": 1, "selector": deploymentplan.Object{"matchLabels": deploymentplan.Object{"app": "api"}}, "template": deploymentplan.Object{"metadata": deploymentplan.Object{"labels": deploymentplan.Object{"app": "api"}}, "spec": deploymentplan.Object{"containers": []any{deploymentplan.Object{"name": "app", "image": "ghcr.io/example/api@sha256:" + strings.Repeat("a", 64)}}}}}}
 	route := deploymentplan.Object{"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "metadata": deploymentplan.Object{"name": "public", "namespace": ns}, "spec": deploymentplan.Object{"rules": []any{deploymentplan.Object{"host": "isolated.test"}}}}
 	return []deploymentplan.Definition{{Object: api, Phase: "workload"}, {Object: route, Phase: "routing"}}
+}
+
+func checkRecordedWorkloadGrant(t *testing.T, j environmentCreateJournal) {
+	t.Helper()
+	h := originalInterruptedWorkload(j)
+	prev := sessionRenewalUUID(j.PlanSHA256, h.ackReview, h.session)
+	review := deploymentplan.Digest("one approved grant")
+	sid := sessionRenewalUUID(j.PlanSHA256, review, prev)
+	replace := strings.NewReplacer(h.ackReview, review, prev, sid)
+	before := len(j.Entries)
+	for i, row := range j.Entries[217:225] {
+		row.Key = replace.Replace(row.Key)
+		row.Phase = replace.Replace(row.Phase)
+		row.StartedAt = j.Entries[before-1].StartedAt.Add(time.Duration(i) * time.Second)
+		row.CompletedAt = row.StartedAt
+		if i == 0 || i == 1 || i == 5 || i == 6 {
+			obj := jsonRawObject([]byte(replace.Replace(string(row.Receipt))))
+			if i == 6 {
+				obj["policies"] = environmentCreateControllerPolicies(environmentCreateBootstrapRuntime{Execution: &environmentCreateExecution{Journal: j}})
+			}
+			row.Receipt = mustProviderRecoveryJSON(obj)
+			row.IntentSHA256 = activeTransportJournalDigest(jsonRawObject(row.Receipt))
+			if i == 1 || i == 6 {
+				row.Key = row.Key[:len(row.Key)-12] + row.IntentSHA256[:12]
+			}
+		}
+		j.Entries = append(j.Entries, row)
+		if i < 7 && applicationProductCheckpoint(j) != nil {
+			t.Fatal("partial grant", i)
+		}
+	}
+	cp := applicationProductCheckpoint(j)
+	if cp == nil || cp.currentReview() != review || cp.needsGrant() || cp.ackReview != h.ackReview {
+		t.Fatal("missing recorded grant")
+	}
+	for i := before; i < len(j.Entries); i++ {
+		for _, field := range []string{"key", "state", "receipt", "phase", "time"} {
+			bad := j
+			bad.Entries = slices.Clone(j.Entries)
+			row := &bad.Entries[i]
+			switch field {
+			case "key":
+				row.Key += "changed"
+			case "state":
+				row.State = "pending"
+			case "receipt":
+				row.Receipt = nil
+			case "phase":
+				row.Phase = "foreign"
+			case "time":
+				row.StartedAt = time.Time{}
+			}
+			if applicationProductCheckpoint(bad) != nil {
+				t.Fatal("accepted grant drift", i, field)
+			}
+		}
+	}
+	a := &applicationSessionRenewal{prior: &applicationFactorySession{}, expiredProduct: &expiredProductSession{}, expiredACK: &expiredProductSession{}}
+	if a.selectSuccessor(&environmentCreateExecution{Journal: j}, "") == nil {
+		t.Fatal("repeat signing allowed")
+	}
+	app := &createApplicationResume{products: cp, renewal: a, recordedACK: &applicationRecordedACK{}}
+	now := time.Now().UTC()
+	app.recordedACK.Intent.SessionID = sid
+	app.recordedACK.State = managedSessionState{Session: sid, Expires: now.Add(time.Hour)}
+	if err := app.checkACKWindow(now); err != nil {
+		t.Fatal(err)
+	}
+	if app.checkACKWindow(now.Add(time.Hour)) == nil {
+		t.Fatal("expired grant accepted")
+	}
+}
+func checkApplicationTransition(t *testing.T, w *applicationWorkloadRecovery, l *createNormalTailProductLifecycle, old, next environmentCreateServiceCeremony, live []deploymentplan.Object) {
+	t.Helper()
+	digest := deploymentplan.Digest(live)
+	normalized, err := w.ackTransitionSources(l, old, next, live)
+	if err != nil || deploymentplan.Digest(live) != digest {
+		t.Fatal("original inventory changed", err)
+	}
+	count := 0
+	for i, obj := range normalized {
+		if deploymentplan.Digest(obj) == deploymentplan.Digest(live[i]) {
+			continue
+		}
+		count++
+		if _, err = w.ackTransitionSources(l, old, next, append(slices.Clone(live[:i]), live[i+1:]...)); err == nil {
+			t.Fatal("missing owner")
+		}
+		original := live[i]
+		live[i] = deploymentplan.Clone(original)
+		deploymentplan.Map(live[i]["metadata"])["uid"] = "foreign"
+		if _, err = w.ackTransitionSources(l, old, next, live); err == nil {
+			t.Fatal("foreign owner")
+		}
+		live[i] = obj
+		if _, err = w.ackTransitionSources(l, old, next, live); err == nil {
+			t.Fatal("unrecorded write")
+		}
+		live[i] = original
+	}
+	if count != 5 {
+		t.Fatal(count)
+	}
+	view := &applicationWorkloadRecovery{Previous: &applicationRecordedACK{Ceremony: old}}
+	app := &createApplicationResume{workload: view, recordedACK: &applicationRecordedACK{Ceremony: next}, ackSession: &next}
+	if app.originalWorkloadSession().BootstrapSessionID != old.BootstrapSessionID {
+		t.Fatal("lost previous grant")
+	}
+	ctx := withEnvironmentCreateBootstrapRuntime(t.Context(), environmentCreateBootstrapRuntime{applicationResume: app})
+	if _, err := applicationACKTransition(ctx, deploymentConfig{}, "create", live); err == nil {
+		t.Fatal("missing execution")
+	}
+	if got, err := applicationACKTransition(ctx, deploymentConfig{}, "upgrade", live); err != nil || deploymentplan.Digest(got) != digest {
+		t.Fatal("upgrade changed", err)
+	}
 }

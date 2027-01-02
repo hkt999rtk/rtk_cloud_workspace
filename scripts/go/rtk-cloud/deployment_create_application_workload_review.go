@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 	"time"
 
 	"rtk-cloud-workspace/scripts/go/rtk-cloud/internal/deploymentplan"
@@ -13,9 +14,10 @@ import (
 // Recognizing this boundary never authorizes writes. Both qualification and
 // execution re-read the frozen child, its Lease, every owner and grant.
 type applicationWorkloadRecovery struct {
-	Plan    *deploymentplan.Plan
-	Journal deploymentplan.Journal
-	CRLs    *deploymentplan.Plan
+	Plan     *deploymentplan.Plan
+	Journal  deploymentplan.Journal
+	CRLs     *deploymentplan.Plan
+	Previous *applicationRecordedACK
 }
 
 func applicationProductCheckpoint(j environmentCreateJournal) *applicationProducts {
@@ -24,7 +26,55 @@ func applicationProductCheckpoint(j environmentCreateJournal) *applicationProduc
 	}
 	return interruptedApplicationWorkload(j)
 }
+func (h *applicationProducts) needsGrant() bool { return h.interrupted && h.forwardReview == "" }
+func (h *applicationProducts) currentReview() string {
+	if h.forwardReview != "" {
+		return h.forwardReview
+	}
+	return h.ackReview
+}
+
 func interruptedApplicationWorkload(j environmentCreateJournal) *applicationProducts {
+	n := len(j.Entries)
+	if n < 10 || j.Entries[n-9].Key != "kubernetes/workload" {
+		return originalInterruptedWorkload(j)
+	}
+	// Only a complete original-key grant and its Controller handoff may
+	// follow a failed rollout. Partial grants never select the signing path.
+	prefix := j
+	prefix.Entries = j.Entries[:n-8]
+	h := originalInterruptedWorkload(prefix)
+	if h == nil {
+		return nil
+	}
+	tail := j.Entries[n-8:]
+	review := strings.TrimPrefix(tail[2].Phase, applicationRenewalPrefix)
+	if !environmentPreflightDigest.MatchString(review) || review == h.ackReview || review == h.review || review == h.routing {
+		return nil
+	}
+	previous := sessionRenewalUUID(j.PlanSHA256, h.ackReview, h.session)
+	sid := sessionRenewalUUID(j.PlanSHA256, review, previous)
+	keys := applicationGrantKeys(j, n-8, sid, review)
+	if len(keys) != 7 {
+		return nil
+	}
+	keys = append(keys, "kubernetes/application-product-ack-cleanup-"+review)
+	seen := map[string]bool{}
+	for _, x := range prefix.Entries {
+		seen[x.Key] = true
+	}
+	at := prefix.Entries[n-9].StartedAt
+	for i, x := range tail {
+		if x.Key != keys[i] || seen[x.Key] || x.State != "completed" || x.StartedAt.Before(at) || x.CompletedAt.Before(x.StartedAt) || len(x.Receipt) == 0 || !environmentPreflightDigest.MatchString(x.IntentSHA256) || strings.HasPrefix(x.Key, "kubernetes/") && x.Phase != strings.TrimPrefix(x.Key, "kubernetes/") {
+			return nil
+		}
+		seen[x.Key] = true
+		at = x.CompletedAt
+	}
+	h.forwardReview = review
+	return h
+}
+func originalInterruptedWorkload(j environmentCreateJournal) *applicationProducts {
 	n := len(j.Entries)
 	if n < 3 || !j.CompletedAt.IsZero() {
 		return nil
@@ -45,9 +95,17 @@ func interruptedApplicationWorkload(j environmentCreateJournal) *applicationProd
 
 // Resolve the owners recorded at write time, not the latest live UID.
 // Pending creates must still be absent, including cluster-scoped resources.
-func checkApplicationWorkloadOwners(ctx context.Context, p *deploymentplan.Plan, j deploymentplan.Journal, live []deploymentplan.Object, read func(context.Context, string) (deploymentplan.Object, error)) error {
+func checkApplicationWorkloadOwners(ctx context.Context, p *deploymentplan.Plan, j deploymentplan.Journal, live []deploymentplan.Object, read func(context.Context, string) (deploymentplan.Object, error), stages ...completedRecordedSuccessorStage) error {
 	if p == nil || j.PlanSHA256 != p.SHA256() || j.Failed != "Deployment/"+p.Stack+"-video-cloud/video-cloud-api" || j.InFlight != "" || j.AcceptanceStarted || j.Accepted || len(j.Completed) >= len(p.Resources) || len(j.Owners) != len(j.Completed) || j.Owners[j.Failed] == "" {
 		return productHistoryError("expected an interrupted API rollout with all preceding writes recorded")
+	}
+	var owners []activeTransportRenewalResource
+	if len(stages) > 0 {
+		var err error
+		owners, err = workloadWrittenOwners(p, j, stages)
+		if err != nil {
+			return err
+		}
 	}
 	byID := map[string]deploymentplan.Object{}
 	for _, o := range live {
@@ -78,6 +136,9 @@ func checkApplicationWorkloadOwners(ctx context.Context, p *deploymentplan.Plan,
 			return bad()
 		}
 		if i < len(j.Completed) {
+			if owners != nil {
+				r.Desired = owners[i].Desired
+			}
 			uid := j.Owners[r.ID]
 			if j.Completed[i] != r.ID || !environmentBootstrapOwnerUUID.MatchString(uid) || r.UID != "" && uid != r.UID || m["uid"] != uid || !deploymentplan.Matches(r.Desired, current) {
 				return bad()
@@ -133,7 +194,7 @@ func (w *applicationWorkloadRecovery) inspect(ctx context.Context, cfg deploymen
 	if err != nil {
 		return err
 	}
-	if err = verifyWorkloadConsumers(p, l, s, state); err != nil {
+	if err := verifyRecordedWorkloadConsumers(h, p, l, s, state); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "product_crls=accepted ack_consumers=%d installed=0 expires=%s\n", len(l.Outputs), state.Expires.UTC().Format(time.RFC3339))
@@ -141,14 +202,21 @@ func (w *applicationWorkloadRecovery) inspect(ctx context.Context, cfg deploymen
 	if err != nil {
 		return err
 	}
-	if err = checkApplicationWorkloadOwners(ctx, p, j, live, rt.Backend.Read); err != nil {
+	var stages []completedRecordedSuccessorStage
+	if h.forwardReview != "" {
+		stages, err = workloadGrantStages(e, h.forwardReview)
+		if err != nil {
+			return err
+		}
+	}
+	if err = checkApplicationWorkloadOwners(ctx, p, j, live, rt.Backend.Read, stages...); err != nil {
 		return err
 	}
 	fmt.Fprintf(out, "workload_writes=%d pending_routing=%d owners=verified failed=%s\n", len(j.Completed), len(p.Resources)-len(j.Completed), j.Failed)
 	if state.Expires.After(time.Now()) {
 		return sessionBlock("identity", "an existing ACK grant cannot be replaced before expiry")
 	}
-	fmt.Fprintln(out, "ack_authorization=expired")
+	fmt.Fprintln(out, "previous_ack_authorization=expired")
 	w.Plan, w.Journal, w.CRLs = p, j, crls
 	return e.Check(ctx)
 }
@@ -221,4 +289,14 @@ func verifyWorkloadConsumers(p *deploymentplan.Plan, l *createNormalTailProductL
 		return bad()
 	}
 	return nil
+}
+
+func verifyRecordedWorkloadConsumers(h *applicationProducts, p *deploymentplan.Plan, l *createNormalTailProductLifecycle, s environmentCreateServiceCeremony, state managedSessionState) error {
+	if h.forwardReview != "" {
+		if state.OtherActive != 1 || state.Status != "expired" {
+			return sessionBlock("identity", "expected one recorded successor to the expired workload grant")
+		}
+		state.OtherActive-- // The sole active successor is independently authenticated before use.
+	}
+	return verifyWorkloadConsumers(p, l, s, state)
 }

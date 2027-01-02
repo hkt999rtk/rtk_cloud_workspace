@@ -165,7 +165,12 @@ func openBaoPublicCRLSource(ctx context.Context, cfg deploymentConfig, store sec
 			}
 		}
 		if !known {
-			expected, err := readRecordedCreateResource(ctx, store, e, b, id, written)
+			providerWrite := written
+			if h := interruptedApplicationWorkload(e.Journal); h != nil && h.forwardReview != "" && role == "pki-controller" {
+				// The later accepted cleanup child owns this Controller now.
+				providerWrite = completedRecordedSuccessorStage{}
+			}
+			expected, err := readRecordedCreateResource(ctx, store, e, b, id, providerWrite)
 			if err != nil || expected == nil || !deploymentplan.Matches(expected, live) {
 				return "", "", nil, openBaoPublicCRLBlock("recorded-provider-history " + role)
 			}

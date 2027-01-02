@@ -1376,6 +1376,53 @@ func TestApplicationSessionNativeHandoff(t *testing.T) {
 							if resumed.checkProductCandidate(e, &inherited) == nil {
 								t.Fatal("expired grant replayed")
 							}
+							// An existing fifth row forbids another attempt even if its
+							// observed material is missing. The fourth must be historical.
+							cp := *checkpoint
+							cp.forwardReview = rec.Review
+							resumed.products = &cp
+							if err := resumed.restoreProductACK(ctx, cfg, runtime, inherited, future); err == nil {
+								t.Fatal("absent live grant")
+							}
+							current.OtherActive = 1
+							current.Status = "expired"
+							syncFixture()
+							if err := resumed.restoreProductACK(ctx, cfg, runtime, inherited, future); err == nil || resumed.workload.Previous == nil || resumed.recordedACK != nil {
+								t.Fatal("missing successor evidence", err)
+							}
+							g := *resumed.workload.Previous
+							g.Intent = rec.RenewedIntent
+							g.Intent.SessionID = sessionRenewalUUID(parent, cp.forwardReview, current.Session)
+							g.Ceremony.BootstrapSessionID = g.Intent.SessionID
+							g.State.Session = g.Intent.SessionID
+							g.State.Status = "active"
+							g.State.OtherActive = 0
+							g.State.Expires = time.Now().UTC().Add(time.Hour)
+							g.State.Fingerprint = deploymentplan.Digest("active credential")
+							resumed.recordedACK = &g
+							runtime.AcceptedIssuerEnrollment = &inherited
+							rec.Candidate = nil
+							renewal.failed = nil
+							if err := resumed.qualifyRecordedACK(ctx, cfg, &plan, runtime, nil); err != nil {
+								t.Fatal("retained ACK", err)
+							}
+							if err := resumed.checkRecordedACK(e, &inherited); err != nil {
+								t.Fatal("valid grant", err)
+							}
+							if err := resumed.reviewRetainedWorkload(ctx, cfg, &plan, runtime, nil); err == nil || !strings.Contains(err.Error(), "missing workload continuation evidence") {
+								t.Fatal("unproven workload accepted", err)
+							}
+							resumed.workload.Previous.Intent.SessionID = "foreign"
+							if err := resumed.checkRecordedACK(e, &inherited); err == nil {
+								t.Fatal("foreign predecessor")
+							}
+							renewal.expiredACK = nil
+							if err := resumed.reviewRetainedWorkload(ctx, cfg, &plan, runtime, nil); err == nil {
+								t.Fatal("lost previous grant")
+							}
+							if starts != 1 || before != deploymentplan.Digest(b.writes) {
+								t.Fatal("repeated effect")
+							}
 						}()
 					}
 					current.Installed = slices.Clone(want)

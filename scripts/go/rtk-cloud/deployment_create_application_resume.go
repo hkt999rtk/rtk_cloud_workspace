@@ -198,8 +198,8 @@ func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *envir
 		if err := r.verifyHistory(ctx, cfg, parent, &runtime, out, r.historyReader(ctx, cfg, parent, &runtime)); err != nil {
 			return err
 		}
-		if r.workload != nil {
-			runtime.applicationResume = r
+		runtime.applicationResume = r
+		if r.workload != nil && r.products.needsGrant() {
 			if err := r.renewal.prepare(ctx, cfg, parent, runtime, r.renewal.recovery.Ceremony, r.allClients, out); err != nil {
 				return err
 			}
@@ -227,6 +227,12 @@ func reviewCreateApplication(ctx context.Context, cfg deploymentConfig, e *envir
 			if r.workload != nil {
 				if err := r.reviewProductInitializers(ctx, cfg, parent, runtime, trust); err != nil {
 					return err
+				}
+				if r.products.forwardReview != "" {
+					if err := r.reviewRetainedWorkload(ctx, cfg, parent, runtime, operator); err != nil {
+						return err
+					}
+					fmt.Fprintln(out, "original_key=verified ack_grant=retained signing=false workload_compile=verified")
 				}
 				fmt.Fprintln(out, "product_initializers=verified")
 			} else if _, err = verifiedProductMQTTTrust(e, r, []deploymentplan.Object{trust}); err != nil {
@@ -437,7 +443,7 @@ func (r *createApplicationResume) verifyHistory(ctx context.Context, cfg deploym
 			if r.records == nil || deploymentplan.Digest(r.records.installed.Ceremony) != deploymentplan.Digest(next) {
 				return productHistoryError("installed session differs from recorded ceremony")
 			}
-			if r.workload != nil {
+			if r.workload != nil && r.products.needsGrant() {
 				fmt.Fprintln(out, "session=expired product_ack_renewal=required execution_required=true")
 			} else if r.recordedACK != nil {
 				fmt.Fprintln(out, "session=verified product_ack_renewal=retained execution_required=true")
@@ -741,4 +747,31 @@ func qualifyApplicationResumeStage(ctx context.Context, cfg deploymentConfig, pa
 		return nil, err
 	}
 	return child, nil
+}
+
+func (r *createApplicationResume) reviewRetainedWorkload(ctx context.Context, cfg deploymentConfig, parent *environmentCreatePlan, rt environmentCreateBootstrapRuntime, operator map[string]string) error {
+	rt.ServiceCeremony = rt.AcceptedIssuerEnrollment
+	if err := r.qualifyRecordedACK(ctx, cfg, parent, rt, nil); err != nil {
+		return err
+	}
+	if err := r.checkRecordedACK(rt.Execution, rt.ServiceCeremony); err != nil {
+		return err
+	}
+	if err := r.checkACKWindow(time.Now().UTC()); err != nil {
+		return err
+	}
+	if _, err := r.workloadProof(); err != nil {
+		return err
+	}
+	live, err := rt.Backend.Inventory(ctx, parent.Stack)
+	if err != nil {
+		return err
+	}
+	view := r.productWorkloadContext(ctx, rt)
+	bindings, err := observeEnvironmentCreateTargetBindings(view, cfg, parent.Release, operator, live)
+	if err != nil {
+		return err
+	}
+	_, err = compileCreatedEnvironmentTarget(view, cfg, parent, rt.Execution.Store, bindings, rt.Execution.Journal.PlanSHA256)
+	return err
 }
